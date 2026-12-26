@@ -1,0 +1,129 @@
+/// 8-row paired horizontal resampling pass (kept in its own file so `horiz_row_fast` codegen is unchanged).
+namespace image
+
+/// Fast 8-row paired horizontal pass sharing weight loads, window lookups, and loop control across
+/// 8 consecutive source rows (8 `i32x8` accumulators, pre-sliced 2x-unrolled loop over zero-padded pairs).
+pub fn horiz_8rows_pairs(
+    src: [u8], s0_off: u64, src_stride: u64, row_bytes: u64,
+    windows: [Window], weights: [i32], pw: [i32], po: [u32],
+    mut dst: [u8], d_offs: [u64; 8],
+) {
+    let width = windows.len()
+    let dlen = dst.len()
+    if width == 0 || row_bytes == 0 || po.len() < width || width > dlen / 4 { return }
+    let dlim = dlen - width * 4
+    let o0 = d_offs[0]; let o1 = d_offs[1]; let o2 = d_offs[2]; let o3 = d_offs[3]
+    let o4 = d_offs[4]; let o5 = d_offs[5]; let o6 = d_offs[6]; let o7 = d_offs[7]
+    if o0 > dlim || o1 > dlim || o2 > dlim || o3 > dlim
+        || o4 > dlim || o5 > dlim || o6 > dlim || o7 > dlim { return }
+    let slen = src.len()
+    if row_bytes > slen || s0_off > slen - row_bytes { return }
+    if src_stride > (slen - s0_off - row_bytes) / 7 { return }
+    let r0 = src[s0_off..s0_off + row_bytes]
+    let r1 = src[s0_off + src_stride..s0_off + src_stride + row_bytes]
+    let r2 = src[s0_off + src_stride * 2..s0_off + src_stride * 2 + row_bytes]
+    let r3 = src[s0_off + src_stride * 3..s0_off + src_stride * 3 + row_bytes]
+    let r4 = src[s0_off + src_stride * 4..s0_off + src_stride * 4 + row_bytes]
+    let r5 = src[s0_off + src_stride * 5..s0_off + src_stride * 5 + row_bytes]
+    let r6 = src[s0_off + src_stride * 6..s0_off + src_stride * 6 + row_bytes]
+    let r7 = src[s0_off + src_stride * 7..s0_off + src_stride * 7 + row_bytes]
+    let pwlen = pw.len()
+    let pos_s = po[0..width]
+    let bias8 = std.simd.i32x8.splat(1 << 21)
+    let packed = [0u8; 16]
+    for x in 0..width {
+        let window = windows[x]
+        let count = window.count.to_u64()
+        let pos = window.start.to_u64() * 4
+        let at = x * 4
+        let np = (count + 1) >> 1
+        let plen = np * 8
+        let p_off = pos_s[x].to_u64()
+        if count >= 2 && pos <= row_bytes && plen <= row_bytes - pos && p_off <= pwlen && plen <= pwlen - p_off {
+            let s0 = std.simd.i32x8.splat(0)
+            let s1 = s0; let s2 = s0; let s3 = s0
+            let s4 = s0; let s5 = s0; let s6 = s0; let s7 = s0
+            let p2 = np >> 1
+            let pl2 = p2 * 16
+            if p2 > 0 {
+                let sr0 = r0[pos..pos + pl2]; let sr1 = r1[pos..pos + pl2]
+                let sr2 = r2[pos..pos + pl2]; let sr3 = r3[pos..pos + pl2]
+                let sr4 = r4[pos..pos + pl2]; let sr5 = r5[pos..pos + pl2]
+                let sr6 = r6[pos..pos + pl2]; let sr7 = r7[pos..pos + pl2]
+                let pws = pw[p_off..p_off + pl2]
+                for g in 0..p2 {
+                    let pi = g * 16
+                    let w0 = std.simd.i32x8.load_slice(pws, pi)
+                    s0 = va8(s0, vm8(expand8(sr0, pi), w0))
+                    s1 = va8(s1, vm8(expand8(sr1, pi), w0))
+                    s2 = va8(s2, vm8(expand8(sr2, pi), w0))
+                    s3 = va8(s3, vm8(expand8(sr3, pi), w0))
+                    s4 = va8(s4, vm8(expand8(sr4, pi), w0))
+                    s5 = va8(s5, vm8(expand8(sr5, pi), w0))
+                    s6 = va8(s6, vm8(expand8(sr6, pi), w0))
+                    s7 = va8(s7, vm8(expand8(sr7, pi), w0))
+                    let w1 = std.simd.i32x8.load_slice(pws, pi + 8)
+                    s0 = va8(s0, vm8(expand8(sr0, pi + 8), w1))
+                    s1 = va8(s1, vm8(expand8(sr1, pi + 8), w1))
+                    s2 = va8(s2, vm8(expand8(sr2, pi + 8), w1))
+                    s3 = va8(s3, vm8(expand8(sr3, pi + 8), w1))
+                    s4 = va8(s4, vm8(expand8(sr4, pi + 8), w1))
+                    s5 = va8(s5, vm8(expand8(sr5, pi + 8), w1))
+                    s6 = va8(s6, vm8(expand8(sr6, pi + 8), w1))
+                    s7 = va8(s7, vm8(expand8(sr7, pi + 8), w1))
+                }
+            }
+            if (np & 1) != 0 {
+                let w0 = std.simd.i32x8.load_slice(pw, p_off + pl2)
+                s0 = va8(s0, vm8(expand8(r0, pos + pl2), w0))
+                s1 = va8(s1, vm8(expand8(r1, pos + pl2), w0))
+                s2 = va8(s2, vm8(expand8(r2, pos + pl2), w0))
+                s3 = va8(s3, vm8(expand8(r3, pos + pl2), w0))
+                s4 = va8(s4, vm8(expand8(r4, pos + pl2), w0))
+                s5 = va8(s5, vm8(expand8(r5, pos + pl2), w0))
+                s6 = va8(s6, vm8(expand8(r6, pos + pl2), w0))
+                s7 = va8(s7, vm8(expand8(r7, pos + pl2), w0))
+            }
+            let sum01 = va8(va8(tr8_lo3(s0, s1), tr8_hi3(s0, s1)), bias8)
+            let sum23 = va8(va8(tr8_lo3(s2, s3), tr8_hi3(s2, s3)), bias8)
+            store_q22_16(sum01, sum23, mut packed, 0)
+            std.bytes.store_u32_le_slice(mut dst, o0 + at, std.bytes.load_u32_le(packed, 0))
+            std.bytes.store_u32_le_slice(mut dst, o1 + at, std.bytes.load_u32_le(packed, 4))
+            std.bytes.store_u32_le_slice(mut dst, o2 + at, std.bytes.load_u32_le(packed, 8))
+            std.bytes.store_u32_le_slice(mut dst, o3 + at, std.bytes.load_u32_le(packed, 12))
+            let sum45 = va8(va8(tr8_lo3(s4, s5), tr8_hi3(s4, s5)), bias8)
+            let sum67 = va8(va8(tr8_lo3(s6, s7), tr8_hi3(s6, s7)), bias8)
+            store_q22_16(sum45, sum67, mut packed, 0)
+            std.bytes.store_u32_le_slice(mut dst, o4 + at, std.bytes.load_u32_le(packed, 0))
+            std.bytes.store_u32_le_slice(mut dst, o5 + at, std.bytes.load_u32_le(packed, 4))
+            std.bytes.store_u32_le_slice(mut dst, o6 + at, std.bytes.load_u32_le(packed, 8))
+            std.bytes.store_u32_le_slice(mut dst, o7 + at, std.bytes.load_u32_le(packed, 12))
+        } else {
+            let base = window.offset.to_u64()
+            if base > weights.len() || count > weights.len() - base || pos > row_bytes || count * 4 > row_bytes - pos { return }
+            let s0 = std.simd.i32x4.splat(1 << 21)
+            let s1 = s0; let s2 = s0; let s3 = s0
+            let s4 = s0; let s5 = s0; let s6 = s0; let s7 = s0
+            for i in 0..count {
+                let w = std.simd.i32x4.splat(weights[base + i])
+                let pi = pos + i * 4
+                s0 = va4(s0, vm4(expand4(r0, pi), w))
+                s1 = va4(s1, vm4(expand4(r1, pi), w))
+                s2 = va4(s2, vm4(expand4(r2, pi), w))
+                s3 = va4(s3, vm4(expand4(r3, pi), w))
+                s4 = va4(s4, vm4(expand4(r4, pi), w))
+                s5 = va4(s5, vm4(expand4(r5, pi), w))
+                s6 = va4(s6, vm4(expand4(r6, pi), w))
+                s7 = va4(s7, vm4(expand4(r7, pi), w))
+            }
+            std.bytes.store_u32_le_slice(mut dst, o0 + at, pack4(s0))
+            std.bytes.store_u32_le_slice(mut dst, o1 + at, pack4(s1))
+            std.bytes.store_u32_le_slice(mut dst, o2 + at, pack4(s2))
+            std.bytes.store_u32_le_slice(mut dst, o3 + at, pack4(s3))
+            std.bytes.store_u32_le_slice(mut dst, o4 + at, pack4(s4))
+            std.bytes.store_u32_le_slice(mut dst, o5 + at, pack4(s5))
+            std.bytes.store_u32_le_slice(mut dst, o6 + at, pack4(s6))
+            std.bytes.store_u32_le_slice(mut dst, o7 + at, pack4(s7))
+        }
+    }
+}

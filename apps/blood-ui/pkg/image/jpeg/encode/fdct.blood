@@ -1,0 +1,447 @@
+/// SIMD 8x8 transpose, forward DCT, and `i16`/`i32` quantization kernels for JPEG encoding.
+namespace image.jpeg
+
+@inline(always)
+@overflow(wrap)
+priv fn zip_i16x8(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 16> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x16.from_array([
+        a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3],
+        a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7],
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pair_i16x16(x: i16, y: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([x, y, x, y, x, y, x, y, x, y, x, y, x, y, x, y])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn narrow_i32x8(v: simd<i32, 8>) -> simd<i16, 8> {
+    let a = v.to_array()
+    std.simd.i16x8.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn narrow_pair_i32x8(lo: simd<i32, 8>, hi: simd<i32, 8>) -> simd<i16, 16> {
+    let a = lo.to_array(); let b = hi.to_array()
+    std.simd.i16x16.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+        b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(),
+        b[4].to_i16(), b[5].to_i16(), b[6].to_i16(), b[7].to_i16(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tr16_lo1(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tr16_hi1(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tr16_lo2(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x8.from_array([a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tr16_hi2(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x8.from_array([a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tr16_lo3(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tr16_hi3(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = x.to_array(); let b = y.to_array()
+    std.simd.i16x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn transpose8_i16(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let t0 = tr16_lo1(v[0], v[1]); let t1 = tr16_hi1(v[0], v[1])
+    let t2 = tr16_lo1(v[2], v[3]); let t3 = tr16_hi1(v[2], v[3])
+    let t4 = tr16_lo1(v[4], v[5]); let t5 = tr16_hi1(v[4], v[5])
+    let t6 = tr16_lo1(v[6], v[7]); let t7 = tr16_hi1(v[6], v[7])
+    let u0 = tr16_lo2(t0, t2); let u1 = tr16_hi2(t0, t2)
+    let u2 = tr16_lo2(t1, t3); let u3 = tr16_hi2(t1, t3)
+    let u4 = tr16_lo2(t4, t6); let u5 = tr16_hi2(t4, t6)
+    let u6 = tr16_lo2(t5, t7); let u7 = tr16_hi2(t5, t7)
+    [
+        tr16_lo3(u0, u4), tr16_hi3(u0, u4), tr16_lo3(u1, u5), tr16_hi3(u1, u5),
+        tr16_lo3(u2, u6), tr16_hi3(u2, u6), tr16_lo3(u3, u7), tr16_hi3(u3, u7),
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn concat_i16x8(lo: simd<i16, 8>, hi: simd<i16, 8>) -> simd<i16, 16> {
+    let a = lo.to_array(); let b = hi.to_array()
+    std.simd.i16x16.from_array([
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn mulhi_u16x16(a: simd<i16, 16>, b: simd<u16, 16>) -> simd<i16, 16> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i16x16.from_array([
+        ((x[0].to_u16().to_u32() * y[0].to_u32()) >> 16).to_i16(),
+        ((x[1].to_u16().to_u32() * y[1].to_u32()) >> 16).to_i16(),
+        ((x[2].to_u16().to_u32() * y[2].to_u32()) >> 16).to_i16(),
+        ((x[3].to_u16().to_u32() * y[3].to_u32()) >> 16).to_i16(),
+        ((x[4].to_u16().to_u32() * y[4].to_u32()) >> 16).to_i16(),
+        ((x[5].to_u16().to_u32() * y[5].to_u32()) >> 16).to_i16(),
+        ((x[6].to_u16().to_u32() * y[6].to_u32()) >> 16).to_i16(),
+        ((x[7].to_u16().to_u32() * y[7].to_u32()) >> 16).to_i16(),
+        ((x[8].to_u16().to_u32() * y[8].to_u32()) >> 16).to_i16(),
+        ((x[9].to_u16().to_u32() * y[9].to_u32()) >> 16).to_i16(),
+        ((x[10].to_u16().to_u32() * y[10].to_u32()) >> 16).to_i16(),
+        ((x[11].to_u16().to_u32() * y[11].to_u32()) >> 16).to_i16(),
+        ((x[12].to_u16().to_u32() * y[12].to_u32()) >> 16).to_i16(),
+        ((x[13].to_u16().to_u32() * y[13].to_u32()) >> 16).to_i16(),
+        ((x[14].to_u16().to_u32() * y[14].to_u32()) >> 16).to_i16(),
+        ((x[15].to_u16().to_u32() * y[15].to_u32()) >> 16).to_i16(),
+    ])
+}
+
+/// Eight independent IJG forward transforms via exact `i16x16.madd` (`vpmaddwd`).
+/// Inputs are in `[-128, 127]` (pass 1) or `[-4096, 4096]` (pass 2), so every
+/// `i16` butterfly sum stays in `[-16384, 16384]` and outputs match the scalar
+/// Loeffler form bit-for-bit.
+@inline(always)
+@overflow(wrap)
+priv fn forward8_pass1(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let s0 = v[0] + v[7]; let s1 = v[1] + v[6]; let s2 = v[2] + v[5]; let s3 = v[3] + v[4]
+    let a = v[3] - v[4]; let b = v[2] - v[5]; let c = v[1] - v[6]; let d = v[0] - v[7]
+    let t0 = s0 + s3; let t1 = s1 + s2
+    let t23 = zip_i16x8(s1 - s2, s0 - s3)
+    let ad = zip_i16x8(a, d)
+    let bc = zip_i16x8(b, c)
+    let bias = lanes8(1024)
+    let n = lanes8(11)
+    let sh2 = std.simd.i16x8.splat(2i16)
+    [
+        (t0 + t1) << sh2,
+        narrow_i32x8((std.simd.i16x16.madd(ad, pair_i16x16(2260, 11363)) + std.simd.i16x16.madd(bc, pair_i16x16(6437, 9633)) + bias) >> n),
+        narrow_i32x8((std.simd.i16x16.madd(t23, pair_i16x16(4433, 10703)) + bias) >> n),
+        narrow_i32x8((std.simd.i16x16.madd(ad, pair_i16x16(-6436, 9633)) + std.simd.i16x16.madd(bc, pair_i16x16(-11362, -2259)) + bias) >> n),
+        (t0 - t1) << sh2,
+        narrow_i32x8((std.simd.i16x16.madd(ad, pair_i16x16(9633, 6437)) + std.simd.i16x16.madd(bc, pair_i16x16(2261, -11362)) + bias) >> n),
+        narrow_i32x8((std.simd.i16x16.madd(t23, pair_i16x16(-10704, 4433)) + bias) >> n),
+        narrow_i32x8((std.simd.i16x16.madd(ad, pair_i16x16(-11363, 2260)) + std.simd.i16x16.madd(bc, pair_i16x16(9633, -6436)) + bias) >> n),
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn forward8_pass2(v: [simd<i16, 8>; 8], odd_bias: i32) -> [simd<i16, 16>; 4] {
+    let s0 = v[0] + v[7]; let s1 = v[1] + v[6]; let s2 = v[2] + v[5]; let s3 = v[3] + v[4]
+    let a = v[3] - v[4]; let b = v[2] - v[5]; let c = v[1] - v[6]; let d = v[0] - v[7]
+    let t0w = std.simd.i32x8.widen_i16(s0 + s3)
+    let t1w = std.simd.i32x8.widen_i16(s1 + s2)
+    let t23 = zip_i16x8(s1 - s2, s0 - s3)
+    let ad = zip_i16x8(a, d)
+    let bc = zip_i16x8(b, c)
+    let ebias = lanes8(16384)
+    let obias = lanes8(odd_bias)
+    let n = lanes8(15)
+    let r0 = (t0w + t1w + lanes8(2)) >> lanes8(2)
+    let r1 = (std.simd.i16x16.madd(ad, pair_i16x16(2260, 11363)) + std.simd.i16x16.madd(bc, pair_i16x16(6437, 9633)) + obias) >> n
+    let r2 = (std.simd.i16x16.madd(t23, pair_i16x16(4433, 10703)) + ebias) >> n
+    let r3 = (std.simd.i16x16.madd(ad, pair_i16x16(-6436, 9633)) + std.simd.i16x16.madd(bc, pair_i16x16(-11362, -2259)) + obias) >> n
+    let r4 = (t0w - t1w + lanes8(2)) >> lanes8(2)
+    let r5 = (std.simd.i16x16.madd(ad, pair_i16x16(9633, 6437)) + std.simd.i16x16.madd(bc, pair_i16x16(2261, -11362)) + obias) >> n
+    let r6 = (std.simd.i16x16.madd(t23, pair_i16x16(-10704, 4433)) + ebias) >> n
+    let r7 = (std.simd.i16x16.madd(ad, pair_i16x16(-11363, 2260)) + std.simd.i16x16.madd(bc, pair_i16x16(9633, -6436)) + obias) >> n
+    [
+        narrow_pair_i32x8(r0, r1),
+        narrow_pair_i32x8(r2, r3),
+        narrow_pair_i32x8(r4, r5),
+        narrow_pair_i32x8(r6, r7),
+    ]
+}
+
+@derive(Copy, Eq)
+priv enum QuantMode {
+    /// All divisors in `2..=70`: `mulhi_u16(b, r0)`.
+    Direct,
+    /// All divisors in `5..=255`: `mulhi_u16(b, r0) >> 2`.
+    Shift2,
+    /// All divisors in `1..=70`: `mulhi_u16(b, r0) | (b & d1)`.
+    WithOne,
+    /// Mixed table: `r0 | (r4 >> 4) | d1`.
+    General,
+}
+
+@derive(Copy)
+priv struct Quantizer {
+    bias: [i16; 64],
+    r0: [u16; 64],
+    r4: [u16; 64],
+    d1: [i16; 64],
+    mode: QuantMode,
+}
+
+/// Precompute rounding bias and exact 16-bit reciprocal multipliers for every reachable
+/// `b <= (8192 + 4 * d) >> 3` (from `|pass2| <= 8192`, `d <= 255`).
+priv fn quantizer(q: [u16; 64]) -> Quantizer {
+    let result = Quantizer { bias: [0; 64], r0: [0; 64], r4: [0; 64], d1: [0; 64], mode: .Direct }
+    let min_d: u32 = 255u32
+    let max_d: u32 = 1u32
+    for i in 0..64u32 {
+        let d = q[i].to_u32()
+        result.bias[i] = (4u32 * d).to_i16()
+        if d < min_d { min_d = d }
+        if d > max_d { max_d = d }
+    }
+    if min_d >= 2u32 && max_d <= 70u32 {
+        for i in 0..64u32 {
+            let d = q[i].to_u32()
+            result.r0[i] = ((65536u32 + d - 1u32) / d).to_u16()
+        }
+        result.mode = .Direct
+    } else if min_d >= 5u32 {
+        for i in 0..64u32 {
+            let d = q[i].to_u32()
+            result.r0[i] = ((262144u32 + d - 1u32) / d).to_u16()
+        }
+        result.mode = .Shift2
+    } else if max_d <= 70u32 {
+        for i in 0..64u32 {
+            let d = q[i].to_u32()
+            if d == 1u32 { result.d1[i] = -1i16 }
+            else { result.r0[i] = ((65536u32 + d - 1u32) / d).to_u16() }
+        }
+        result.mode = .WithOne
+    } else {
+        for i in 0..64u32 {
+            let d = q[i].to_u32()
+            if d == 1u32 { result.d1[i] = -1i16 }
+            else if d <= 70u32 { result.r0[i] = ((65536u32 + d - 1u32) / d).to_u16() }
+            else { result.r4[i] = ((1048576u32 + d - 1u32) / d).to_u16() }
+        }
+        result.mode = .General
+    }
+    result
+}
+
+/// Populate the map from each eight-lane inverted zero mask (`value == 0`) for one
+/// row to AC positions in zigzag scan order (bit 0 cleared), in place.
+pub fn init_ac_positions(mut positions: [u64; 2048]) {
+    for k in 1..64u64 {
+        let slot = ZIGZAG[k].to_u64()
+        let row = slot >> 3
+        let bit = 1u64 << (slot & 7)
+        let base = row * 256
+        let kbit = 1u64 << k
+        for inv in 0..255u64 {
+            if (inv & bit) == 0 {
+                positions[base + inv] |= kbit
+            }
+        }
+    }
+}
+
+/// In-lane AVX2 32-lane zero bitmask over non-negative `i16` (`vpackuswb`).
+/// Returns bytes in `[lo[0..8], hi[0..8], lo[8..16], hi[8..16]]` order.
+@inline(always)
+@overflow(wrap)
+priv fn zero_mask32(lo: simd<i16, 16>, hi: simd<i16, 16>) -> u64 {
+    let zero = std.simd.i16x16.splat(0i16)
+    let c255 = std.simd.i16x16.splat(255i16)
+    let a = std.simd.i16x16.min(std.simd.i16x16.max(lo, zero), c255).to_array()
+    let b = std.simd.i16x16.min(std.simd.i16x16.max(hi, zero), c255).to_array()
+    let packed = std.simd.u8x32.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(),
+        a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(),
+        b[4].to_u8(), b[5].to_u8(), b[6].to_u8(), b[7].to_u8(),
+        a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(),
+        a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+        b[8].to_u8(), b[9].to_u8(), b[10].to_u8(), b[11].to_u8(),
+        b[12].to_u8(), b[13].to_u8(), b[14].to_u8(), b[15].to_u8(),
+    ])
+    std.simd.boolx32.bitmask(packed == std.simd.u8x32.splat(0u8)).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quant_pair_mode(row: simd<i16, 16>, at: u64, mut out: [i16; 256], quant: view Quantizer, mask_low3: bool, mode: QuantMode) -> simd<i16, 16> {
+    let zero = std.simd.i16x16.splat(0i16)
+    let sign = row >> std.simd.i16x16.splat(15i16)
+    let raw_mag = std.simd.i16x16.max(row, zero - row)
+    let mag = if mask_low3 { raw_mag & std.simd.i16x16.splat(-8i16) } else { raw_mag }
+    let biased = (mag + std.simd.i16x16.load_slice(quant.bias, at)) >> std.simd.i16x16.splat(3i16)
+    let v0 = mulhi_u16x16(biased, std.simd.u16x16.load_slice(quant.r0, at))
+    let value = if mode is .Direct { v0 }
+        else if mode is .Shift2 { v0 >> std.simd.i16x16.splat(2i16) }
+        else if mode is .WithOne { v0 | (biased & std.simd.i16x16.load_slice(quant.d1, at)) }
+        else { v0 | (mulhi_u16x16(biased, std.simd.u16x16.load_slice(quant.r4, at)) >> std.simd.i16x16.splat(4i16)) | (biased & std.simd.i16x16.load_slice(quant.d1, at)) }
+    std.simd.i16x16.store_slice((value ^ sign) - sign, mut out, at)
+    value
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quantize_4pairs(p0: simd<i16, 16>, p1: simd<i16, 16>, p2: simd<i16, 16>, p3: simd<i16, 16>,
+    mut out: [i16; 256], quant: view Quantizer, positions: view [u64; 2048], mask_low3: bool, mode: QuantMode) -> u64 {
+    let v0 = quant_pair_mode(p0, 0, mut out, quant, mask_low3, mode)
+    let v1 = quant_pair_mode(p1, 16, mut out, quant, mask_low3, mode)
+    let m0 = zero_mask32(v0, v1)
+    let v2 = quant_pair_mode(p2, 32, mut out, quant, mask_low3, mode)
+    let v3 = quant_pair_mode(p3, 48, mut out, quant, mask_low3, mode)
+    let m1 = zero_mask32(v2, v3)
+    positions[m0 & 255]
+        | positions[512 + ((m0 >> 8) & 255)]
+        | positions[256 + ((m0 >> 16) & 255)]
+        | positions[768 + ((m0 >> 24) & 255)]
+        | positions[1024 + (m1 & 255)]
+        | positions[1536 + ((m1 >> 8) & 255)]
+        | positions[1280 + ((m1 >> 16) & 255)]
+        | positions[1792 + ((m1 >> 24) & 255)]
+}
+
+@overflow(wrap)
+priv fn fdct_quant_shift2(data: view [i16; 64], mut out: [i16; 256], quant: view Quantizer, positions: view [u64; 2048], odd_bias: i32, mask_low3: bool) -> u64 {
+    let pass1 = forward8_pass1(transpose8_i16(load_rows_i16(data)))
+    let pairs = forward8_pass2(transpose8_i16(pass1), odd_bias)
+    quantize_4pairs(pairs[0], pairs[1], pairs[2], pairs[3], mut out, quant, positions, mask_low3, .Shift2)
+}
+
+@overflow(wrap)
+priv fn fdct_quant_d1(data: view [i16; 64], mut out: [i16; 256], quant: view Quantizer, positions: view [u64; 2048], odd_bias: i32, mask_low3: bool) -> u64 {
+    let pass1 = forward8_pass1(transpose8_i16(load_rows_i16(data)))
+    let pairs = forward8_pass2(transpose8_i16(pass1), odd_bias)
+    quantize_4pairs(pairs[0], pairs[1], pairs[2], pairs[3], mut out, quant, positions, mask_low3, .WithOne)
+}
+
+@cold
+@overflow(wrap)
+priv fn fdct_quant_general(data: view [i16; 64], mut out: [i16; 256], quant: view Quantizer, positions: view [u64; 2048], odd_bias: i32, mask_low3: bool) -> u64 {
+    let pass1 = forward8_pass1(transpose8_i16(load_rows_i16(data)))
+    let pairs = forward8_pass2(transpose8_i16(pass1), odd_bias)
+    quantize_4pairs(pairs[0], pairs[1], pairs[2], pairs[3], mut out, quant, positions, mask_low3, .General)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_rows_i16(data: view [i16; 64]) -> [simd<i16, 8>; 8] {
+    let s: [i16] = data[0..64]
+    [
+        std.simd.i16x8.load_slice(s, 0), std.simd.i16x8.load_slice(s, 8),
+        std.simd.i16x8.load_slice(s, 16), std.simd.i16x8.load_slice(s, 24),
+        std.simd.i16x8.load_slice(s, 32), std.simd.i16x8.load_slice(s, 40),
+        std.simd.i16x8.load_slice(s, 48), std.simd.i16x8.load_slice(s, 56),
+    ]
+}
+
+/// 4:4:4 forward DCT and quantization: retains the 1024 second-pass odd bias
+/// and truncates magnitudes by 8 before rounding to nearest.
+priv struct Quantizer32 {
+    bias: [i32; 64],
+    reciprocal: [i32; 64],
+}
+
+priv fn quantizer32(q: [u16; 64]) -> Quantizer32 {
+    let result = Quantizer32 { bias: [0; 64], reciprocal: [0; 64] }
+    for i in 0..64u32 {
+        let divisor = q[i].to_i32()
+        result.bias[i] = 4 * divisor
+        result.reciprocal[i] = (1048576 + divisor - 1) / divisor
+    }
+    result
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn forward8_i32(v: [simd<i32, 8>; 8], shift: i32, odd_bias: i32) -> [simd<i32, 8>; 8] {
+    let s0 = v[0] + v[7]; let s1 = v[1] + v[6]; let s2 = v[2] + v[5]; let s3 = v[3] + v[4]
+    let a = v[3] - v[4]; let b = v[2] - v[5]; let c = v[1] - v[6]; let d = v[0] - v[7]
+    let t0 = s0 + s3; let t1 = s1 + s2; let t2 = s1 - s2; let t3 = s0 - s3
+    let bias = lanes8(1 << (shift - 1))
+    let even = (t2 + t3) * lanes8(4433) + bias
+    let z1 = (a + d) * lanes8(7373)
+    let z2 = (b + c) * lanes8(20995)
+    let z5 = (a + c + b + d) * lanes8(9633) + lanes8(odd_bias)
+    let z3 = z5 - (a + c) * lanes8(16069)
+    let z4 = z5 - (b + d) * lanes8(3196)
+    let n = lanes8(shift)
+    [
+        (((t0 + t1) << lanes8(13)) + bias) >> n,
+        (d * lanes8(12299) - z1 + z4) >> n,
+        (even + t3 * lanes8(6270)) >> n,
+        (c * lanes8(25172) - z2 + z3) >> n,
+        (((t0 - t1) << lanes8(13)) + bias) >> n,
+        (b * lanes8(16819) - z2 + z4) >> n,
+        (even - t2 * lanes8(15137)) >> n,
+        (a * lanes8(2446) - z1 + z3) >> n,
+    ]
+}
+
+@overflow(wrap)
+priv fn fdct_quant(data: view [i32; 64], mut out: [i16; 256], quant: view Quantizer32, positions: view [u64; 2048]) -> u64 {
+    let zero = lanes8(0)
+    let d: [i32] = data[0..64]
+    let rows = [
+        std.simd.i32x8.load_slice(d, 0), std.simd.i32x8.load_slice(d, 8),
+        std.simd.i32x8.load_slice(d, 16), std.simd.i32x8.load_slice(d, 24),
+        std.simd.i32x8.load_slice(d, 32), std.simd.i32x8.load_slice(d, 40),
+        std.simd.i32x8.load_slice(d, 48), std.simd.i32x8.load_slice(d, 56),
+    ]
+    let pass1 = forward8_i32(transpose8_fast(rows), 11, 1024)
+    let v = forward8_i32(transpose8_fast(pass1), 15, 1024)
+    let active: u64 = 0
+    for i in 0..8u64 {
+        let at = i * 8
+        let row = v[i]
+        let sign = row >> lanes8(31)
+        let mag = std.simd.i32x8.max(row, zero - row) & lanes8(-8)
+        let biased = (mag + std.simd.i32x8.load_slice(quant.bias, at)) >> lanes8(3)
+        let value = (biased * std.simd.i32x8.load_slice(quant.reciprocal, at)) >> lanes8(20)
+        std.simd.i16x8.store_slice(narrow_i32x8((value ^ sign) - sign), mut out, at)
+        let inv = std.simd.boolx8.bitmask(value == zero).to_u64()
+        active |= positions[i * 256 + (inv & 255)]
+    }
+    active
+}
+
+/// 4:2:0 fixed-point mode: no truncation mask and 16384 odd pass bias.
+@overflow(wrap)
+priv fn fdct_quant_420(data: view [i16; 64], mut out: [i16; 256], quant: view Quantizer, positions: view [u64; 2048]) -> u64 {
+    if quant.mode != .Direct {
+        if quant.mode is .Shift2 { return fdct_quant_shift2(data, mut out, quant, positions, 16384, false) }
+        if quant.mode is .WithOne { return fdct_quant_d1(data, mut out, quant, positions, 16384, false) }
+        return fdct_quant_general(data, mut out, quant, positions, 16384, false)
+    }
+    let pass1 = forward8_pass1(transpose8_i16(load_rows_i16(data)))
+    let pairs = forward8_pass2(transpose8_i16(pass1), 16384)
+    quantize_4pairs(pairs[0], pairs[1], pairs[2], pairs[3], mut out, quant, positions, false, .Direct)
+}

@@ -29,7 +29,7 @@ pub enum Tool {
 }
 
 /// Части тела для «одежды»: прямоугольники развёртки основного и второго слоя (x, y, w, h).
-const PARTS: [(&str, &[[usize; 4]], &[[usize; 4]]); 4] = [
+pub(crate) const PARTS: [(&str, &[[usize; 4]], &[[usize; 4]]); 4] = [
     ("Голова", &[[0, 0, 32, 16]], &[[32, 0, 32, 16]]),
     ("Тело", &[[16, 16, 24, 16]], &[[16, 32, 24, 16]]),
     ("Руки", &[[40, 16, 16, 16], [32, 48, 16, 16]], &[[40, 32, 16, 16], [48, 48, 16, 16]]),
@@ -56,7 +56,7 @@ fn cubes(slim: bool) -> Vec<(usize, usize, usize, usize, usize, bool)> {
 }
 
 /// Грани всех кубов: (x, y, w, h, второй слой).
-fn faces(slim: bool) -> Vec<(usize, usize, usize, usize, bool)> {
+pub(crate) fn faces(slim: bool) -> Vec<(usize, usize, usize, usize, bool)> {
     let mut out = vec![];
     for (u, v, w, h, d, o) in cubes(slim) {
         for (x, y, fw, fh) in [(u + d, v, w, d), (u + d + w, v, w, d), (u, v + d, d, h), (u + d, v + d, w, h), (u + d + w, v + d, d, h), (u + 2 * d + w, v + d, w, h)] {
@@ -147,35 +147,35 @@ pub struct SkinEditor {
     pub name: String,
     pub slim: bool,
     pub favorite: bool,
-    orig: Vec<Px>,
+    pub(crate) orig: Vec<Px>,
     pub donor: Option<Donor>,
-    take: [bool; 4],
-    outer_only: bool,
-    edits: HashMap<usize, Px>,
-    undo: Vec<HashMap<usize, Option<Px>>>,
-    redo: Vec<HashMap<usize, Option<Px>>>,
-    stroke: Option<HashMap<usize, Option<Px>>>,
-    last_texel: Option<(usize, usize)>,
-    mixed: Vec<Px>,
-    composed: Vec<Px>,
-    tex: Option<TextureHandle>,
-    dirty: bool,
-    tool: Tool,
-    color: Color32,
-    recent: Vec<Color32>,
+    pub(crate) take: [bool; 4],
+    pub(crate) outer_only: bool,
+    pub(crate) edits: HashMap<usize, Px>,
+    pub(crate) undo: Vec<HashMap<usize, Option<Px>>>,
+    pub(crate) redo: Vec<HashMap<usize, Option<Px>>>,
+    pub(crate) stroke: Option<HashMap<usize, Option<Px>>>,
+    pub(crate) last_texel: Option<(usize, usize)>,
+    pub(crate) mixed: Vec<Px>,
+    pub(crate) composed: Vec<Px>,
+    pub(crate) tex: Option<TextureHandle>,
+    pub(crate) dirty: bool,
+    pub(crate) tool: Tool,
+    pub(crate) color: Color32,
+    pub(crate) recent: Vec<Color32>,
     /// 0 — основной слой, 1 — второй
-    layer: usize,
-    show_overlay: bool,
-    yaw: f32,
-    pitch: f32,
-    zoom: f32,
+    pub(crate) layer: usize,
+    pub(crate) show_overlay: bool,
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+    pub(crate) zoom: f32,
     pub nick: String,
     pub nick_src: usize,
     pub busy: bool,
-    changed: bool,
+    pub(crate) changed: bool,
 }
 
-const PALETTE: [u32; 16] = [
+pub(crate) const PALETTE: [u32; 16] = [
     0x000000, 0x3f3f46, 0x9a9aa6, 0xffffff, 0x7a4a2a, 0xc68642, 0xf1c27d, 0xffdbac, 0xd8263a, 0xff8a1f, 0xffd23f, 0x3fae4f, 0x2e9e9e, 0x2f2cf8, 0x7d3cff, 0xe0679f,
 ];
 
@@ -228,7 +228,7 @@ impl SkinEditor {
     }
 
     /// Исходник + части донора, потом правки кистью.
-    fn recompose(&mut self) {
+    pub(crate) fn recompose(&mut self) {
         let mut m = self.orig.clone();
         if let Some(d) = &self.donor {
             for (k, (_, base, outer)) in PARTS.iter().enumerate() {
@@ -279,14 +279,14 @@ impl SkinEditor {
         self.dirty = true;
     }
 
-    fn begin_stroke(&mut self) {
+    pub(crate) fn begin_stroke(&mut self) {
         if self.stroke.is_none() {
             self.stroke = Some(HashMap::new());
             self.last_texel = None;
         }
     }
 
-    fn end_stroke(&mut self) {
+    pub(crate) fn end_stroke(&mut self) {
         if let Some(st) = self.stroke.take()
             && !st.is_empty()
         {
@@ -300,7 +300,7 @@ impl SkinEditor {
         self.last_texel = None;
     }
 
-    fn swap_history(&mut self, back: bool) {
+    pub(crate) fn swap_history(&mut self, back: bool) {
         let Some(rec) = (if back { self.undo.pop() } else { self.redo.pop() }) else { return };
         let mut inverse = HashMap::new();
         for (i, v) in rec {
@@ -315,7 +315,7 @@ impl SkinEditor {
     }
 
     /// Применить инструмент к пикселю (x, y) развёртки.
-    fn apply_tool(&mut self, x: usize, y: usize) {
+    pub(crate) fn apply_tool(&mut self, x: usize, y: usize) {
         let Some(outer) = layer_of(self.slim, x, y) else { return };
         if outer != (self.layer == 1) {
             return;

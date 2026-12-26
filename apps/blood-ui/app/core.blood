@@ -1,0 +1,66 @@
+/// Разбор значений JSON и слова для чисел.
+namespace trolllauncher_blood.core
+
+pub struct Instance {
+    pub id: str
+    pub name: str
+    pub game: str
+    pub loader: str
+    pub icon: str = ""
+    /// Группа, как в Prism Launcher: номер и имя.
+    pub gid: str = ""
+    pub group: str = ""
+    /// «26 мин назад» и время в игре словами
+    pub ago: str = ""
+    pub played: str = ""
+    /// Последний запуск местным временем: «26.12.2026 01:56».
+    pub day: str = ""
+    pub seconds: u64 = 0
+    /// Ещё устанавливается
+    pub busy: bool = false
+    pub horizon: bool = false
+}
+
+/// Строка по ключу; "" — если ключа нет или там не строка.
+pub fn text(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x { .Str { value } => value.clone(), .Number { value } => value.text.clone(), _ => "" }
+        .None => ""
+    }
+}
+pub fn number(v: std.json.Value, key: str) -> u64 { std.num.parse_u64(text(v, key)) ?? 0 }
+pub fn real(v: std.json.Value, key: str) -> f32 { std.num.parse_f32(text(v, key)) ?? 0.0 }
+
+/// Время как в строке статуса Prism: «3д 15ч 17мин», «4мин 26с».
+pub fn prism_time(n: u64) -> str {
+    let (d, h, m, s) = (n / 86400, n / 3600 % 24, n / 60 % 60, n % 60)
+    if d > 0 { "${d}д ${h}ч ${m}мин" } else if h > 0 { "${h}ч ${m}мин" } else if m > 0 { "${m}мин ${s}с" } else { "${s}с" }
+}
+
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Время игры в шапке: «4:05» или «1:04:05».
+pub fn clock(n: u64) -> str {
+    let (h, m, s) = (n / 3600, n / 60 % 60, n % 60)
+    if h > 0 { "$h:${two(m)}:${two(s)}" } else { "$m:${two(s)}" }
+}
+
+/// 269300000 → "269,3 млн".
+pub fn short_num(n: u64) -> str {
+    if n >= 1_000_000 { let t = (n + 50_000) / 100_000; "${t / 10},${t % 10} млн" }
+    else if n >= 1_000 { let t = (n + 50) / 100; "${t / 10},${t % 10} тыс" }
+    else { "$n" }
+}
+
+/// «1 мод», «2 мода», «5 модов».
+pub fn plural(n: u64, one: str, few: str, many: str) -> str {
+    let w = if n % 100 >= 11 && n % 100 <= 14 { many } else if n % 10 == 1 { one } else if n % 10 >= 2 && n % 10 <= 4 { few } else { many }
+    "$n $w"
+}
+
+pub fn loader_name(l: str) -> str {
+    match l { "neoforge" => "NeoForge", "forge" => "Forge", "fabric" => "Fabric", "quilt" => "Quilt", "" | "vanilla" => "Vanilla", _ => l.clone() }
+}
+
+/// Команда окна с координатами нажатия: `{…}` → `{…,"x":1,"y":2}`.
+pub fn with_point(line: str, x: f32, y: f32) -> str { "${line[0..line.len() - 1]},\"x\":${std.f32.round(std.f32.max(x, 0.0)).to_u64()},\"y\":${std.f32.round(std.f32.max(y, 0.0)).to_u64()}}" }

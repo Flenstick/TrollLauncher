@@ -1,0 +1,65 @@
+namespace trolllauncher_blood.core_tests
+
+test "number words" {
+    assert trolllauncher_blood.core.short_num(269_300_000) == "269,3 млн"
+    assert trolllauncher_blood.core.short_num(999) == "999"
+    assert trolllauncher_blood.core.plural(1, "мод", "мода", "модов") == "1 мод"
+    assert trolllauncher_blood.core.plural(12, "мод", "мода", "модов") == "12 модов"
+    assert trolllauncher_blood.core.plural(22, "мод", "мода", "модов") == "22 мода"
+}
+
+test "prism time" {
+    assert trolllauncher_blood.core.prism_time(42) == "42с"
+    assert trolllauncher_blood.core.prism_time(622) == "10мин 22с"
+    assert trolllauncher_blood.core.prism_time(7260) == "2ч 1мин"
+    assert trolllauncher_blood.core.prism_time(90061) == "1д 1ч 1мин"
+    assert trolllauncher_blood.core.clock(65) == "1:05"
+    assert trolllauncher_blood.core.clock(3725) == "1:02:05"
+}
+
+test "commands are valid json" {
+    let line = trolllauncher_blood.view.cmd_with("mod", [("id", "a\"b"), ("f", "mods/x\\y\n.jar")], [("v", "true")])
+    let v = std.json.decode<std.json.Value>(line)?
+    assert trolllauncher_blood.core.text(v, "id") == "a\"b"
+    assert trolllauncher_blood.core.text(v, "f") == "mods/x\\y\n.jar"
+    assert trolllauncher_blood.host.yes(v, "v")
+    let p = std.json.decode<std.json.Value>(trolllauncher_blood.core.with_point(line, 12.4, 7.0))?
+    assert trolllauncher_blood.core.number(p, "x") == 12 && trolllauncher_blood.core.number(p, "y") == 7
+}
+
+test "pictures" {
+    let p = trolllauncher_blood.art.pattern("local:x", 64)
+    assert p.px.len() == 64 * 64 * 4
+    let s = trolllauncher_blood.art.fit(p, 16, 16)
+    assert s.w == 16 && s.px[3] == 255u8
+    trolllauncher_blood.art.round(mut s, 5.0)
+    assert s.px[3] == 0u8
+    assert s.px[(8 * 16 + 8) * 4 + 3] == 255u8
+    // одинаковый цвет остаётся собой и при уменьшении, и при увеличении
+    let one = trolllauncher_blood.art.Pic { w: 1, h: 1, px: [10u8, 20u8, 30u8, 255u8] }
+    let big = trolllauncher_blood.art.fit(one, 3, 3)
+    assert big.px[32] == 10u8 && big.px[35] == 255u8
+}
+
+test "a skin is drawn without holes" {
+    let tex = trolllauncher_blood.art.Pic.new(64, 64)
+    for i in 0..64 * 64u64 { tex.px[i * 4] = 200u8; tex.px[i * 4 + 3] = 255u8 }
+    for turn in 0..24u64 {
+        let p = trolllauncher_blood.art.pose(tex, false, 200, 360, 10.0, turn.to_f32() * 0.262, -0.1, 0.0, 0.0, true)
+        // внутри туловища каждая точка закрашена
+        for y in 120..200u64 { for x in 92..108u64 { assert p.px[(y * 200 + x) * 4 + 3] == 255u8 } }
+        assert p.px[3] == 0u8
+    }
+}
+
+test "editor sheet keeps colours of the active layer" {
+    let tex = trolllauncher_blood.art.Pic.new(64, 64)
+    let i = (10 * 64 + 10) * 4
+    tex.px[i] = 250u8
+    tex.px[i + 3] = 255u8
+    let p = trolllauncher_blood.art.sheet2d(tex, false, 0, 8)
+    let q = ((10 * 8 + 4) * 512 + 10 * 8 + 4) * 4
+    assert p.w == 512 && p.px[q] == 250u8 && p.px[q + 1] == 0u8
+    let dim = trolllauncher_blood.art.sheet2d(tex, false, 1, 8)
+    assert dim.px[q] < 120u8
+}

@@ -1,0 +1,649 @@
+/// Vertical-first exact split-16 `i16x16.madd` resize path for downscales (`out_h < source.h`).
+/// Because `((vhi + (vlo >> 16)) + bias) >> 12 == (sum_Z + 2^27) >> 28` is exact in Z, running
+/// the contiguous vertical pass on `u8` (or centered premul `i16`) first produces bit-identical
+/// output to horizontal-first `try_resize_split16` while shrinking the horizontal pass by `sh/dh`.
+namespace image
+
+/// Split one `zip16_lo`/`zip16_hi`-ordered 4-pixel accumulator pair into pair-interleaved `dst_lo`/`dst_hi` (32 B).
+/// Packs into two 32-byte stores (`vmovdqu %ymm`) via a staging array eliminated by LLVM SROA.
+@inline(always)
+@overflow(wrap)
+pub fn store_vfirst_group(va: simd<i32, 8>, vb: simd<i32, 8>, mut dst_lo: [u8], mut dst_hi: [u8], bx: u64) {
+    if dst_lo.len() < 32 || dst_hi.len() < 32 || bx > dst_lo.len() - 32 || bx > dst_hi.len() - 32 { return }
+    let round16 = std.simd.i32x8.splat(32768)
+    let rg = tr8_lo1(va, vb)
+    let ba = tr8_hi1(va, vb)
+    let v01 = tr8_lo3(rg, ba)
+    let v23 = tr8_hi3(rg, ba)
+    let buf = [0u8; 32]
+    pack_i32x8_lo16(v01).store(mut buf, 0)
+    pack_i32x8_lo16(v23).store(mut buf, 16)
+    std.simd.u8x32.load(buf, 0).store(mut dst_lo, bx)
+    pack_i32x8_lo16(vsar8(vadd8(v01, round16), 16)).store(mut buf, 0)
+    pack_i32x8_lo16(vsar8(vadd8(v23, round16), 16)).store(mut buf, 16)
+    std.simd.u8x32.load(buf, 0).store(mut dst_hi, bx)
+}
+
+/// Horizontal 4-row opaque pass from vertical-first linear split-16 buffers directly to RGBA8 `out`.
+/// Uses 8 `i32x8` accumulators (`l0..l3`, `h0..h3`), 1 weight vector, and 1 shuffle mask (0 spills),
+/// initializing accumulators directly from quad 0 to skip 8 `vpxor` + 8 `vpaddd` per pixel.
+pub fn horiz_4rows_vfirst_opaque(
+    tmp_lo: [u8], tmp_hi: [u8], row_stride: u64, row_need: u64,
+    windows: [Window], q_weights: [i16], q_offset: [u32],
+    out_w: u32, mut out: [u8], out_stride: u64,
+) {
+    let ow = out_w.to_u64()
+    if ow == 0 || row_need == 0 || windows.len() < ow || q_offset.len() < ow { return }
+    if ow > out_stride / 4 { return }
+    let olen = out.len()
+    let ob = ow * 4
+    if ob > olen || out_stride > (olen - ob) / 3 { return }
+    let o1 = out_stride; let o2 = out_stride * 2; let o3 = out_stride * 3
+    if o2 > olen || ob > olen - o2 || o3 > olen || ob > olen - o3 { return }
+    let tlen = std.num.min<u64>(tmp_lo.len(), tmp_hi.len())
+    if row_need > tlen || row_stride > (tlen - row_need) / 3 { return }
+    let lo0 = tmp_lo[0..row_need]
+    let lo1 = tmp_lo[row_stride..row_stride + row_need]
+    let lo2 = tmp_lo[row_stride * 2..row_stride * 2 + row_need]
+    let lo3 = tmp_lo[row_stride * 3..row_stride * 3 + row_need]
+    let hi0 = tmp_hi[0..row_need]
+    let hi1 = tmp_hi[row_stride..row_stride + row_need]
+    let hi2 = tmp_hi[row_stride * 2..row_stride * 2 + row_need]
+    let hi3 = tmp_hi[row_stride * 3..row_stride * 3 + row_need]
+    let qwlen = q_weights.len()
+    let ws = windows[0..ow]
+    let qos = q_offset[0..ow]
+    let alpha_ff = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let bias = std.simd.i32x8.splat(1 << 11)
+    let pb = [0u8; 16]
+    let lim_o = if ob >= 4 { olen - 4 - o3 } else { 0 }
+    for x in 0..ow {
+        let w = ws[x]
+        let pos = w.start.to_u64() * 8
+        let cnt = w.count.to_u64()
+        let nq = (cnt + 3) >> 2
+        let at = x * 4
+        if nq == 0 {
+            if at + 4 <= ob {
+                std.bytes.store_u32_le_slice(mut out, at, 0xff00_0000u32)
+                std.bytes.store_u32_le_slice(mut out, o1 + at, 0xff00_0000u32)
+                std.bytes.store_u32_le_slice(mut out, o2 + at, 0xff00_0000u32)
+                std.bytes.store_u32_le_slice(mut out, o3 + at, 0xff00_0000u32)
+            }
+            continue
+        }
+        let bl = nq * 32
+        let wl = nq * 16
+        let qo = qos[x].to_u64()
+        if pos > row_need || bl > row_need - pos || qo > qwlen || wl > qwlen - qo { return }
+        let sl0 = lo0[pos..pos + bl]; let sl1 = lo1[pos..pos + bl]
+        let sl2 = lo2[pos..pos + bl]; let sl3 = lo3[pos..pos + bl]
+        let sh0 = hi0[pos..pos + bl]; let sh1 = hi1[pos..pos + bl]
+        let sh2 = hi2[pos..pos + bl]; let sh3 = hi3[pos..pos + bl]
+        let qw = q_weights[qo..qo + wl]
+        let w0 = std.simd.i16x16.load_slice(qw, 0)
+        let l0 = std.simd.i16x16.load(sl0, 0).madd(w0)
+        let h0 = std.simd.i16x16.load(sh0, 0).madd(w0)
+        let l1 = std.simd.i16x16.load(sl1, 0).madd(w0)
+        let h1 = std.simd.i16x16.load(sh1, 0).madd(w0)
+        let l2 = std.simd.i16x16.load(sl2, 0).madd(w0)
+        let h2 = std.simd.i16x16.load(sh2, 0).madd(w0)
+        let l3 = std.simd.i16x16.load(sl3, 0).madd(w0)
+        let h3 = std.simd.i16x16.load(sh3, 0).madd(w0)
+        for q in 1..nq {
+            let bo = q * 32
+            let wv = std.simd.i16x16.load_slice(qw, q * 16)
+            l0 = vadd8(l0, std.simd.i16x16.load(sl0, bo).madd(wv))
+            h0 = vadd8(h0, std.simd.i16x16.load(sh0, bo).madd(wv))
+            l1 = vadd8(l1, std.simd.i16x16.load(sl1, bo).madd(wv))
+            h1 = vadd8(h1, std.simd.i16x16.load(sh1, bo).madd(wv))
+            l2 = vadd8(l2, std.simd.i16x16.load(sl2, bo).madd(wv))
+            h2 = vadd8(h2, std.simd.i16x16.load(sh2, bo).madd(wv))
+            l3 = vadd8(l3, std.simd.i16x16.load(sl3, bo).madd(wv))
+            h3 = vadd8(h3, std.simd.i16x16.load(sh3, bo).madd(wv))
+        }
+        let r01 = std.simd.i32x8.clamp(vsar8(vadd8(vadd8(fold_pair8(h0, h1), vsar8(fold_pair8(l0, l1), 16)), bias), 12), 0, 255)
+        let r23 = std.simd.i32x8.clamp(vsar8(vadd8(vadd8(fold_pair8(h2, h3), vsar8(fold_pair8(l2, l3), 16)), bias), 12), 0, 255)
+        (pack_u8lanes16(r01, r23) | alpha_ff).store(mut pb, 0)
+        if at <= lim_o {
+            std.bytes.store_u32_le_slice(mut out, at, std.bytes.load_u32_le(pb, 0))
+            std.bytes.store_u32_le_slice(mut out, o1 + at, std.bytes.load_u32_le(pb, 4))
+            std.bytes.store_u32_le_slice(mut out, o2 + at, std.bytes.load_u32_le(pb, 8))
+            std.bytes.store_u32_le_slice(mut out, o3 + at, std.bytes.load_u32_le(pb, 12))
+        }
+    }
+}
+
+/// Horizontal 4-row alpha pass writing premultiplied rounded `i32` rows (stride `row_i32_stride`)
+/// so callers finish each row with 8-pixel AVX2 `emit_unpremul_i32_strip`.
+pub fn horiz_4rows_vfirst_alpha(
+    tmp_lo: [u8], tmp_hi: [u8], row_stride: u64, row_need: u64,
+    windows: [Window], q_weights: [i16], q_offset: [u32],
+    out_w: u32, mut dst_i32: [i32], row_i32_stride: u64,
+) {
+    let ow = out_w.to_u64()
+    if ow == 0 || row_need == 0 || windows.len() < ow || q_offset.len() < ow { return }
+    if ow > row_i32_stride / 4 { return }
+    let dlen = dst_i32.len()
+    let ob = ow * 4
+    if ob > dlen || row_i32_stride > (dlen - ob) / 3 { return }
+    let o1 = row_i32_stride; let o2 = row_i32_stride * 2; let o3 = row_i32_stride * 3
+    if o2 > dlen || ob > dlen - o2 || o3 > dlen || ob > dlen - o3 { return }
+    let tlen = std.num.min<u64>(tmp_lo.len(), tmp_hi.len())
+    if row_need > tlen || row_stride > (tlen - row_need) / 3 { return }
+    let lo0 = tmp_lo[0..row_need]
+    let lo1 = tmp_lo[row_stride..row_stride + row_need]
+    let lo2 = tmp_lo[row_stride * 2..row_stride * 2 + row_need]
+    let lo3 = tmp_lo[row_stride * 3..row_stride * 3 + row_need]
+    let hi0 = tmp_hi[0..row_need]
+    let hi1 = tmp_hi[row_stride..row_stride + row_need]
+    let hi2 = tmp_hi[row_stride * 2..row_stride * 2 + row_need]
+    let hi3 = tmp_hi[row_stride * 3..row_stride * 3 + row_need]
+    let qwlen = q_weights.len()
+    let ws = windows[0..ow]
+    let qos = q_offset[0..ow]
+    let bias = std.simd.i32x8.from_array([
+        134_219_776, 134_219_776, 134_219_776, 2048,
+        134_219_776, 134_219_776, 134_219_776, 2048,
+    ])
+    let z4 = std.simd.i32x4.splat(0)
+    let buf = [0i32; 8]
+    let lim_d = if ob >= 4 { dlen - 4 - o3 } else { 0 }
+    for x in 0..ow {
+        let w = ws[x]
+        let pos = w.start.to_u64() * 8
+        let cnt = w.count.to_u64()
+        let nq = (cnt + 3) >> 2
+        let at = x * 4
+        if nq == 0 {
+            if at + 4 <= ob {
+                z4.store_slice(mut dst_i32, at)
+                z4.store_slice(mut dst_i32, o1 + at)
+                z4.store_slice(mut dst_i32, o2 + at)
+                z4.store_slice(mut dst_i32, o3 + at)
+            }
+            continue
+        }
+        let bl = nq * 32
+        let wl = nq * 16
+        let qo = qos[x].to_u64()
+        if pos > row_need || bl > row_need - pos || qo > qwlen || wl > qwlen - qo { return }
+        let sl0 = lo0[pos..pos + bl]; let sl1 = lo1[pos..pos + bl]
+        let sl2 = lo2[pos..pos + bl]; let sl3 = lo3[pos..pos + bl]
+        let sh0 = hi0[pos..pos + bl]; let sh1 = hi1[pos..pos + bl]
+        let sh2 = hi2[pos..pos + bl]; let sh3 = hi3[pos..pos + bl]
+        let qw = q_weights[qo..qo + wl]
+        let w0 = std.simd.i16x16.load_slice(qw, 0)
+        let l0 = std.simd.i16x16.load(sl0, 0).madd(w0)
+        let h0 = std.simd.i16x16.load(sh0, 0).madd(w0)
+        let l1 = std.simd.i16x16.load(sl1, 0).madd(w0)
+        let h1 = std.simd.i16x16.load(sh1, 0).madd(w0)
+        let l2 = std.simd.i16x16.load(sl2, 0).madd(w0)
+        let h2 = std.simd.i16x16.load(sh2, 0).madd(w0)
+        let l3 = std.simd.i16x16.load(sl3, 0).madd(w0)
+        let h3 = std.simd.i16x16.load(sh3, 0).madd(w0)
+        for q in 1..nq {
+            let bo = q * 32
+            let wv = std.simd.i16x16.load_slice(qw, q * 16)
+            l0 = vadd8(l0, std.simd.i16x16.load(sl0, bo).madd(wv))
+            h0 = vadd8(h0, std.simd.i16x16.load(sh0, bo).madd(wv))
+            l1 = vadd8(l1, std.simd.i16x16.load(sl1, bo).madd(wv))
+            h1 = vadd8(h1, std.simd.i16x16.load(sh1, bo).madd(wv))
+            l2 = vadd8(l2, std.simd.i16x16.load(sl2, bo).madd(wv))
+            h2 = vadd8(h2, std.simd.i16x16.load(sh2, bo).madd(wv))
+            l3 = vadd8(l3, std.simd.i16x16.load(sl3, bo).madd(wv))
+            h3 = vadd8(h3, std.simd.i16x16.load(sh3, bo).madd(wv))
+        }
+        let r01 = vsar8(vadd8(vadd8(fold_pair8(h0, h1), vsar8(fold_pair8(l0, l1), 16)), bias), 12)
+        let r23 = vsar8(vadd8(vadd8(fold_pair8(h2, h3), vsar8(fold_pair8(l2, l3), 16)), bias), 12)
+        if at <= lim_d {
+            r01.store_slice(mut buf, 0)
+            std.simd.i32x4.load_slice(buf, 0).store_slice(mut dst_i32, at)
+            std.simd.i32x4.load_slice(buf, 4).store_slice(mut dst_i32, o1 + at)
+            r23.store_slice(mut buf, 0)
+            std.simd.i32x4.load_slice(buf, 0).store_slice(mut dst_i32, o2 + at)
+            std.simd.i32x4.load_slice(buf, 4).store_slice(mut dst_i32, o3 + at)
+        }
+    }
+}
+
+/// Emit one single horizontal row from linear split-16 buffers (`out_row` RGBA8 for opaque,
+/// or `dst_i32` premultiplied `i32` for alpha).
+pub fn horiz_1row_vfirst(
+    lo_row: [u8], hi_row: [u8], windows: [Window], q_weights: [i16], q_offset: [u32],
+    out_w: u32, mode: SplitAlpha, mut out_row: [u8], mut dst_i32: [i32],
+) {
+    let ow = out_w.to_u64()
+    let opaque = !(mode is .Alpha)
+    let rlen = std.num.min<u64>(lo_row.len(), hi_row.len())
+    if ow == 0 || rlen == 0 || windows.len() < ow || q_offset.len() < ow { return }
+    if opaque && ow > out_row.len() / 4 { return }
+    if !opaque && ow > dst_i32.len() / 4 { return }
+    let qwlen = q_weights.len()
+    let z = std.simd.i32x8.splat(0)
+    let bias_op = std.simd.i32x4.splat(1 << 11)
+    let bias_a = std.simd.i32x4.from_array([134_219_776, 134_219_776, 134_219_776, 2048])
+    let sh12 = std.simd.i32x4.splat(12)
+    let sh16 = std.simd.i32x4.splat(16)
+    for x in 0..ow {
+        let w = windows[x]
+        let pos = w.start.to_u64() * 8
+        let cnt = w.count.to_u64()
+        let nq = (cnt + 3) >> 2
+        let at = x * 4
+        if nq == 0 {
+            if opaque {
+                std.bytes.store_u32_le_slice(mut out_row, at, 0xff00_0000u32)
+            } else {
+                std.simd.i32x4.splat(0).store_slice(mut dst_i32, at)
+            }
+            continue
+        }
+        let bl = nq * 32
+        let wl = nq * 16
+        let qo = q_offset[x].to_u64()
+        if pos > rlen || bl > rlen - pos || qo > qwlen || wl > qwlen - qo { return }
+        let sl = lo_row[pos..pos + bl]; let shs = hi_row[pos..pos + bl]
+        let qw = q_weights[qo..qo + wl]
+        let lv = z; let hv = z
+        for q in 0..nq {
+            let bo = q * 32
+            let wv = std.simd.i16x16.load_slice(qw, q * 16)
+            lv = vadd8(lv, std.simd.i16x16.load(sl, bo).madd(wv))
+            hv = vadd8(hv, std.simd.i16x16.load(shs, bo).madd(wv))
+        }
+        let fl = fold_one8(lv)
+        let fh = fold_one8(hv)
+        if opaque {
+            let r = vadd4_w(vadd4_w(fh, vsar4_w(fl, sh16)), bias_op)
+            let qv = std.simd.i32x4.clamp(vsar4_w(r, sh12), 0, 255).to_array()
+            std.bytes.store_u32_le_slice(mut out_row, at, rgba_word(qv[0].to_u8(), qv[1].to_u8(), qv[2].to_u8(), 255u8))
+        } else {
+            let r = vsar4_w(vadd4_w(vadd4_w(fh, vsar4_w(fl, sh16)), bias_a), sh12)
+            r.store_slice(mut dst_i32, at)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap) pub fn vadd4_w(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 4> { a + b }
+@inline(always) @overflow(wrap) pub fn vsar4_w(a: simd<i32, 4>, k: simd<i32, 4>) -> simd<i32, 4> { a >> k }
+
+/// Unpremultiply `out_w` premultiplied `i32` RGBA pixels into `out_row` (8-px AVX2 + scalar tail).
+pub fn emit_alpha_i32_row(src_i32: [i32], out_w: u64, mut out_row: [u8]) {
+    if out_w == 0 || out_w > src_i32.len() / 4 || out_w > out_row.len() / 4 { return }
+    let ng8 = out_w / 8
+    let vec_px = ng8 * 8
+    if ng8 > 0 {
+        emit_unpremul_i32_strip(src_i32, ng8, mut out_row[0..vec_px * 4])
+    }
+    let x = vec_px
+    while x < out_w {
+        let base = x * 4
+        let a = clamp_u8_i32(src_i32[base + 3])
+        std.bytes.store_u32_le_slice(
+            mut out_row, base,
+            unpremul_rgba_word(src_i32[base], src_i32[base + 1], src_i32[base + 2], a.to_i32()),
+        )
+        x += 1
+    }
+}
+
+/// Scalar vertical tail (`vec_sw..sw`) for `try_resize_split16_vfirst` with wrapping arithmetic so
+/// direct calls carrying a forged `vertical.max_norm` cannot trap on overflow.
+@inline
+@overflow(wrap)
+pub fn vert_vfirst_scalar_tail(
+    src: [u8], nz_at: [u64], nz_w: [i16],
+    nz: u64, vec_sw: u64, sw: u64, opaque: bool,
+    mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    if vec_sw >= sw || sw > 0x1fff_ffff_ffff_fffeu64 { return }
+    let need_dst = ((sw + 1) / 2) * 16
+    let need_src: u64 = if opaque { sw * 4 } else { sw * 8 }
+    if nz > nz_at.len() || nz > nz_w.len()
+        || dst_lo.len() < need_dst || dst_hi.len() < need_dst
+        || (nz > 0 && src.len() < need_src) {
+        return
+    }
+    if nz > 0 {
+        let lim = src.len() - need_src
+        for t in 0..nz {
+            if nz_at[t] > lim { return }
+        }
+    }
+    let tx = vec_sw
+    while tx < sw {
+        let s0: i32 = 0; let s1: i32 = 0; let s2: i32 = 0; let s3: i32 = 0
+        if opaque {
+            let xb = tx * 4
+            for t in 0..nz {
+                let p = nz_at[t] + xb
+                let wt = nz_w[t].to_i32()
+                s0 += src[p].to_i32() * wt
+                s1 += src[p + 1].to_i32() * wt
+                s2 += src[p + 2].to_i32() * wt
+                s3 += src[p + 3].to_i32() * wt
+            }
+        } else {
+            let xb = tx * 8
+            for t in 0..nz {
+                let p = nz_at[t] + xb
+                let wt = nz_w[t].to_i32()
+                s0 += std.bytes.load_u16_le(src, p).to_i16().to_i32() * wt
+                s1 += std.bytes.load_u16_le(src, p + 2).to_i16().to_i32() * wt
+                s2 += std.bytes.load_u16_le(src, p + 4).to_i16().to_i32() * wt
+                s3 += std.bytes.load_u16_le(src, p + 6).to_i16().to_i32() * wt
+            }
+        }
+        let db = (tx / 2) * 16 + (tx & 1) * 2
+        std.bytes.store_u16_le_slice(mut dst_lo, db, s0.to_u16())
+        std.bytes.store_u16_le_slice(mut dst_lo, db + 4, s1.to_u16())
+        std.bytes.store_u16_le_slice(mut dst_lo, db + 8, s2.to_u16())
+        std.bytes.store_u16_le_slice(mut dst_lo, db + 12, s3.to_u16())
+        std.bytes.store_u16_le_slice(mut dst_hi, db, ((s0 + 32768) >> 16).to_u16())
+        std.bytes.store_u16_le_slice(mut dst_hi, db + 4, ((s1 + 32768) >> 16).to_u16())
+        std.bytes.store_u16_le_slice(mut dst_hi, db + 8, ((s2 + 32768) >> 16).to_u16())
+        std.bytes.store_u16_le_slice(mut dst_hi, db + 12, ((s3 + 32768) >> 16).to_u16())
+        tx += 1
+    }
+}
+
+/// Exact vertical-first split-16 resize for vertical downscales. Returns `.None` when inputs exceed
+/// the 16 MiB `WORK_BUDGET`, lack packed horizontal quads, fail norm bounds, or hit non-opaque
+/// alpha under `SpeculativeOpaque`.
+pub fn try_resize_split16_vfirst(
+    source: view Image,
+    out_w: u32,
+    out_h: u32,
+    out_bytes: u64,
+    mode: SplitAlpha,
+    horizontal: view Kernel,
+    vertical: view Kernel,
+) -> Option<Image> {
+    let opaque = !(mode is .Alpha)
+    let verify_opaque = mode is .SpeculativeOpaque
+    let sw = source.w.to_u64()
+    let sh = source.h.to_u64()
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+    if sw == 0 || sh == 0 || ow == 0 || oh == 0 { return .None }
+    if !horizontal.has_quads || !horizontal.i16_ok || !vertical.i16_ok { return .None }
+    if opaque {
+        if horizontal.max_norm > 60_000 || vertical.max_norm > 500_000 { return .None }
+    } else {
+        if horizontal.max_norm > 30_000 || vertical.max_norm > 30_000 { return .None }
+    }
+    let rows = std.num.min<u64>(vertical.max_count.to_u64(), sh)
+    if rows == 0 || rows > WORK_BUDGET / 16 { return .None }
+    let src_px = source.pixels.view_of()
+    if sw > 0x0fff_ffff_ffff_ffffu64 || ow > 0x0fff_ffff_ffff_ffffu64 { return .None }
+    let src_stride = sw * 4
+    let out_stride = ow * 4
+    if sh > src_px.len() / src_stride || oh > 0xffff_ffff_ffff_ffffu64 / out_stride { return .None }
+    if out_bytes != oh * out_stride { return .None }
+    let h_windows = horizontal.windows.view_of()
+    let v_windows = vertical.windows.view_of()
+    let v_weights = vertical.weights_i16.view_of()
+    if h_windows.len() < ow || horizontal.quad_offset.len() < ow || v_windows.len() < oh { return .None }
+    if sw > WORK_BUDGET / 64 || ow > WORK_BUDGET / 32 { return .None }
+    let row_even_bytes = ((sw + 1) / 2) * 16
+    let row_i16_bytes = row_even_bytes + 32
+    let h_weights = horizontal.weights_i16.view_of()
+    let hw_len = h_weights.len()
+    let qw_cap = WORK_BUDGET / 4
+    let ewins: Vec<Window> = Vec.with_capacity(ow)
+    let eqo: Vec<u32> = Vec.with_capacity(ow)
+    let eqw: Vec<i16> = Vec.with_capacity(std.num.min<u64>(ow * 64, 8192))
+    let cp_has = [false; 64]; let cp_wo = [0u32; 64]; let cp_wc = [0u32; 64]
+    let cp_ld = [0u8; 64]; let cp_qo = [0u32; 64]; let cp_ec = [0u32; 64]; let cp_sk = [0u32; 64]
+    for x in 0..ow {
+        let hw = h_windows[x]
+        let cnt = hw.count.to_u64(); let pos = hw.start.to_u64(); let wo = hw.offset.to_u64()
+        if pos > sw || cnt > sw - pos || wo > hw_len || cnt > hw_len - wo { return .None }
+        let ld_key = (pos & 1).to_u8()
+        let slot = (wo ^ cnt ^ ld_key.to_u64()) & 63
+        if cp_has[slot] && cp_wo[slot] == hw.offset && cp_wc[slot] == hw.count && cp_ld[slot] == ld_key {
+            let es = if cp_ec[slot] == 0 { 0u64 } else { pos + cp_sk[slot].to_u64() - ((pos + cp_sk[slot].to_u64()) & 1) }
+            ewins.push(Window { start: es.to_u32(), offset: 0, count: cp_ec[slot] })
+            eqo.push(cp_qo[slot])
+            continue
+        }
+        let t0: u64 = 0
+        while t0 < cnt && h_weights[wo + t0] == 0i16 { t0 += 1 }
+        let t1 = cnt
+        while t1 > t0 && h_weights[wo + t1 - 1] == 0i16 { t1 -= 1 }
+        let tc = t1 - t0
+        if tc == 0 {
+            ewins.push(Window { start: 0, offset: 0, count: 0 }); eqo.push(0)
+            cp_has[slot] = true; cp_wo[slot] = hw.offset; cp_wc[slot] = hw.count
+            cp_ld[slot] = ld_key; cp_qo[slot] = 0; cp_ec[slot] = 0; cp_sk[slot] = 0
+            continue
+        }
+        let s = pos + t0; let lead = s & 1; let es = s - lead; let ec = lead + tc
+        let nq = (ec + 3) >> 2
+        if nq > row_i16_bytes / 32 || es * 8 > row_i16_bytes - nq * 32 { return .None }
+        let po = eqw.len()
+        if nq > qw_cap / 16 || po > qw_cap - nq * 16 || po > 0xffff_ffffu64 { return .None }
+        for q in 0..nq {
+            let k0 = q * 4; let k1 = k0 + 1; let k2 = k0 + 2; let k3 = k0 + 3
+            let w0 = if k0 >= lead && k0 - lead < tc { h_weights[wo + t0 + k0 - lead] } else { 0i16 }
+            let w1 = if k1 >= lead && k1 - lead < tc { h_weights[wo + t0 + k1 - lead] } else { 0i16 }
+            let w2 = if k2 >= lead && k2 - lead < tc { h_weights[wo + t0 + k2 - lead] } else { 0i16 }
+            let w3 = if k3 >= lead && k3 - lead < tc { h_weights[wo + t0 + k3 - lead] } else { 0i16 }
+            push_quad16(mut eqw, w0, w1, w2, w3)
+        }
+        ewins.push(Window { start: es.to_u32(), offset: 0, count: ec.to_u32() })
+        eqo.push(po.to_u32())
+        cp_has[slot] = true; cp_wo[slot] = hw.offset; cp_wc[slot] = hw.count
+        cp_ld[slot] = ld_key; cp_qo[slot] = po.to_u32(); cp_ec[slot] = ec.to_u32(); cp_sk[slot] = t0.to_u32()
+    }
+    let eh_windows = ewins.view_of(); let eh_quads = eqw.view_of(); let eh_qoff = eqo.view_of()
+    let vw_len = v_weights.len()
+    for oy in 0..oh {
+        let vw = v_windows[oy]
+        let tc = vw.count.to_u64()
+        let fw = vw.offset.to_u64()
+        if tc == 0 || tc > rows || fw > vw_len || tc > vw_len - fw || tc > sh || vw.start.to_u64() > sh - tc {
+            return .None
+        }
+    }
+    let plan_bytes = ow * 16 + eqw.len() * 2
+    let batch_cap: u64 = std.num.min<u64>(4, oh)
+    let tmp_bytes = batch_cap * 2 * row_i16_bytes
+    if plan_bytes >= WORK_BUDGET || tmp_bytes > WORK_BUDGET - plan_bytes { return .None }
+    let pm_slots: u64 = 0
+    let pm_mask: u64 = 0
+    let pm_bytes: u64 = 0
+    let i32_stride: u64 = 0
+    if !opaque {
+        let p2: u64 = 4
+        while p2 < rows && p2 < sh { p2 = p2 << 1 }
+        pm_slots = if p2 >= sh { sh } else { p2 }
+        pm_mask = if p2 >= sh { 0 } else { p2 - 1 }
+        let rem_b = WORK_BUDGET - plan_bytes - tmp_bytes
+        if pm_slots > rem_b / row_i16_bytes { return .None }
+        pm_bytes = pm_slots * row_i16_bytes
+        i32_stride = ow * 4
+        if i32_stride > (rem_b - pm_bytes) / (batch_cap * 4) { return .None }
+    }
+    let pixels: Vec<u8> = Vec.filled(out_bytes, 0)
+    let tmp_lo: Vec<u8> = Vec.filled(batch_cap * row_i16_bytes, 0)
+    let tmp_hi: Vec<u8> = Vec.filled(batch_cap * row_i16_bytes, 0)
+    let pm_ring: Vec<u8> = Vec.filled(pm_bytes, 0)
+    let pm_rows: Vec<u32> = Vec.filled(pm_slots, 0xffffffffu32)
+    let row_i32: Vec<i32> = Vec.filled(if opaque { 0 } else { batch_cap * i32_stride }, 0)
+    let checked_rows: Vec<u8> = Vec.filled(if verify_opaque { sh } else { 0 }, 0)
+    let nz_at: Vec<u64> = Vec.filled(rows, 0)
+    let nz_w: Vec<i16> = Vec.filled(rows, 0)
+    let acc = [0i32; 2048]
+    let vec_sw = (sw / 4) * 4
+    let empty_u8 = [0u8; 4]
+    let empty_i32 = [0i32; 4]
+    let oy: u64 = 0
+    while oy < oh {
+        let nb = std.num.min<u64>(batch_cap, oh - oy)
+        for b in 0..nb {
+            let vw = v_windows[oy + b]
+            let tc = vw.count.to_u64()
+            let fw = vw.offset.to_u64()
+            let nz: u64 = 0
+            for iy in 0..tc {
+                let sy = vw.start.to_u64() + iy
+                let wt = v_weights[fw + iy]
+                if verify_opaque && checked_rows[sy] == 0 {
+                    if !opaque_fast(src_px[sy * src_stride..(sy + 1) * src_stride]) { return .None }
+                    checked_rows[sy] = 1
+                }
+                if wt != 0i16 {
+                    if opaque {
+                        nz_at[nz] = sy * src_stride
+                    } else {
+                        let slot = if pm_mask != 0 { sy & pm_mask } else { sy % pm_slots }
+                        let po = slot * row_i16_bytes
+                        if pm_rows[slot] != sy.to_u32() {
+                            let pm_m = pm_ring.slice_mut(po, po + row_i16_bytes)
+                            stage_row_alpha_lin(src_px[sy * src_stride..(sy + 1) * src_stride], sw, mut pm_m)
+                            pm_rows[slot] = sy.to_u32()
+                        }
+                        nz_at[nz] = po
+                    }
+                    nz_w[nz] = wt
+                    nz += 1
+                }
+            }
+            let dst_off = b * row_i16_bytes
+            if nz == 0 {
+                let lo_m = tmp_lo.slice_mut(dst_off, dst_off + row_even_bytes)
+                let hi_m = tmp_hi.slice_mut(dst_off, dst_off + row_even_bytes)
+                for i in 0..row_even_bytes { lo_m[i] = 0; hi_m[i] = 0 }
+                continue
+            }
+            let is_sym = opaque && nz >= 5
+            if is_sym {
+                let half = nz / 2
+                for k in 0..half { if nz_w[k] != nz_w[nz - 1 - k] { is_sym = false; break } }
+            }
+            let sx: u64 = 0
+            while sx < vec_sw {
+                let chunk = std.num.min<u64>(512, vec_sw - sx)
+                let ng = chunk / 4
+                let lo_m = tmp_lo.slice_mut(dst_off + sx * 8, dst_off + (sx + chunk) * 8)
+                let hi_m = tmp_hi.slice_mut(dst_off + sx * 8, dst_off + (sx + chunk) * 8)
+                let t: u64 = 0
+                if opaque {
+                    let xb = sx * 4
+                    if is_sym {
+                        let half = nz / 2; let k: u64 = 0
+                        while k + 4 < half || (k + 4 == half && (nz & 1) == 1) {
+                            vert_u8_sym_acc4(src_px, nz_at[k] + xb, nz_at[nz - 1 - k] + xb, nz_at[k + 1] + xb, nz_at[nz - 2 - k] + xb, nz_at[k + 2] + xb, nz_at[nz - 3 - k] + xb, nz_at[k + 3] + xb, nz_at[nz - 4 - k] + xb, pair16(nz_w[k], nz_w[k + 1]), pair16(nz_w[k + 2], nz_w[k + 3]), ng, k == 0, mut acc)
+                            k += 4
+                        }
+                        if half - k == 2 {
+                            let has_c = (nz & 1) == 1
+                            let co = if has_c { nz_at[half] + xb } else { nz_at[k] + xb }
+                            let wcz = pair16(if has_c { nz_w[half] } else { 0i16 }, 0i16)
+                            vert_u8_sym_acc2_c_store(src_px, nz_at[k] + xb, nz_at[nz - 1 - k] + xb, nz_at[k + 1] + xb, nz_at[nz - 2 - k] + xb, co, pair16(nz_w[k], nz_w[k + 1]), wcz, ng, k == 0, acc, mut lo_m, mut hi_m)
+                        } else {
+                            let ts = k; let end_t = nz - k; let first = k == 0
+                            while ts + 8 < end_t {
+                                vert_u8_acc8(src_px, nz_at[ts] + xb, nz_at[ts + 1] + xb, nz_at[ts + 2] + xb, nz_at[ts + 3] + xb, nz_at[ts + 4] + xb, nz_at[ts + 5] + xb, nz_at[ts + 6] + xb, nz_at[ts + 7] + xb, pair16(nz_w[ts], nz_w[ts + 1]), pair16(nz_w[ts + 2], nz_w[ts + 3]), pair16(nz_w[ts + 4], nz_w[ts + 5]), pair16(nz_w[ts + 6], nz_w[ts + 7]), ng, first, mut acc)
+                                ts += 8; first = false
+                            }
+                            let rem = end_t - ts
+                            if rem == 8 { vert_u8_acc8_store(src_px, nz_at[ts] + xb, nz_at[ts + 1] + xb, nz_at[ts + 2] + xb, nz_at[ts + 3] + xb, nz_at[ts + 4] + xb, nz_at[ts + 5] + xb, nz_at[ts + 6] + xb, nz_at[ts + 7] + xb, pair16(nz_w[ts], nz_w[ts + 1]), pair16(nz_w[ts + 2], nz_w[ts + 3]), pair16(nz_w[ts + 4], nz_w[ts + 5]), pair16(nz_w[ts + 6], nz_w[ts + 7]), ng, first, acc, mut lo_m, mut hi_m) }
+                            else if rem == 7 { vert_u8_acc8_store(src_px, nz_at[ts] + xb, nz_at[ts + 1] + xb, nz_at[ts + 2] + xb, nz_at[ts + 3] + xb, nz_at[ts + 4] + xb, nz_at[ts + 5] + xb, nz_at[ts + 6] + xb, nz_at[ts + 6] + xb, pair16(nz_w[ts], nz_w[ts + 1]), pair16(nz_w[ts + 2], nz_w[ts + 3]), pair16(nz_w[ts + 4], nz_w[ts + 5]), pair16(nz_w[ts + 6], 0i16), ng, first, acc, mut lo_m, mut hi_m) }
+                            else if rem == 6 { vert_u8_acc6_store(src_px, nz_at[ts] + xb, nz_at[ts + 1] + xb, nz_at[ts + 2] + xb, nz_at[ts + 3] + xb, nz_at[ts + 4] + xb, nz_at[ts + 5] + xb, pair16(nz_w[ts], nz_w[ts + 1]), pair16(nz_w[ts + 2], nz_w[ts + 3]), pair16(nz_w[ts + 4], nz_w[ts + 5]), ng, first, acc, mut lo_m, mut hi_m) }
+                            else if rem == 5 { vert_u8_acc6_store(src_px, nz_at[ts] + xb, nz_at[ts + 1] + xb, nz_at[ts + 2] + xb, nz_at[ts + 3] + xb, nz_at[ts + 4] + xb, nz_at[ts + 4] + xb, pair16(nz_w[ts], nz_w[ts + 1]), pair16(nz_w[ts + 2], nz_w[ts + 3]), pair16(nz_w[ts + 4], 0i16), ng, first, acc, mut lo_m, mut hi_m) }
+                            else if rem == 4 { vert_u8_acc4_store(src_px, nz_at[ts] + xb, nz_at[ts + 1] + xb, nz_at[ts + 2] + xb, nz_at[ts + 3] + xb, pair16(nz_w[ts], nz_w[ts + 1]), pair16(nz_w[ts + 2], nz_w[ts + 3]), ng, first, acc, mut lo_m, mut hi_m) }
+                            else if rem == 3 { vert_u8_acc4_store(src_px, nz_at[ts] + xb, nz_at[ts + 1] + xb, nz_at[ts + 2] + xb, nz_at[ts + 2] + xb, pair16(nz_w[ts], nz_w[ts + 1]), pair16(nz_w[ts + 2], 0i16), ng, first, acc, mut lo_m, mut hi_m) }
+                            else if rem == 2 { vert_u8_acc2_store(src_px, nz_at[ts] + xb, nz_at[ts + 1] + xb, pair16(nz_w[ts], nz_w[ts + 1]), ng, first, acc, mut lo_m, mut hi_m) }
+                            else { vert_u8_acc2_store(src_px, nz_at[ts] + xb, nz_at[ts] + xb, pair16(nz_w[ts], 0i16), ng, first, acc, mut lo_m, mut hi_m) }
+                        }
+                    } else {
+                        while t + 8 < nz {
+                            vert_u8_acc8(src_px, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 5] + xb, nz_at[t + 6] + xb, nz_at[t + 7] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], nz_w[t + 5]), pair16(nz_w[t + 6], nz_w[t + 7]), ng, t == 0, mut acc)
+                            t += 8
+                        }
+                        let rem = nz - t
+                        if rem == 8 { vert_u8_acc8_store(src_px, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 5] + xb, nz_at[t + 6] + xb, nz_at[t + 7] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], nz_w[t + 5]), pair16(nz_w[t + 6], nz_w[t + 7]), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                        else if rem == 7 { vert_u8_acc8_store(src_px, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 5] + xb, nz_at[t + 6] + xb, nz_at[t + 6] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], nz_w[t + 5]), pair16(nz_w[t + 6], 0i16), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                        else if rem == 6 { vert_u8_acc6_store(src_px, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 5] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], nz_w[t + 5]), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                        else if rem == 5 { vert_u8_acc6_store(src_px, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 4] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], 0i16), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                        else if rem == 4 { vert_u8_acc4_store(src_px, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                        else if rem == 3 { vert_u8_acc4_store(src_px, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 2] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], 0i16), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                        else if rem == 2 { vert_u8_acc2_store(src_px, nz_at[t] + xb, nz_at[t + 1] + xb, pair16(nz_w[t], nz_w[t + 1]), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                        else { vert_u8_acc2_store(src_px, nz_at[t] + xb, nz_at[t] + xb, pair16(nz_w[t], 0i16), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                    }
+                } else {
+                    let pmv = pm_ring.view_of()
+                    let xb = sx * 8
+                    while t + 8 < nz {
+                        vert_i16_acc8(pmv, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 5] + xb, nz_at[t + 6] + xb, nz_at[t + 7] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], nz_w[t + 5]), pair16(nz_w[t + 6], nz_w[t + 7]), ng, t == 0, mut acc)
+                        t += 8
+                    }
+                    let rem = nz - t
+                    if rem == 8 { vert_i16_acc8_store(pmv, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 5] + xb, nz_at[t + 6] + xb, nz_at[t + 7] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], nz_w[t + 5]), pair16(nz_w[t + 6], nz_w[t + 7]), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                    else if rem == 7 { vert_i16_acc8_store(pmv, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 5] + xb, nz_at[t + 6] + xb, nz_at[t + 6] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], nz_w[t + 5]), pair16(nz_w[t + 6], 0i16), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                    else if rem == 6 { vert_i16_acc6_store(pmv, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 5] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], nz_w[t + 5]), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                    else if rem == 5 { vert_i16_acc6_store(pmv, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, nz_at[t + 4] + xb, nz_at[t + 4] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), pair16(nz_w[t + 4], 0i16), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                    else if rem == 4 { vert_i16_acc4_store(pmv, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 3] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], nz_w[t + 3]), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                    else if rem == 3 { vert_i16_acc4_store(pmv, nz_at[t] + xb, nz_at[t + 1] + xb, nz_at[t + 2] + xb, nz_at[t + 2] + xb, pair16(nz_w[t], nz_w[t + 1]), pair16(nz_w[t + 2], 0i16), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                    else if rem == 2 { vert_i16_acc2_store(pmv, nz_at[t] + xb, nz_at[t + 1] + xb, pair16(nz_w[t], nz_w[t + 1]), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                    else { vert_i16_acc2_store(pmv, nz_at[t] + xb, nz_at[t] + xb, pair16(nz_w[t], 0i16), ng, t == 0, acc, mut lo_m, mut hi_m) }
+                }
+                sx += chunk
+            }
+            if vec_sw < sw {
+                let lo_m = tmp_lo.slice_mut(dst_off, dst_off + row_even_bytes)
+                let hi_m = tmp_hi.slice_mut(dst_off, dst_off + row_even_bytes)
+                let tail_src = if opaque { src_px } else { pm_ring.view_of() }
+                vert_vfirst_scalar_tail(tail_src, nz_at.view_of(), nz_w.view_of(), nz, vec_sw, sw, opaque, mut lo_m, mut hi_m)
+            }
+        }
+        let lo_v = tmp_lo.view_of()
+        let hi_v = tmp_hi.view_of()
+        if nb == 4 {
+            if opaque {
+                let out_m = pixels.slice_mut(oy * out_stride, (oy + 4) * out_stride)
+                horiz_4rows_vfirst_opaque(
+                    lo_v, hi_v, row_i16_bytes, row_i16_bytes,
+                    eh_windows, eh_quads, eh_qoff, out_w, mut out_m, out_stride,
+                )
+            } else {
+                let d_m = row_i32.slice_mut(0, 4 * i32_stride)
+                horiz_4rows_vfirst_alpha(
+                    lo_v, hi_v, row_i16_bytes, row_i16_bytes,
+                    eh_windows, eh_quads, eh_qoff, out_w, mut d_m, i32_stride,
+                )
+                let dv = row_i32.view_of()
+                for b in 0..4u64 {
+                    let out_m = pixels.slice_mut((oy + b) * out_stride, (oy + b + 1) * out_stride)
+                    emit_alpha_i32_row(dv[b * i32_stride..(b + 1) * i32_stride], ow, mut out_m)
+                }
+            }
+        } else {
+            for b in 0..nb {
+                let lo_r = lo_v[b * row_i16_bytes..(b + 1) * row_i16_bytes]
+                let hi_r = hi_v[b * row_i16_bytes..(b + 1) * row_i16_bytes]
+                if opaque {
+                    let out_m = pixels.slice_mut((oy + b) * out_stride, (oy + b + 1) * out_stride)
+                    horiz_1row_vfirst(lo_r, hi_r, eh_windows, eh_quads, eh_qoff, out_w, mode, mut out_m, mut empty_i32)
+                } else {
+                    let d_m = row_i32.slice_mut(0, i32_stride)
+                    horiz_1row_vfirst(lo_r, hi_r, eh_windows, eh_quads, eh_qoff, out_w, mode, mut empty_u8, mut d_m)
+                    let out_m = pixels.slice_mut((oy + b) * out_stride, (oy + b + 1) * out_stride)
+                    emit_alpha_i32_row(row_i32.view_of()[0..i32_stride], ow, mut out_m)
+                }
+            }
+        }
+        oy += nb
+    }
+    if verify_opaque {
+        for sy in 0..sh {
+            if checked_rows[sy] == 0 {
+                if !opaque_fast(src_px[sy * src_stride..(sy + 1) * src_stride]) { return .None }
+            }
+        }
+    }
+    .Some(Image { w: out_w, h: out_h, pixels: move pixels })
+}

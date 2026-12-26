@@ -1,0 +1,718 @@
+/// General multi-symbol DEFLATE Huffman table builders for `zlib.blood`.
+namespace image.png
+
+// -------------------- General multi-symbol zlib inflater --------------------
+
+@overflow(wrap)
+priv fn build_cl_table(cl_lengths: [u8; 19], mut cl_tbl: [u16; 128]) -> bool {
+    let counts = [0u32; 8]
+    for s in 0..19u64 {
+        let w = cl_lengths[s].to_u32()
+        if w > 7 { return false }
+        if w != 0 { counts[w.to_u64()] = counts[w.to_u64()] + 1}
+    }
+    let left: i32 = 1
+    for i in 1..8u64 {
+        left = left * 2 - counts[i].to_i32()
+        if left < 0 { return false }
+    }
+    if left != 0 { return false }
+    let starts = [0u32; 8]
+    let first: u32 = 0
+    for i in 1..8u64 {
+        starts[i] = first
+        first = (first + counts[i]) << 1
+    }
+    for s in 0..19u64 {
+        let w = cl_lengths[s].to_u32()
+        if w == 0 { continue }
+        let code = rev_bits16(starts[w.to_u64()], w).to_u64()
+        starts[w.to_u64()] = starts[w.to_u64()] + 1
+        let entry = ((s.to_u32() << 4) | w).to_u16()
+        let step = 1u64 << w.to_u64()
+        let at = code
+        while at < 128u64 {
+            cl_tbl[at] = entry
+            at += step
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct LitCanonMeta {
+    min_len: u64,
+    max_len: u64,
+    split: u64,
+    has_match: bool,
+}
+
+@inline
+@overflow(wrap)
+priv fn kraft_split(counts: [u32; 16], root_bits: u64) -> Option<u64> {
+    let left: i32 = 1i32
+    for i in 1..(root_bits + 1u64) {
+        left = left * 2i32 - counts[i].to_i32()
+        if left < 0i32 { return .None }
+    }
+    let split = left.to_u64()
+    for i in (root_bits + 1u64)..16u64 {
+        left = left * 2i32 - counts[i].to_i32()
+        if left < 0i32 { return .None }
+    }
+    if left != 0i32 { .None } else { .Some(split) }
+}
+
+@inline
+@overflow(wrap)
+priv fn fill_code_starts(counts: [u32; 16], mut starts: [u32; 16]) {
+    let first: u32 = 0u32
+    for i in 1..16u64 {
+        starts[i] = first
+        first = (first + counts[i]) << 1u32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_gen_sym(s: u64, w: u32) -> u32 {
+    if s < 256u64 { (s.to_u32() << 8u32) | 0x40u32 | w } else { pack_gen_nonlit(s, w) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill_strided_u32(mut dst: [u32], off: u64, start: u64, limit: u64, step: u64, entry: u32) {
+    let at = start
+    while at < limit {
+        let idx = off + at
+        if idx < dst.len() { dst[idx] = entry }
+        at += step
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn prepare_lit_canon(
+    lengths: [u8],
+    hlit: u64,
+    root_bits: u64,
+    mut first: [u16; 17],
+    mut sorted: [u16; 288],
+    mut words: [u16; 288],
+) -> Option<LitCanonMeta> {
+    if hlit < 257u64 || hlit > 288u64 || hlit > lengths.len() || lengths[256] == 0u8 { return .None }
+    let counts = [0u32; 16]
+    let min_len: u64 = 16u64
+    let max_len: u64 = 0u64
+    let has_match = false
+    for s in 0..hlit {
+        let w = lengths[s].to_u64()
+        if w > 15u64 { return .None }
+        if w != 0u64 {
+            counts[w & 15u64] += 1u32
+            if w < min_len { min_len = w }
+            if w > max_len { max_len = w }
+            if s >= 257u64 { has_match = true }
+        }
+    }
+    if min_len == 16u64 { return .None }
+    let .Some(split) = kraft_split(counts, root_bits) else { return .None }
+    let offs = [0u16; 16]
+    let acc: u16 = 0u16
+    for i in 1..16u64 {
+        first[i] = acc
+        offs[i] = acc
+        acc += counts[i].to_u16()
+    }
+    first[16] = acc
+    for s in 0..hlit {
+        let w = lengths[s].to_u64()
+        if w == 0u64 { continue }
+        let wi = w & 15u64
+        let dst = offs[wi].to_u64() & 511u64
+        if dst < 288u64 { sorted[dst] = s.to_u16() }
+        offs[wi] += 1u16
+    }
+    let code: u32 = 0u32
+    for w in 1..16u64 {
+        let hi = first[w + 1u64].to_u64()
+        let k = first[w].to_u64()
+        while k < hi && k < 288u64 {
+            words[k] = rev_bits16(code, w.to_u32()).to_u16()
+            code += 1u32
+            k += 1u64
+        }
+        code <<= 1u32
+    }
+    .Some(LitCanonMeta { min_len, max_len, split, has_match })
+}
+
+@overflow(wrap)
+pub fn build_gen_lit(lengths: [u8], hlit: u64, mut base: [u32], mut lit: [u32]) -> u8 {
+    if base.len() < GEN_LIT_SIZE || lit.len() < GEN_LIT_CAP || hlit > lengths.len() || hlit > 288 { return 0 }
+    let counts = [0u32; 16]
+    for s in 0..hlit {
+        let w = lengths[s].to_u32()
+        if w > 15 { return 0 }
+        if w != 0 { counts[w.to_u64()] = counts[w.to_u64()] + 1}
+    }
+    let .Some(split) = kraft_split(counts, 11u64) else { return 0 }
+    if GEN_LIT_SIZE + split * GEN_LIT_SUB_SIZE > lit.len() { return 0 }
+    let starts = [0u32; 16]
+    fill_code_starts(counts, mut starts)
+    if split != 0 {
+        for i in 0..GEN_LIT_SIZE { base[i] = GNL_BAD }
+    }
+    let next_sub: u64 = 0
+    for s in 0..hlit {
+        let w = lengths[s].to_u32()
+        if w == 0 { continue }
+        let code = rev_bits16(starts[w.to_u64()], w).to_u64()
+        starts[w.to_u64()] = starts[w.to_u64()] + 1
+        if w <= 11 {
+            fill_strided_u32(mut base, 0u64, code, GEN_LIT_SIZE, 1u64 << w.to_u64(), pack_gen_sym(s, w))
+        } else {
+            let prefix = code & GEN_LIT_MASK
+            let off: u64 = 0
+            let cur = base[prefix]
+            if (cur & GNL_TAG_MASK) != GNL_SUB {
+                if next_sub >= split { return 0 }
+                off = GEN_LIT_SIZE + next_sub * GEN_LIT_SUB_SIZE
+                next_sub += 1
+                base[prefix] = (off.to_u32() << 14) | GNL_SUB
+            } else {
+                off = (cur >> 14).to_u64()
+            }
+            let sw = w - 11u32
+            fill_strided_u32(mut lit, off, code >> GEN_LIT_BITS, GEN_LIT_SUB_SIZE, 1u64 << sw.to_u64(), pack_gen_sym(s, sw))
+        }
+    }
+    // Skip multi-symbol expansion when short codes (len <= 5) cover < 12.5% of
+    // the 11-bit root (high-entropy blocks decode faster via `decode_gen_single`).
+    let p_short = (counts[1] << 10) + (counts[2] << 9) + (counts[3] << 8) + (counts[4] << 7) + (counts[5] << 6)
+    if p_short < 256u32 { return 1 }
+    let p_len3 = (counts[1] << 10) + (counts[2] << 9) + (counts[3] << 8)
+    let has_len3 = p_len3 >= 1024u32
+    if has_len3 {
+        for idx in 0..GEN_LIT_SIZE {
+            let e0 = base[idx]
+            let w0 = e0 & 15u32
+            let ok1 = (e0 >> 6) & 1u32
+            let e1 = base[(idx >> w0.to_u64()) & GEN_LIT_MASK]
+            let w1 = e1 & 15u32
+            let w01 = w0 + w1
+            let ok2 = ok1 & ((e1 >> 6) & 1u32) & ((w01 - 12u32) >> 31)
+            let mask2 = 0u32 - ok2
+            let m2 = (e0 & 0xff00u32) | ((e1 & 0xff00u32) << 8) | 0x80u32 | w01
+            let c2 = (m2 & mask2) | (e0 & ~mask2)
+            let e2 = base[(idx >> w01.to_u64()) & GEN_LIT_MASK]
+            let w2 = e2 & 15u32
+            let w012 = w01 + w2
+            let ok3 = ok2 & ((e2 >> 6) & 1u32) & ((w012 - 12u32) >> 31)
+            let mask3 = 0u32 - ok3
+            let m3 = (m2 & 0x00ff_ff00u32) | ((e2 & 0xff00u32) << 16) | 0xc0u32 | w012
+            lit[idx] = (m3 & mask3) | (c2 & ~mask3)
+        }
+    } else {
+        for idx in 0..GEN_LIT_SIZE {
+            let e0 = base[idx]
+            let w0 = e0 & 15u32
+            let ok1 = (e0 >> 6) & 1u32
+            let e1 = base[(idx >> w0.to_u64()) & GEN_LIT_MASK]
+            let w1 = e1 & 15u32
+            let w01 = w0 + w1
+            let ok2 = ok1 & ((e1 >> 6) & 1u32) & ((w01 - 12u32) >> 31)
+            let mask2 = 0u32 - ok2
+            let m2 = (e0 & 0xff00u32) | ((e1 & 0xff00u32) << 8) | 0x80u32 | w01
+            lit[idx] = (m2 & mask2) | (e0 & ~mask2)
+        }
+    }
+    2
+}
+
+@overflow(wrap)
+priv fn build_gen_dist(lengths: [u8], offset: u64, hdist: u64, mut dist: [u32]) -> bool {
+    if dist.len() < GEN_DIST_CAP || offset > lengths.len() || hdist > lengths.len() - offset || hdist > 32 { return false }
+    let counts = [0u32; 16]
+    let nonzero: u32 = 0
+    let only_sym: u64 = 0
+    for s in 0..hdist {
+        let w = lengths[offset + s].to_u32()
+        if w > 15 { return false }
+        if w != 0 {
+            counts[w.to_u64()] = counts[w.to_u64()] + 1
+            nonzero += 1
+            only_sym = s
+        }
+    }
+    if nonzero == 0 {
+        for i in 0..GEN_DIST_SIZE { dist[i] = GNL_BAD }
+        return true
+    }
+    if nonzero == 1 && counts[1] == 1 {
+        for i in 0..GEN_DIST_SIZE { dist[i] = GNL_BAD }
+        if only_sym < 30 {
+            let entry = (std.compress.deflate.DIST_BASE[only_sym].to_u32() << 14)
+                | (std.compress.deflate.DIST_EXTRA[only_sym].to_u32() << 10)
+                | GNL_SYM | 1u32
+            let i: u64 = 0
+            while i < GEN_DIST_SIZE {
+                dist[i] = entry
+                i += 2
+            }
+        }
+        return true
+    }
+    let .Some(split) = kraft_split(counts, 10u64) else { return false }
+    if GEN_DIST_SIZE + split * GEN_DIST_SUB_SIZE > dist.len() { return false }
+    let starts = [0u32; 16]
+    fill_code_starts(counts, mut starts)
+    if split != 0 {
+        for i in 0..GEN_DIST_SIZE { dist[i] = GNL_BAD }
+    }
+    let next_sub: u64 = 0
+    for s in 0..hdist {
+        let w = lengths[offset + s].to_u32()
+        if w == 0 { continue }
+        let code = rev_bits16(starts[w.to_u64()], w).to_u64()
+        starts[w.to_u64()] = starts[w.to_u64()] + 1
+        if w <= 10 {
+            let entry: u32 = if s < 30 {
+                (std.compress.deflate.DIST_BASE[s].to_u32() << 14)
+                    | (std.compress.deflate.DIST_EXTRA[s].to_u32() << 10)
+                    | GNL_SYM | w
+            } else {
+                GNL_BAD
+            }
+            let step = 1u64 << w.to_u64()
+            let at = code
+            while at < GEN_DIST_SIZE {
+                dist[at] = entry
+                at += step
+            }
+        } else {
+            let prefix = code & GEN_DIST_MASK
+            let off: u64 = 0
+            let cur = dist[prefix]
+            if (cur & GNL_KIND_MASK) != GNL_SUB {
+                if next_sub >= split { return false }
+                off = GEN_DIST_SIZE + next_sub * GEN_DIST_SUB_SIZE
+                next_sub += 1
+                dist[prefix] = (off.to_u32() << 14) | GNL_SUB
+            } else {
+                off = (cur >> 14).to_u64()
+            }
+            let sw = w - 10u32
+            let entry: u32 = if s < 30 {
+                (std.compress.deflate.DIST_BASE[s].to_u32() << 14)
+                    | (std.compress.deflate.DIST_EXTRA[s].to_u32() << 10)
+                    | GNL_SYM | sw
+            } else {
+                GNL_BAD
+            }
+            fill_strided_u32(mut dist, off, code >> GEN_DIST_BITS, GEN_DIST_SUB_SIZE, 1u64 << sw.to_u64(), entry)
+        }
+    }
+    true
+}
+
+/// Validate an RFC 1951 distance code-length table without populating a
+/// 1024-entry lookup table (used for literal-only blocks where no match
+/// symbol can be emitted).
+pub fn validate_dist_lengths(lengths: [u8], offset: u64, hdist: u64) -> bool {
+    if hdist == 0u64 || hdist > 30u64 || offset > lengths.len() || hdist > lengths.len() - offset { return false }
+    let counts = [0u32; 16]
+    let nonzero: u32 = 0u32
+    for s in 0..hdist {
+        let w = lengths[offset + s].to_u32()
+        if w > 15u32 { return false }
+        if w != 0u32 {
+            let wi = (w & 15u32).to_u64()
+            counts[wi] = counts[wi].wrapping_add(1u32)
+            nonzero = nonzero.wrapping_add(1u32)
+        }
+    }
+    if nonzero == 0u32 || (nonzero == 1u32 && counts[1] == 1u32) { return true }
+    kraft_split(counts, 15u64) is .Some
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn pack_gen_nonlit(s: u64, w: u32) -> u32 {
+    if w > 15u32 { return GNL_BAD }
+    if s == 256u64 {
+        GNL_EOB | w
+    } else if s >= 257u64 && s <= 285u64 {
+        let idx = s - 257u64
+        (std.compress.deflate.LENGTH_BASE[idx].to_u32() << 14u32)
+            | (std.compress.deflate.LENGTH_EXTRA[idx].to_u32() << 10u32)
+            | GNL_SYM | w
+    } else {
+        GNL_BAD
+    }
+}
+
+/// Double the first `size` entries of a `(bits: [u8], vals: [u32])` SoA table
+/// into `size..2*size` using contiguous AVX2 (`u8x32` + `u32x8`) copies.
+/// `size` must be a power of 2 in `1..=2048`.
+@inline
+@overflow(wrap)
+pub fn double_soa_u32(mut bits_tbl: [u8], mut vals_tbl: [u32], size: u64) {
+    if size == 0u64 || size > 2048u64 || bits_tbl.len() < size * 2u64 || vals_tbl.len() < size * 2u64 { return }
+    if size == 1u64 {
+        bits_tbl[1] = bits_tbl[0]
+        vals_tbl[1] = vals_tbl[0]
+    } else if size == 2u64 {
+        std.bytes.store_u16_le_slice(mut bits_tbl, 2u64, std.bytes.load_u16_le(bits_tbl, 0u64))
+        vals_tbl[2] = vals_tbl[0]; vals_tbl[3] = vals_tbl[1]
+    } else if size == 4u64 {
+        std.bytes.store_u32_le_slice(mut bits_tbl, 4u64, std.bytes.load_u32_le(bits_tbl, 0u64))
+        std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(vals_tbl, 0u64), mut vals_tbl, 4u64)
+    } else if size == 8u64 {
+        std.bytes.store_u64_le_slice(mut bits_tbl, 8u64, std.bytes.load_u64_le(bits_tbl, 0u64))
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(vals_tbl, 0u64), mut vals_tbl, 8u64)
+    } else if size == 16u64 {
+        std.simd.u8x16.store(std.simd.u8x16.load(bits_tbl, 0u64), mut bits_tbl, 16u64)
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(vals_tbl, 0u64), mut vals_tbl, 16u64)
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(vals_tbl, 8u64), mut vals_tbl, 24u64)
+    } else if size >= 32u64 {
+        let lim_b = size - 32u64
+        let i: u64 = 0u64
+        while i <= lim_b {
+            std.simd.u8x32.store(std.simd.u8x32.load(bits_tbl, i), mut bits_tbl, size + i)
+            i += 32u64
+        }
+        let lim_v = size - 32u64
+        let j: u64 = 0u64
+        while j <= lim_v {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(vals_tbl, j), mut vals_tbl, size + j)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(vals_tbl, j + 8u64), mut vals_tbl, size + j + 8u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(vals_tbl, j + 16u64), mut vals_tbl, size + j + 16u64)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(vals_tbl, j + 24u64), mut vals_tbl, size + j + 24u64)
+            j += 32u64
+        }
+    }
+}
+
+/// Double the first `size` entries of a `(bits: [u8], vals: [u16])` SoA table
+/// into `size..2*size` using contiguous AVX2 (`u8x32` + `u16x16`) copies.
+/// `size` must be a power of 2 in `1..=4096`.
+@inline
+@overflow(wrap)
+pub fn double_soa_u16(mut bits_tbl: [u8], mut vals_tbl: [u16], size: u64) {
+    if size == 0u64 || size > 4096u64 || bits_tbl.len() < size * 2u64 || vals_tbl.len() < size * 2u64 { return }
+    if size == 1u64 {
+        bits_tbl[1] = bits_tbl[0]
+        vals_tbl[1] = vals_tbl[0]
+    } else if size == 2u64 {
+        std.bytes.store_u16_le_slice(mut bits_tbl, 2u64, std.bytes.load_u16_le(bits_tbl, 0u64))
+        vals_tbl[2] = vals_tbl[0]; vals_tbl[3] = vals_tbl[1]
+    } else if size == 4u64 {
+        std.bytes.store_u32_le_slice(mut bits_tbl, 4u64, std.bytes.load_u32_le(bits_tbl, 0u64))
+        vals_tbl[4] = vals_tbl[0]; vals_tbl[5] = vals_tbl[1]; vals_tbl[6] = vals_tbl[2]; vals_tbl[7] = vals_tbl[3]
+    } else if size == 8u64 {
+        std.bytes.store_u64_le_slice(mut bits_tbl, 8u64, std.bytes.load_u64_le(bits_tbl, 0u64))
+        for k in 0..8u64 { vals_tbl[8u64 + k] = vals_tbl[k] }
+    } else if size == 16u64 {
+        std.simd.u8x16.store(std.simd.u8x16.load(bits_tbl, 0u64), mut bits_tbl, 16u64)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(vals_tbl, 0u64), mut vals_tbl, 16u64)
+    } else if size >= 32u64 {
+        let lim = size - 32u64
+        let i: u64 = 0u64
+        while i <= lim {
+            std.simd.u8x32.store(std.simd.u8x32.load(bits_tbl, i), mut bits_tbl, size + i)
+            std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(vals_tbl, i), mut vals_tbl, size + i)
+            std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(vals_tbl, i + 16u64), mut vals_tbl, size + i + 16u64)
+            i += 32u64
+        }
+    }
+}
+
+/// Build 12-bit SoA multi-symbol literal/length tables (up to 3 literals packed
+/// per entry) via bottom-up AVX2 doubling plus an 8-entry-per-prefix subtable
+/// for 13..=15-bit codes (`SOA_LIT_SIZE = 4096`, `SOA_SUB_CAP = 2048`).
+/// Returns `0` on invalid/undersized input, `1` when valid and literal-only,
+/// `2` when valid with match symbols (`257..=285`).
+@overflow(wrap)
+pub fn build_gen_soa12(lengths: [u8], hlit: u64, mut bits_tbl: [u8], mut vals_tbl: [u32], mut sub_tbl: [u32]) -> u8 {
+    if bits_tbl.len() < SOA_LIT_SIZE || vals_tbl.len() < SOA_LIT_SIZE || sub_tbl.len() < SOA_SUB_CAP { return 0u8 }
+    let first = [0u16; 17]
+    let sorted = [0u16; 288]
+    let words = [0u16; 288]
+    let .Some(LitCanonMeta { min_len, max_len, split, has_match }) =
+        prepare_lit_canon(lengths, hlit, 12u64, mut first, mut sorted, mut words) else { return 0u8 }
+    if split > sub_tbl.len() >> 3u64 { return 0u8 }
+    let sl_first = [0u16; 16]
+    let sl_rev = [0u16; 256]
+    let sl_sym = [0u8; 256]
+    let sl_n: u64 = 0u64
+    let short_lim: u64 = if min_len <= 12u64 { 12u64 - min_len } else { 0u64 }
+    bits_tbl[0] = 0u8
+    vals_tbl[0] = GNL_BAD
+    let size: u64 = 1u64
+    for len in 1..13u64 {
+        double_soa_u32(mut bits_tbl, mut vals_tbl, size)
+        size <<= 1u64
+        sl_first[len] = sl_n.to_u16()
+        let len_b = len.to_u8()
+        if len <= max_len {
+            let lo = first[len].to_u64()
+            let hi = first[len + 1u64].to_u64()
+            let k = lo
+            while k < hi && k < 288u64 {
+                let sym = sorted[k].to_u64()
+                let rev = words[k].to_u64() & SOA_LIT_MASK
+                if sym < 256u64 {
+                    bits_tbl[rev] = len_b
+                    vals_tbl[rev] = (sym.to_u32() << 8u32) | 1u32
+                    if len <= short_lim && sl_n < 256u64 {
+                        sl_rev[sl_n] = rev.to_u16()
+                        sl_sym[sl_n] = sym.to_u8()
+                        sl_n += 1u64
+                    }
+                } else {
+                    bits_tbl[rev] = FAST_EOB_TAG
+                    vals_tbl[rev] = pack_gen_nonlit(sym, len.to_u32())
+                }
+                k += 1u64
+            }
+        }
+        sl_first[len + 1u64] = sl_n.to_u16()
+        if len >= min_len * 2u64 {
+            let w1_end = len - min_len
+            let w1 = min_len
+            while w1 <= w1_end {
+                let w2 = len - w1
+                let a_lo = sl_first[w1].to_u64()
+                let a_hi = sl_first[w1 + 1u64].to_u64()
+                let b_lo = sl_first[w2].to_u64()
+                let b_hi = sl_first[w2 + 1u64].to_u64()
+                let i = a_lo
+                while i < a_hi && i < 256u64 {
+                    let r1 = sl_rev[i].to_u64()
+                    let v1 = (sl_sym[i].to_u32() << 8u32) | 2u32
+                    let j = b_lo
+                    while j < b_hi && j < 256u64 {
+                        let at = (r1 | (sl_rev[j].to_u64() << (w1 & 15u64))) & SOA_LIT_MASK
+                        bits_tbl[at] = len_b
+                        vals_tbl[at] = v1 | (sl_sym[j].to_u32() << 16u32)
+                        j += 1u64
+                    }
+                    i += 1u64
+                }
+                w1 += 1u64
+            }
+        }
+        if min_len <= 4u64 && len >= min_len * 3u64 {
+            let w1_end = len - min_len * 2u64
+            let w1 = min_len
+            while w1 <= w1_end {
+                let w2_end = len - w1 - min_len
+                let a_lo = sl_first[w1].to_u64()
+                let a_hi = sl_first[w1 + 1u64].to_u64()
+                let w2 = min_len
+                while w2 <= w2_end {
+                    let w3 = len - w1 - w2
+                    let b_lo = sl_first[w2].to_u64()
+                    let b_hi = sl_first[w2 + 1u64].to_u64()
+                    let c_lo = sl_first[w3].to_u64()
+                    let c_hi = sl_first[w3 + 1u64].to_u64()
+                    let sh12 = (w1 + w2) & 15u64
+                    let i = a_lo
+                    while i < a_hi && i < 256u64 {
+                        let r1 = sl_rev[i].to_u64()
+                        let v1 = (sl_sym[i].to_u32() << 8u32) | 3u32
+                        let j = b_lo
+                        while j < b_hi && j < 256u64 {
+                            let r12 = r1 | (sl_rev[j].to_u64() << (w1 & 15u64))
+                            let v12 = v1 | (sl_sym[j].to_u32() << 16u32)
+                            let m = c_lo
+                            while m < c_hi && m < 256u64 {
+                                let at = (r12 | (sl_rev[m].to_u64() << sh12)) & SOA_LIT_MASK
+                                bits_tbl[at] = len_b
+                                vals_tbl[at] = v12 | (sl_sym[m].to_u32() << 24u32)
+                                m += 1u64
+                            }
+                            j += 1u64
+                        }
+                        i += 1u64
+                    }
+                    w2 += 1u64
+                }
+                w1 += 1u64
+            }
+        }
+    }
+    if split != 0u64 {
+        let next_sub: u64 = 0u64
+        for w in 13..16u64 {
+            let lo = first[w].to_u64()
+            let hi = first[w + 1u64].to_u64()
+            let sw = (w - 12u64).to_u32()
+            let step = 1u64 << (sw & 7u32).to_u64()
+            let k = lo
+            while k < hi && k < 288u64 {
+                let sym = sorted[k].to_u64()
+                let cw = words[k].to_u64()
+                let prefix = cw & SOA_LIT_MASK
+                let off: u64 = 0u64
+                if bits_tbl[prefix] == 0u8 {
+                    if next_sub >= split { return 0u8 }
+                    off = next_sub << 3u64
+                    next_sub += 1u64
+                    bits_tbl[prefix] = FAST_EOB_TAG
+                    vals_tbl[prefix] = (off.to_u32() << 14u32) | GNL_SUB
+                } else {
+                    off = (vals_tbl[prefix] >> 14u32).to_u64()
+                }
+                fill_strided_u32(mut sub_tbl, off, cw >> SOA_LIT_BITS, SOA_LIT_SUB_SIZE, step, pack_gen_sym(sym, sw))
+                k += 1u64
+            }
+        }
+    }
+    if has_match { 2u8 } else { 1u8 }
+}
+
+/// Build 13-bit SoA pair-fused literal/length tables (`bits_tbl: [u8; 8192]`,
+/// `vals_tbl: [u16; 8192]`, 24 KiB total) for canonical codes with `min_len >= 5`
+/// (at most 2 literals can fit in 13 bits since `5 * 3 = 15 > 13`).
+/// `bits_tbl` holds `w` (`5..=13`) for 1 literal, `0x40 | w` (`10..=13`) for 2
+/// literals, or `FAST_EOB_TAG` (`0x80`) for events/subtables whose 32-bit entry
+/// sits at `ev_tbl[vals_tbl[i]]`. Returns `0` on invalid/undersized/`min_len<5`,
+/// `1` when literal-only, `2` when match symbols exist.
+@overflow(wrap)
+pub fn build_gen_soa13_mode(
+    lengths: [u8],
+    hlit: u64,
+    fuse_pairs: bool,
+    mut bits_tbl: [u8],
+    mut vals_tbl: [u16],
+    mut sub_tbl: [u32],
+    mut ev_tbl: [u32],
+) -> u8 {
+    if bits_tbl.len() < SOA13_LIT_SIZE || vals_tbl.len() < SOA13_LIT_SIZE || sub_tbl.len() < SOA_SUB_CAP || ev_tbl.len() < SOA13_EV_CAP {
+        return 0u8
+    }
+    let first = [0u16; 17]
+    let sorted = [0u16; 288]
+    let words = [0u16; 288]
+    let .Some(LitCanonMeta { min_len, max_len, split, has_match }) =
+        prepare_lit_canon(lengths, hlit, 13u64, mut first, mut sorted, mut words) else { return 0u8 }
+    if min_len < 5u64 || split > sub_tbl.len() >> 2u64 { return 0u8 }
+    let sl_first = [0u16; 16]
+    let sl_rev = [0u16; 256]
+    let sl_sym = [0u8; 256]
+    let sl_n: u64 = 0u64
+    let short_lim: u64 = 13u64 - min_len
+    let next_ev: u64 = 0u64
+    // Pre-fill `0..16` with 0 since `min_len >= 5` has no codes of length 1..=4;
+    // the first iteration of `for len in 5..14u64` doubles to `0..32` before writing `len = 5`.
+    bits_tbl[0] = 0u8
+    vals_tbl[0] = 0u16
+    let size: u64 = 1u64
+    for len in 1..5u64 {
+        double_soa_u16(mut bits_tbl, mut vals_tbl, size)
+        size <<= 1u64
+    }
+    for len in 5..14u64 {
+        double_soa_u16(mut bits_tbl, mut vals_tbl, size)
+        size <<= 1u64
+        sl_first[len] = sl_n.to_u16()
+        let len_b = len.to_u8()
+        if len <= max_len {
+            let lo = first[len].to_u64()
+            let hi = first[len + 1u64].to_u64()
+            let k = lo
+            while k < hi && k < 288u64 {
+                let sym = sorted[k].to_u64()
+                let rev = words[k].to_u64() & SOA13_LIT_MASK
+                if sym < 256u64 {
+                    bits_tbl[rev] = len_b
+                    vals_tbl[rev] = sym.to_u16()
+                    if fuse_pairs && len <= short_lim && sl_n < 256u64 {
+                        sl_rev[sl_n] = rev.to_u16()
+                        sl_sym[sl_n] = sym.to_u8()
+                        sl_n += 1u64
+                    }
+                } else {
+                    if next_ev >= SOA13_EV_CAP { return 0u8 }
+                    ev_tbl[next_ev] = pack_gen_nonlit(sym, len.to_u32())
+                    bits_tbl[rev] = FAST_EOB_TAG
+                    vals_tbl[rev] = next_ev.to_u16()
+                    next_ev += 1u64
+                }
+                k += 1u64
+            }
+        }
+        sl_first[len + 1u64] = sl_n.to_u16()
+        if fuse_pairs && len >= min_len * 2u64 {
+            let pair_b = (0x40u64 | len).to_u8()
+            let w1_end = len - min_len
+            let w1 = min_len
+            while w1 <= w1_end {
+                let w2 = len - w1
+                let a_lo = sl_first[w1].to_u64()
+                let a_hi = sl_first[w1 + 1u64].to_u64()
+                let b_lo = sl_first[w2].to_u64()
+                let b_hi = sl_first[w2 + 1u64].to_u64()
+                let i = a_lo
+                while i < a_hi && i < 256u64 {
+                    let r1 = sl_rev[i].to_u64()
+                    let s1 = sl_sym[i].to_u16()
+                    let j = b_lo
+                    while j < b_hi && j < 256u64 {
+                        let at = (r1 | (sl_rev[j].to_u64() << (w1 & 15u64))) & SOA13_LIT_MASK
+                        bits_tbl[at] = pair_b
+                        vals_tbl[at] = s1 | (sl_sym[j].to_u16() << 8u16)
+                        j += 1u64
+                    }
+                    i += 1u64
+                }
+                w1 += 1u64
+            }
+        }
+    }
+    if split != 0u64 {
+        let next_sub: u64 = 0u64
+        for w in 14..16u64 {
+            let lo = first[w].to_u64()
+            let hi = first[w + 1u64].to_u64()
+            let sw = (w - 13u64).to_u32()
+            let step = 1u64 << (sw & 3u32).to_u64()
+            let k = lo
+            while k < hi && k < 288u64 {
+                let sym = sorted[k].to_u64()
+                let cw = words[k].to_u64()
+                let prefix = cw & SOA13_LIT_MASK
+                let off: u64 = 0u64
+                if bits_tbl[prefix] == 0u8 {
+                    if next_sub >= split || next_ev >= SOA13_EV_CAP { return 0u8 }
+                    off = next_sub << 2u64
+                    next_sub += 1u64
+                    ev_tbl[next_ev] = (off.to_u32() << 14u32) | GNL_SUB
+                    bits_tbl[prefix] = FAST_EOB_TAG
+                    vals_tbl[prefix] = next_ev.to_u16()
+                    next_ev += 1u64
+                } else {
+                    let ei = vals_tbl[prefix].to_u64()
+                    if ei >= SOA13_EV_CAP { return 0u8 }
+                    off = (ev_tbl[ei] >> 14u32).to_u64()
+                }
+                fill_strided_u32(mut sub_tbl, off, cw >> SOA13_LIT_BITS, SOA13_LIT_SUB_SIZE, step, pack_gen_sym(sym, sw))
+                k += 1u64
+            }
+        }
+    }
+    if has_match { 2u8 } else { 1u8 }
+}
+
+pub fn build_gen_soa13_pair(
+    lengths: [u8],
+    hlit: u64,
+    mut bits_tbl: [u8],
+    mut vals_tbl: [u16],
+    mut sub_tbl: [u32],
+    mut ev_tbl: [u32],
+) -> u8 {
+    build_gen_soa13_mode(lengths, hlit, true, mut bits_tbl, mut vals_tbl, mut sub_tbl, mut ev_tbl)
+}

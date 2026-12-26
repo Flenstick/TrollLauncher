@@ -1,0 +1,185 @@
+namespace image
+
+priv const LOD_DOMAIN: str = "image.lod.content"
+
+/// Longest-edge tiers a cached LOD may take, smallest first.
+pub const LOD_EDGES: [u32; 6] = [128, 256, 512, 1024, 2048, 4096]
+
+@derive(Eq, Hash, Show, Copy)
+pub enum Lod { Natural, Edge(u32) }
+
+/// The smallest tier whose edge covers the longer target side. A source no larger
+/// than that tier, or a target beyond the largest tier, stays `Natural`: never upscale.
+pub fn lod_for(w: u32, h: u32, target_w: u32, target_h: u32) -> Lod {
+    let natural = std.num.max<u32>(w, h)
+    let need = std.num.max<u32>(target_w, target_h)
+    for edge in LOD_EDGES {
+        if edge >= need { break if edge < natural { Lod.Edge(edge) } else { Lod.Natural } }
+    } else { Lod.Natural }
+}
+
+/// The raster size of `lod` for a `w x h` source. The longer side becomes the tier
+/// edge and the shorter side rounds half up, at least one pixel. An empty source
+/// stays empty and `Edge(0)` is empty.
+pub fn lod_size(w: u32, h: u32, lod: Lod) -> (u32, u32) {
+    let long = std.num.max<u32>(w, h)
+    match lod {
+        .Natural => (w, h),
+        .Edge(edge) => {
+            if w == 0 || h == 0 { (w, h) }
+            else if edge == 0 { (0, 0) }
+            else if edge >= long { (w, h) }
+            else if w >= h { (edge, lod_scale(h, edge, long)) }
+            else { (lod_scale(w, edge, long), edge) }
+        },
+    }
+}
+
+/// `side <= long` and `edge < long`, so the product stays below 2^64.
+priv fn lod_scale(side: u32, edge: u32, long: u32) -> u32 {
+    let scaled = (side.to_u64() * edge.to_u64() + long.to_u64() / 2) / long.to_u64()
+    std.num.max<u64>(1, scaled).to_u32()
+}
+
+/// BLAKE3 of the encoded bytes in derive-key mode, as four little-endian words.
+@derive(Eq, Hash, Show, Copy)
+pub struct ContentDigest { priv a: u64, priv b: u64, priv c: u64, priv d: u64 }
+
+pub fn ContentDigest.of(bytes: [u8]) -> ContentDigest {
+    let raw = std.hash.blake3_derive_key(LOD_DOMAIN, bytes)
+    ContentDigest {
+        a: std.bytes.load_u64_le(raw, 0), b: std.bytes.load_u64_le(raw, 8),
+        c: std.bytes.load_u64_le(raw, 16), d: std.bytes.load_u64_le(raw, 24),
+    }
+}
+
+/// `content` digests the encoded bytes, so equal files share entries whatever their path.
+@derive(Eq, Hash, Show, Copy)
+pub struct LodKey { content: ContentDigest, lod: Lod }
+
+@derive(Eq, Show, Copy)
+pub struct LodLimits {
+    /// Resident RGBA bytes across every entry.
+    max_bytes: u64 = 67_108_864,
+    max_entries: u64 = 128,
+}
+
+pub fn LodLimits.default() -> LodLimits { LodLimits {} }
+
+@derive(Eq, Show, Copy)
+pub struct LodStats {
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    evicted_bytes: u64 = 0,
+}
+
+priv const LOD_NONE: u64 = std.u64.MAX
+
+priv struct LodEntry {
+    key: LodKey,
+    image: Image,
+    prev: u64,
+    next: u64,
+}
+
+/// Decoded LODs under a byte and entry budget, evicting the least recently loaded.
+/// `resident` is always the sum of the entries' pixel bytes.
+/// `head` is the least-recently-used index and `tail` is the most-recently-used index.
+pub struct LodCache {
+    priv limits: LodLimits,
+    priv resident: u64 = 0,
+    priv counters: LodStats = LodStats {},
+    priv entries: Vec<LodEntry> = [],
+    priv index: std.Map<LodKey, u64> = std.Map.new<LodKey, u64>(),
+    priv head: u64 = LOD_NONE,
+    priv tail: u64 = LOD_NONE,
+}
+
+pub fn LodCache.new(limits: LodLimits) -> LodCache { LodCache { limits } }
+
+pub fn LodCache.stats(c: LodCache) -> LodStats { c.counters }
+
+pub fn LodCache.used_bytes(c: LodCache) -> u64 { c.resident }
+
+pub fn LodCache.len(c: LodCache) -> u64 { c.entries.len() }
+
+/// Borrows the resident raster for `key` without changing its recency.
+pub fn LodCache.get_view(c: LodCache, key: LodKey) -> Option<view Image> {
+    match c.index.get_cloned(key) {
+        .Some(i) => .Some(c.entries[i].image),
+        .None => .None,
+    }
+}
+
+priv fn lod_unlink(mut c: LodCache, idx: u64) {
+    let p: u64 = c.entries[idx].prev
+    let n: u64 = c.entries[idx].next
+    if p != LOD_NONE { c.entries[p].next = n } else { c.head = n }
+    if n != LOD_NONE { c.entries[n].prev = p } else { c.tail = p }
+    c.entries[idx].prev = LOD_NONE
+    c.entries[idx].next = LOD_NONE
+}
+
+priv fn lod_push_tail(mut c: LodCache, idx: u64) {
+    let old_tail: u64 = c.tail
+    c.entries[idx].prev = old_tail
+    c.entries[idx].next = LOD_NONE
+    if old_tail != LOD_NONE { c.entries[old_tail].next = idx } else { c.head = idx }
+    c.tail = idx
+}
+
+/// Make the LOD of `bytes` covering `target_w x target_h` resident and return its key.
+/// `caps` bounds the source header before any pixel is allocated, and a LOD larger
+/// than the whole budget fails `PixelLimit` before decoding. A hit becomes most
+/// recent; a miss decodes, downscales and evicts least recent entries until it fits.
+pub fn LodCache.load(mut c: LodCache, bytes: [u8], target_w: u32, target_h: u32, caps: Caps) -> LodKey fails { Error } {
+    let header = inspect(bytes, caps)?
+    let lod = lod_for(header.w, header.h, target_w, target_h)
+    let key = LodKey { content: ContentDigest.of(bytes), lod }
+    if c.index.get_cloned(key) is .Some(i) {
+        if i != c.tail {
+            lod_unlink(mut c, i)
+            lod_push_tail(mut c, i)
+        }
+        c.counters.hits += 1
+        return key
+    }
+    let (w, h) = lod_size(header.w, header.h, lod)
+    let cost = pixel_bytes(w, h, caps.max_pixels)?
+    if cost > c.limits.max_bytes || c.limits.max_entries == 0 { fail Error.PixelLimit { w, h } }
+    let source = decode(bytes, caps)?
+    let image = if source.w == w && source.h == h { source } else { resize_with_cap(source, w, h, caps.max_pixels)? }
+    c.counters.misses += 1
+    lod_evict(mut c, image.pixels.len())
+    c.resident += image.pixels.len()
+    let idx: u64 = c.entries.len()
+    c.entries.push(LodEntry { key, image, prev: LOD_NONE, next: LOD_NONE })
+    lod_push_tail(mut c, idx)
+    c.index.insert(key, idx)
+    key
+}
+
+pub fn lod_evict(mut c: LodCache, incoming: u64) {
+    while c.entries.len() > 0
+        && (c.entries.len() >= c.limits.max_entries || incoming > c.limits.max_bytes || c.resident > c.limits.max_bytes - incoming) {
+        let victim: u64 = c.head
+        if victim == LOD_NONE { return }
+        lod_unlink(mut c, victim)
+        let vkey: LodKey = c.entries[victim].key
+        let _ = c.index.remove(vkey)
+        let last: u64 = c.entries.len() - 1u64
+        if victim != last {
+            let lp: u64 = c.entries[last].prev
+            let ln: u64 = c.entries[last].next
+            if lp != LOD_NONE { c.entries[lp].next = victim } else { c.head = victim }
+            if ln != LOD_NONE { c.entries[ln].prev = victim } else { c.tail = victim }
+            c.index.insert(c.entries[last].key, victim)
+        }
+        let .Some(gone) = (try c.entries.swap_remove(victim)).ok() else { return }
+        let freed = gone.image.pixels.len()
+        c.resident -= freed
+        c.counters.evictions += 1
+        c.counters.evicted_bytes += freed
+    }
+}

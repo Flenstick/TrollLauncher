@@ -1,0 +1,600 @@
+namespace image.png
+
+@inline
+@overflow(wrap)
+priv fn distance(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.max(a, b) - std.simd.u8x16.min(a, b)
+}
+
+/// Paeth's distances to left and up are |up-diag| and |left-diag|.
+/// The diagonal can win only when left and up straddle it. In that
+/// case its distance is their absolute difference, which fits one byte.
+@inline
+@overflow(wrap)
+pub fn paeth16(left: simd<u8, 16>, up: simd<u8, 16>, diag: simd<u8, 16>) -> simd<u8, 16> {
+    let a = distance(up, diag)
+    let b = distance(left, diag)
+    let both_sides = (up < diag) ^ (left < diag)
+    let closer = distance(a, b) < std.simd.u8x16.min(a, b)
+    let best = std.simd.u8x16.select(a <= b, left, up)
+    std.simd.u8x16.select(both_sides & closer, diag, best)
+}
+
+@inline
+@overflow(wrap)
+priv fn distance32(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    std.simd.u8x32.max(a, b) - std.simd.u8x32.min(a, b)
+}
+
+@inline
+@overflow(wrap)
+pub fn paeth32(left: simd<u8, 32>, up: simd<u8, 32>, diag: simd<u8, 32>) -> simd<u8, 32> {
+    let a = distance32(up, diag)
+    let b = distance32(left, diag)
+    let both_sides = (up < diag) ^ (left < diag)
+    let closer = distance32(a, b) < std.simd.u8x32.min(a, b)
+    let best = std.simd.u8x32.select(a <= b, left, up)
+    std.simd.u8x32.select(both_sides & closer, diag, best)
+}
+
+@inline
+@overflow(wrap)
+pub fn average16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    (a & b) + ((a ^ b) >> std.simd.u8x16.splat(1))
+}
+
+@inline
+@overflow(wrap)
+priv fn average32(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    (a & b) + ((a ^ b) >> std.simd.u8x32.splat(1))
+}
+
+/// Accumulate 32 wrapped-delta magnitudes (each <= 128) into 16 `u16` pair sums
+/// (each pair <= 256; 255 chunks = 65,280 <= 65,535 = `std.u16.MAX`).
+@inline
+@overflow(wrap)
+priv fn accum32(acc: simd<u16, 16>, delta: simd<u8, 32>) -> simd<u16, 16> {
+    let mag = std.simd.u8x32.min(delta, std.simd.u8x32.splat(0) - delta)
+    let tmp = [0u8; 32]
+    std.simd.u8x32.store(mag, mut tmp, 0)
+    let w = std.simd.u16x16.load(tmp, 0)
+    acc + (w & std.simd.u16x16.splat(255u16)) + (w >> std.simd.u16x16.splat(8u16))
+}
+
+@inline
+@overflow(wrap)
+priv fn accum32_masked(acc: simd<u16, 16>, delta: simd<u8, 32>, mask: simd<u8, 32>) -> simd<u16, 16> {
+    let mag = std.simd.u8x32.min(delta, std.simd.u8x32.splat(0) - delta) & mask
+    let tmp = [0u8; 32]
+    std.simd.u8x32.store(mag, mut tmp, 0)
+    let w = std.simd.u16x16.load(tmp, 0)
+    acc + (w & std.simd.u16x16.splat(255u16)) + (w >> std.simd.u16x16.splat(8u16))
+}
+
+@inline
+@overflow(wrap)
+priv fn accumulate(acc: simd<i16, 16>, delta: simd<u8, 16>, mask: simd<u8, 16>) -> simd<i16, 16> {
+    let magnitude = std.simd.u8x16.min(delta, std.simd.u8x16.splat(0) - delta) & mask
+    acc + std.simd.i16x16.widen_u8(magnitude)
+}
+
+@inline
+@overflow(wrap)
+priv fn sum16(acc: simd<i16, 16>) -> u32 {
+    let lanes = std.simd.i16x16.to_array(acc)
+    let total: u32 = 0
+    for k in 0..16 { total += lanes[k].to_i32().to_u32() }
+    total
+}
+
+@inline
+@overflow(wrap)
+pub fn sum_u16x16(acc: simd<u16, 16>) -> u32 {
+    let tmp = [0u8; 32]
+    std.simd.u16x16.store(acc, mut tmp, 0u64)
+    let w = std.simd.u32x8.load(tmp, 0u64)
+    let s = (w & std.simd.u32x8.splat(0xffffu32)) + (w >> std.simd.u32x8.splat(16u32))
+    std.simd.u32x8.reduce_add(s)
+}
+
+@inline
+@overflow(wrap)
+priv fn full_mask(rgb: bool) -> simd<u8, 16> {
+    if rgb {
+        std.simd.u8x16.from_array([255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0])
+    } else {
+        std.simd.u8x16.splat(255)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rgb_mask32() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
+        255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0,
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn tail_mask(rgb: bool, n: u64) -> simd<u8, 16> {
+    let active = [0u8; 16]
+    for i in 0..n { if !rgb || i % 4 != 3 { active[i] = 255 } }
+    std.simd.u8x16.from_array(active)
+}
+
+@inline
+priv fn read16(row: [u8], at: u64) -> simd<u8, 16> {
+    if at >= row.len() { return std.simd.u8x16.splat(0) }
+    if row.len() - at >= 16 { return std.simd.u8x16.load(row, at) }
+    std.simd.u8x16.load_tail(row, at, 0)
+}
+
+priv fn score_chunk32_rgba(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len()
+{
+    let n = rc.len()
+    if n < 32 { return }
+    let zerou = std.simd.u16x16.splat(0)
+    let t0 = zerou; let t1 = zerou; let t2 = zerou; let t3 = zerou; let t4 = zerou
+    let lim = n - 32
+    let j: u64 = 0
+    while j <= lim {
+        let x = std.simd.u8x32.load(rc, j)
+        let up = std.simd.u8x32.load(ac, j)
+        let left = std.simd.u8x32.load(rp, j)
+        let diag = std.simd.u8x32.load(ap, j)
+        t0 = accum32(t0, x)
+        t1 = accum32(t1, std.simd.u8x32.wrapping_sub(x, left))
+        t2 = accum32(t2, std.simd.u8x32.wrapping_sub(x, up))
+        t3 = accum32(t3, std.simd.u8x32.wrapping_sub(x, average32(left, up)))
+        t4 = accum32(t4, std.simd.u8x32.wrapping_sub(x, paeth32(left, up, diag)))
+        j += 32
+    }
+    totals[0] = totals[0] + sum_u16x16(t0)
+    totals[1] = totals[1] + sum_u16x16(t1)
+    totals[2] = totals[2] + sum_u16x16(t2)
+    totals[3] = totals[3] + sum_u16x16(t3)
+    totals[4] = totals[4] + sum_u16x16(t4)
+}
+
+priv fn score_chunk32_rgb(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len()
+{
+    let n = rc.len()
+    if n < 32 { return }
+    let m32 = rgb_mask32()
+    let zerou = std.simd.u16x16.splat(0)
+    let t0 = zerou; let t1 = zerou; let t2 = zerou; let t3 = zerou; let t4 = zerou
+    let lim = n - 32
+    let j: u64 = 0
+    while j <= lim {
+        let x = std.simd.u8x32.load(rc, j)
+        let up = std.simd.u8x32.load(ac, j)
+        let left = std.simd.u8x32.load(rp, j)
+        let diag = std.simd.u8x32.load(ap, j)
+        t0 = accum32_masked(t0, x, m32)
+        t1 = accum32_masked(t1, std.simd.u8x32.wrapping_sub(x, left), m32)
+        t2 = accum32_masked(t2, std.simd.u8x32.wrapping_sub(x, up), m32)
+        t3 = accum32_masked(t3, std.simd.u8x32.wrapping_sub(x, average32(left, up)), m32)
+        t4 = accum32_masked(t4, std.simd.u8x32.wrapping_sub(x, paeth32(left, up, diag)), m32)
+        j += 32
+    }
+    totals[0] = totals[0] + sum_u16x16(t0)
+    totals[1] = totals[1] + sum_u16x16(t1)
+    totals[2] = totals[2] + sum_u16x16(t2)
+    totals[3] = totals[3] + sum_u16x16(t3)
+    totals[4] = totals[4] + sum_u16x16(t4)
+}
+
+@overflow(wrap)
+priv fn score_span(row: [u8], above: [u8], rgb: bool, start: u64, end: u64) -> [u32; 5] {
+    let full = full_mask(rgb)
+    let zero8 = std.simd.u8x16.splat(0)
+    let zero16 = std.simd.i16x16.splat(0)
+    let totals = [0u32; 5]
+    let has_up = above.len() != 0
+    if start > end || end > row.len() || (has_up && end > above.len()) { return totals }
+    let prev = if start == 0 { zero8 } else { read16(row, start - 16) }
+    let prev_up = if start == 0 { prev } else { read16(above, start - 16) }
+    let i = start
+    if has_up {
+        if i == 0 && i + 16 <= end {
+            let x = std.simd.u8x16.load(row, 0)
+            let up = std.simd.u8x16.load(above, 0)
+            let left = std.simd.u8x16.alignr(zero8, x, 12)
+            let diag = std.simd.u8x16.alignr(zero8, up, 12)
+            totals[0] = totals[0] + sum16(accumulate(zero16, x, full))
+            totals[1] = totals[1] + sum16(accumulate(zero16, x - left, full))
+            totals[2] = totals[2] + sum16(accumulate(zero16, x - up, full))
+            totals[3] = totals[3] + sum16(accumulate(zero16, x - average16(left, up), full))
+            totals[4] = totals[4] + sum16(accumulate(zero16, x - paeth16(left, up, diag), full))
+            prev = x
+            prev_up = up
+            i = 16
+        }
+        if i >= 4 && end >= i {
+            while end - i >= 32 {
+                let take = std.num.min<u64>((end - i) & ~31u64, 8160)
+                let rc = row[i..i + take]
+                let ac = above[i..i + take]
+                let rp = row[i - 4..i + take - 4]
+                let ap = above[i - 4..i + take - 4]
+                if rgb {
+                    score_chunk32_rgb(rc, ac, rp, ap, mut totals)
+                } else {
+                    score_chunk32_rgba(rc, ac, rp, ap, mut totals)
+                }
+                i += take
+            }
+            if i >= 16 {
+                prev = std.simd.u8x16.load(row, i - 16)
+                prev_up = std.simd.u8x16.load(above, i - 16)
+            }
+        }
+        while i + 16 <= end {
+            let x = std.simd.u8x16.load(row, i)
+            let up = std.simd.u8x16.load(above, i)
+            let left = std.simd.u8x16.alignr(prev, x, 12)
+            let diag = std.simd.u8x16.alignr(prev_up, up, 12)
+            totals[0] = totals[0] + sum16(accumulate(zero16, x, full))
+            totals[1] = totals[1] + sum16(accumulate(zero16, x - left, full))
+            totals[2] = totals[2] + sum16(accumulate(zero16, x - up, full))
+            totals[3] = totals[3] + sum16(accumulate(zero16, x - average16(left, up), full))
+            totals[4] = totals[4] + sum16(accumulate(zero16, x - paeth16(left, up, diag), full))
+            prev = x
+            prev_up = up
+            i += 16
+        }
+    } else {
+        while i + 16 <= end {
+            let chunk_end = std.num.min<u64>(end, i + 4080)
+            let t0 = zero16; let t1 = zero16; let t3 = zero16
+            while i + 16 <= chunk_end {
+                let x = std.simd.u8x16.load(row, i)
+                let left = std.simd.u8x16.alignr(prev, x, 12)
+                t0 = accumulate(t0, x, full)
+                t1 = accumulate(t1, x - left, full)
+                t3 = accumulate(t3, x - (left >> std.simd.u8x16.splat(1)), full)
+                prev = x
+                i += 16
+            }
+            let s0 = sum16(t0)
+            let s1 = sum16(t1)
+            totals[0] = totals[0] + s0
+            totals[1] = totals[1] + s1
+            totals[2] = totals[2] + s0
+            totals[3] = totals[3] + sum16(t3)
+            totals[4] = totals[4] + s1
+        }
+    }
+    if i < end {
+        let x = read16(row, i)
+        let up = if has_up { read16(above, i) } else { zero8 }
+        let left = std.simd.u8x16.alignr(prev, x, 12)
+        let diag = std.simd.u8x16.alignr(prev_up, up, 12)
+        let mask = if row.len() - i >= 16 { full } else { tail_mask(rgb, row.len() - i) }
+        totals[0] = totals[0] + sum16(accumulate(zero16, x, mask))
+        totals[1] = totals[1] + sum16(accumulate(zero16, x - left, mask))
+        totals[2] = totals[2] + sum16(accumulate(zero16, x - up, mask))
+        totals[3] = totals[3] + sum16(accumulate(zero16, x - average16(left, up), mask))
+        totals[4] = totals[4] + sum16(accumulate(zero16, x - paeth16(left, up, diag), mask))
+    }
+    totals
+}
+
+/// One horizontal reduction per filter and span. A byte contributes
+/// at most 128; limiting each span to 2^24 bytes keeps the u32 sum exact
+/// even when the full row needs a wider score.
+priv fn select_filter(row: [u8], above: [u8], rgb: bool) -> u8 {
+    let totals = [0u64; 5]
+    let start: u64 = 0
+    while start < row.len() {
+        let end = std.num.min<u64>(row.len(), start + (1 << 24))
+        let scores = score_span(row, above, rgb, start, end)
+        for i in 0..5u32 { totals[i] = totals[i] + scores[i].to_u64() }
+        start = end
+    }
+    let best: u8 = 0
+    for f in 1..5u8 { if totals[f] < totals[best] { best = f } }
+    best
+}
+
+@inline
+@overflow(wrap)
+priv fn pick_res16(hint: u8, r0: simd<u8, 16>, r1: simd<u8, 16>, r2: simd<u8, 16>, r3: simd<u8, 16>, r4: simd<u8, 16>) -> simd<u8, 16> {
+    match hint {
+        0u8 => r0,
+        1u8 => r1,
+        2u8 => r2,
+        3u8 => r3,
+        _ => r4,
+    }
+}
+
+/// Filter straight from RGBA in a single pass when `hint` matches the winning
+/// filter, returning the chosen filter byte (`0..=4`). Output bytes and filter
+/// choice are bit-identical to `select_filter` + `filter_rgb`/`filter_rgba`.
+pub fn filter_row_hint(row: [u8], above: [u8], rgb: bool, hint: u8, mut out: [u8]) -> u8 {
+    let n = row.len()
+    let olen = out.len()
+    if above.len() >= n && n >= 48u64 && (n & 3u64) == 0u64 {
+        let payload = if rgb { (n >> 2u64) * 3u64 } else { n }
+        if olen >= payload + 1u64 {
+            let fast = try_same_or_zero_row(row, above, rgb, mut out)
+            if fast != 255u8 { return fast }
+            if hint >= 1u8 && hint <= 4u8 {
+                let full = full_mask(rgb)
+                let zero8 = std.simd.u8x16.splat(0u8)
+                let zero16 = std.simd.i16x16.splat(0i16)
+                let totals64 = [0u64; 5]
+                // First 4 pixels (16 bytes).
+                let x0 = std.simd.u8x16.load(row, 0u64)
+                let u0 = std.simd.u8x16.load(above, 0u64)
+                let l0 = std.simd.u8x16.alignr(zero8, x0, 12u32)
+                let d0 = std.simd.u8x16.alignr(zero8, u0, 12u32)
+                let r0_1 = std.simd.u8x16.wrapping_sub(x0, l0)
+                let r0_2 = std.simd.u8x16.wrapping_sub(x0, u0)
+                let r0_3 = std.simd.u8x16.wrapping_sub(x0, average16(l0, u0))
+                let r0_4 = std.simd.u8x16.wrapping_sub(x0, paeth16(l0, u0, d0))
+                totals64[0] = sum16(accumulate(zero16, x0, full)).to_u64()
+                totals64[1] = sum16(accumulate(zero16, r0_1, full)).to_u64()
+                totals64[2] = sum16(accumulate(zero16, r0_2, full)).to_u64()
+                totals64[3] = sum16(accumulate(zero16, r0_3, full)).to_u64()
+                totals64[4] = sum16(accumulate(zero16, r0_4, full)).to_u64()
+                let chosen0 = pick_res16(hint, x0, r0_1, r0_2, r0_3, r0_4)
+                if rgb { emit_rgb(chosen0, mut out, 1u64) } else { emit_rgba(chosen0, mut out, 1u64) }
+                let i: u64 = 16u64
+                let at: u64 = if rgb { 13u64 } else { 17u64 }
+                let prev = x0
+                let prev_up = u0
+                if rgb {
+                    while n - i >= 32u64 && olen >= at + 28u64 {
+                        let blocks = std.num.min<u64>((n - i) >> 5u64, std.num.min<u64>((olen - at - 4u64) / 24u64, 255u64))
+                        if blocks == 0u64 { break }
+                        let sbulk = blocks * 32u64
+                        let dbulk = blocks * 24u64 + 4u64
+                        let ct = [0u32; 5]
+                        let rc = row[i..i + sbulk]
+                        let ac = above[i..i + sbulk]
+                        let rp = row[i - 4u64..i + sbulk - 4u64]
+                        let ap = above[i - 4u64..i + sbulk - 4u64]
+                        match hint {
+                            1u8 => score_emit_rgb_sub(rc, ac, rp, ap, mut out[at..at + dbulk], mut ct),
+                            2u8 => score_emit_rgb_up(rc, ac, rp, ap, mut out[at..at + dbulk], mut ct),
+                            3u8 => score_emit_rgb_avg(rc, ac, rp, ap, mut out[at..at + dbulk], mut ct),
+                            _ => score_emit_rgb_paeth(rc, ac, rp, ap, mut out[at..at + dbulk], mut ct),
+                        }
+                        for f in 0..5u64 { totals64[f] = totals64[f].wrapping_add(ct[f].to_u64()) }
+                        i += sbulk
+                        at += blocks * 24u64
+                    }
+                } else {
+                    while n - i >= 32u64 && olen >= at + 32u64 {
+                        let blocks = std.num.min<u64>((n - i) >> 5u64, std.num.min<u64>((olen - at) >> 5u64, 255u64))
+                        if blocks == 0u64 { break }
+                        let sbulk = blocks * 32u64
+                        let ct = [0u32; 5]
+                        let rc = row[i..i + sbulk]
+                        let ac = above[i..i + sbulk]
+                        let rp = row[i - 4u64..i + sbulk - 4u64]
+                        let ap = above[i - 4u64..i + sbulk - 4u64]
+                        match hint {
+                            1u8 => score_emit_rgba_sub(rc, ac, rp, ap, mut out[at..at + sbulk], mut ct),
+                            2u8 => score_emit_rgba_up(rc, ac, rp, ap, mut out[at..at + sbulk], mut ct),
+                            3u8 => score_emit_rgba_avg(rc, ac, rp, ap, mut out[at..at + sbulk], mut ct),
+                            _ => score_emit_rgba_paeth(rc, ac, rp, ap, mut out[at..at + sbulk], mut ct),
+                        }
+                        for f in 0..5u64 { totals64[f] = totals64[f].wrapping_add(ct[f].to_u64()) }
+                        i += sbulk
+                        at += sbulk
+                    }
+                }
+                if i >= 16u64 {
+                    prev = std.simd.u8x16.load(row, i - 16u64)
+                    prev_up = std.simd.u8x16.load(above, i - 16u64)
+                }
+                while i < n {
+                    let x = read16(row, i)
+                    let up = read16(above, i)
+                    let left = std.simd.u8x16.alignr(prev, x, 12u32)
+                    let diag = std.simd.u8x16.alignr(prev_up, up, 12u32)
+                    let r1 = std.simd.u8x16.wrapping_sub(x, left)
+                    let r2 = std.simd.u8x16.wrapping_sub(x, up)
+                    let r3 = std.simd.u8x16.wrapping_sub(x, average16(left, up))
+                    let r4 = std.simd.u8x16.wrapping_sub(x, paeth16(left, up, diag))
+                    let mask = if n - i >= 16u64 { full } else { tail_mask(rgb, n - i) }
+                    totals64[0] = totals64[0].wrapping_add(sum16(accumulate(zero16, x, mask)).to_u64())
+                    totals64[1] = totals64[1].wrapping_add(sum16(accumulate(zero16, r1, mask)).to_u64())
+                    totals64[2] = totals64[2].wrapping_add(sum16(accumulate(zero16, r2, mask)).to_u64())
+                    totals64[3] = totals64[3].wrapping_add(sum16(accumulate(zero16, r3, mask)).to_u64())
+                    totals64[4] = totals64[4].wrapping_add(sum16(accumulate(zero16, r4, mask)).to_u64())
+                    let ch = pick_res16(hint, x, r1, r2, r3, r4)
+                    if rgb { emit_rgb(ch, mut out, at); at += 12u64 } else { emit_rgba(ch, mut out, at); at += 16u64 }
+                    prev = x; prev_up = up
+                    i += 16u64
+                }
+                let best: u8 = 0u8
+                for f in 1..5u8 { if totals64[f] < totals64[best] { best = f } }
+                out[0] = best
+                if best != hint {
+                    if rgb { filter_rgb(row, above, best, mut out) } else { filter_rgba(row, above, best, mut out) }
+                }
+                return best
+            }
+        }
+    }
+    if olen == 0u64 { return 0u8 }
+    let need = if rgb { (n >> 2u64) * 3u64 } else { n }
+    if olen - 1u64 < need || (n & 3u64) != 0u64 { out[0] = 0u8; return 0u8 }
+    let filter = select_filter(row, above, rgb)
+    out[0] = filter
+    if rgb {
+        filter_rgb(row, above, filter, mut out)
+    } else {
+        filter_rgba(row, above, filter, mut out)
+    }
+    filter
+}
+
+/// Filter straight from RGBA. Opaque rows drop the redundant alpha lane
+/// only at the store, so no RGB staging buffer is needed.
+pub fn filter_row(row: [u8], above: [u8], rgb: bool, mut out: [u8]) {
+    let _ = filter_row_hint(row, above, rgb, 3u8, mut out)
+}
+
+/// Scalar Average unfilter for a single RGB8 (`bpp == 3`) span `[start, end)`.
+@cold
+priv fn wave_avg_rgb_span(mut raw: [u8], dst: u64, prev: u64, start: u64, end: u64) {
+    let n = raw.len()
+    if start >= end || end > n || dst > n - end || prev > n - end { return }
+    let i = start
+    while i < end {
+        let a: u16 = if i >= 3u64 { raw[dst + i - 3u64].to_u16() } else { 0u16 }
+        let b: u16 = raw[prev + i].to_u16()
+        raw[dst + i] = raw[dst + i].wrapping_add(((a + b) >> 1u16).to_u8())
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wave_load_rgb(raw: [u8], off: u64) -> u32 {
+    if raw.len() < 3u64 || off > raw.len() - 3u64 { return 0u32 }
+    raw[off].to_u32() | (raw[off + 1u64].to_u32() << 8u32) | (raw[off + 2u64].to_u32() << 16u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wave_pack_u32x4(a: u32, b: u32, c: u32, d: u32) -> simd<u8, 16> {
+    let tmp = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut tmp, 0u64, a)
+    std.bytes.store_u32_le_slice(mut tmp, 4u64, b)
+    std.bytes.store_u32_le_slice(mut tmp, 8u64, c)
+    std.bytes.store_u32_le_slice(mut tmp, 12u64, d)
+    std.simd.u8x16.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wave_pack_pair16(lo: simd<u8, 16>, hi: simd<u8, 16>) -> simd<u8, 32> {
+    let tmp = [0u8; 32]
+    std.simd.u8x16.store(lo, mut tmp, 0u64)
+    std.simd.u8x16.store(hi, mut tmp, 16u64)
+    std.simd.u8x32.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wave_store_pair12(mut raw: [u8], a: u64, b: u64, v: simd<u8, 32>) {
+    let n = raw.len()
+    if n < 12u64 || a > n - 12u64 || b > n - 12u64 { return }
+    let sh = std.simd.u8x32.from_array([
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+    ])
+    let p = std.simd.u8x32.swizzle(v, sh)
+    let tmp = [0u8; 32]
+    std.simd.u8x32.store(p, mut tmp, 0u64)
+    std.bytes.store_u64_le_slice(mut raw, a, std.bytes.load_u64_le(tmp, 0u64))
+    std.bytes.store_u32_le_slice(mut raw, a + 8u64, std.bytes.load_u32_le(tmp, 8u64))
+    std.bytes.store_u64_le_slice(mut raw, b, std.bytes.load_u64_le(tmp, 16u64))
+    std.bytes.store_u32_le_slice(mut raw, b + 8u64, std.bytes.load_u32_le(tmp, 24u64))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wave_transpose_4x4(
+    r0: simd<u8, 32>,
+    r1: simd<u8, 32>,
+    r2: simd<u8, 32>,
+    r3: simd<u8, 32>,
+) -> (simd<u8, 32>, simd<u8, 32>, simd<u8, 32>, simd<u8, 32>) {
+    let lo0 = std.simd.u8x32.from_array([0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16])
+    let lo1 = std.simd.u8x32.from_array([16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16, 0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7])
+    let hi0 = std.simd.u8x32.from_array([8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16])
+    let hi1 = std.simd.u8x32.from_array([16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15, 16, 16, 16, 16, 8, 9, 10, 11, 16, 16, 16, 16, 12, 13, 14, 15])
+    let q_lo0 = std.simd.u8x32.from_array([0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16])
+    let q_lo1 = std.simd.u8x32.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7])
+    let q_hi0 = std.simd.u8x32.from_array([8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16])
+    let q_hi1 = std.simd.u8x32.from_array([16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 8, 9, 10, 11, 12, 13, 14, 15])
+    let t0 = std.simd.u8x32.swizzle(r0, lo0) | std.simd.u8x32.swizzle(r1, lo1)
+    let t1 = std.simd.u8x32.swizzle(r2, lo0) | std.simd.u8x32.swizzle(r3, lo1)
+    let t2 = std.simd.u8x32.swizzle(r0, hi0) | std.simd.u8x32.swizzle(r1, hi1)
+    let t3 = std.simd.u8x32.swizzle(r2, hi0) | std.simd.u8x32.swizzle(r3, hi1)
+    (
+        std.simd.u8x32.swizzle(t0, q_lo0) | std.simd.u8x32.swizzle(t1, q_lo1),
+        std.simd.u8x32.swizzle(t0, q_hi0) | std.simd.u8x32.swizzle(t1, q_hi1),
+        std.simd.u8x32.swizzle(t2, q_lo0) | std.simd.u8x32.swizzle(t3, q_lo1),
+        std.simd.u8x32.swizzle(t2, q_hi0) | std.simd.u8x32.swizzle(t3, q_hi1),
+    )
+}
+
+/// 8-row `u8x32` diagonal-wavefront in-place Average unfilter for RGB8
+/// (`bpp == 3`). Lives beside `average32` with isolated private helpers so
+/// `png_wave8_rgb` / `png_wave8_rgba` keep their exact inline budgets. Writes
+/// exact 12-byte stores per row so unread bytes and inter-row filter bytes are
+/// untouched. `prev` and the 8 target rows must be pairwise disjoint.
+pub fn wave8_rgb_avg(mut raw: [u8], r0: u64, prev: u64, stride: u64, row_bytes: u64) {
+    let n = raw.len()
+    if row_bytes < 48u64 || (row_bytes % 3u64) != 0u64 || stride < row_bytes { return }
+    if r0 > n || prev > n || row_bytes > n - prev || row_bytes > n - r0 { return }
+    if stride > (n - r0 - row_bytes) / 7u64 { return }
+    let r1 = r0 + stride; let r2 = r1 + stride; let r3 = r2 + stride
+    let r4 = r3 + stride; let r5 = r4 + stride; let r6 = r5 + stride; let r7 = r6 + stride
+    wave_avg_rgb_span(mut raw, r0, prev, 0u64, 21u64)
+    wave_avg_rgb_span(mut raw, r1, r0, 0u64, 18u64)
+    wave_avg_rgb_span(mut raw, r2, r1, 0u64, 15u64)
+    wave_avg_rgb_span(mut raw, r3, r2, 0u64, 12u64)
+    wave_avg_rgb_span(mut raw, r4, r3, 0u64, 9u64)
+    wave_avg_rgb_span(mut raw, r5, r4, 0u64, 6u64)
+    wave_avg_rgb_span(mut raw, r6, r5, 0u64, 3u64)
+    let cur = wave_pack_pair16(
+        wave_pack_u32x4(wave_load_rgb(raw, r0 + 18u64), wave_load_rgb(raw, r1 + 15u64), wave_load_rgb(raw, r2 + 12u64), wave_load_rgb(raw, r3 + 9u64)),
+        wave_pack_u32x4(wave_load_rgb(raw, r4 + 6u64), wave_load_rgb(raw, r5 + 3u64), wave_load_rgb(raw, r6), 0u32),
+    )
+    let exp_sh = std.simd.u8x32.from_array([
+        0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
+        0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16,
+    ])
+    let exp16 = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+    let x: u64 = 21u64
+    let lim = row_bytes - 16u64
+    let rlim = n - 16u64
+    while x <= lim && prev + x <= rlim && r7 + x - 21u64 <= rlim && r0 + x <= rlim
+        && r1 + x - 3u64 <= rlim && r2 + x - 6u64 <= rlim && r3 + x - 9u64 <= rlim
+        && r4 + x - 12u64 <= rlim && r5 + x - 15u64 <= rlim && r6 + x - 18u64 <= rlim
+    {
+        let u16 = std.simd.u8x16.swizzle(std.simd.u8x16.load(raw, prev + x), exp16)
+        let up_pair = wave_pack_pair16(u16, u16)
+        let p0 = std.simd.u8x32.swizzle(wave_pack_pair16(std.simd.u8x16.load(raw, r0 + x), std.simd.u8x16.load(raw, r4 + x - 12u64)), exp_sh)
+        let p1 = std.simd.u8x32.swizzle(wave_pack_pair16(std.simd.u8x16.load(raw, r1 + x - 3u64), std.simd.u8x16.load(raw, r5 + x - 15u64)), exp_sh)
+        let p2 = std.simd.u8x32.swizzle(wave_pack_pair16(std.simd.u8x16.load(raw, r2 + x - 6u64), std.simd.u8x16.load(raw, r6 + x - 18u64)), exp_sh)
+        let p3 = std.simd.u8x32.swizzle(wave_pack_pair16(std.simd.u8x16.load(raw, r3 + x - 9u64), std.simd.u8x16.load(raw, r7 + x - 21u64)), exp_sh)
+        let (d0, d1, d2, d3) = wave_transpose_4x4(p0, p1, p2, p3)
+        let up0 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 4u32), cur, 28u32)
+        let o0 = std.simd.u8x32.wrapping_add(average32(cur, up0), d0)
+        let up1 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 8u32), o0, 28u32)
+        let o1 = std.simd.u8x32.wrapping_add(average32(o0, up1), d1)
+        let up2 = std.simd.u8x32.alignr(std.simd.u8x32.alignr(up_pair, up_pair, 12u32), o1, 28u32)
+        let o2 = std.simd.u8x32.wrapping_add(average32(o1, up2), d2)
+        let up3 = std.simd.u8x32.alignr(up_pair, o2, 28u32)
+        let o3 = std.simd.u8x32.wrapping_add(average32(o2, up3), d3)
+        cur = o3
+        let (w0, w1, w2, w3) = wave_transpose_4x4(o0, o1, o2, o3)
+        wave_store_pair12(mut raw, r0 + x, r4 + x - 12u64, w0)
+        wave_store_pair12(mut raw, r1 + x - 3u64, r5 + x - 15u64, w1)
+        wave_store_pair12(mut raw, r2 + x - 6u64, r6 + x - 18u64, w2)
+        wave_store_pair12(mut raw, r3 + x - 9u64, r7 + x - 21u64, w3)
+        x += 12u64
+    }
+    wave_avg_rgb_span(mut raw, r0, prev, x, row_bytes)
+    wave_avg_rgb_span(mut raw, r1, r0, x - 3u64, row_bytes)
+    wave_avg_rgb_span(mut raw, r2, r1, x - 6u64, row_bytes)
+    wave_avg_rgb_span(mut raw, r3, r2, x - 9u64, row_bytes)
+    wave_avg_rgb_span(mut raw, r4, r3, x - 12u64, row_bytes)
+    wave_avg_rgb_span(mut raw, r5, r4, x - 15u64, row_bytes)
+    wave_avg_rgb_span(mut raw, r6, r5, x - 18u64, row_bytes)
+    wave_avg_rgb_span(mut raw, r7, r6, x - 21u64, row_bytes)
+}

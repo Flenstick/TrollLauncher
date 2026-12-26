@@ -1,0 +1,521 @@
+/// Кирпичики вида: те же размеры, шрифты и иконки, что в widgets.rs основного лаунчера.
+namespace trolllauncher_blood.view
+
+pub const REGULAR: u8 = 16u8
+pub const MEDIUM: u8 = 17u8
+pub const SEMI: u8 = 18u8
+pub const BOLD: u8 = 19u8
+pub const MONO: u8 = 20u8
+
+pub enum Ic { Home, Library, Browse, Skins, Plus, Settings, Play, Stop, Search, Download, Close, Min, Max, Back, Forward, Folder, Check, User, Clock, Cube, More, Heart, Star, Refresh, Globe, Image, Down, Copy, Share, Bell }
+pub enum Kind { Primary, Secondary }
+
+/// Смешивание по байтам sRGB, как lerp_to_gamma в egui.
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0u32
+    for sh in [16u32, 8u32, 0u32] {
+        let x = ((a >> sh) & 255u32).to_f32()
+        let y = ((b >> sh) & 255u32).to_f32()
+        out = out | (std.f32.round(x + (y - x) * t).to_u32() << sh)
+    }
+    out
+}
+pub fn lighten(c: u32, t: f32) -> u32 { mix(c, 0xffffff, t) }
+pub fn darken(c: u32, t: f32) -> u32 { mix(c, 0x000000, t) }
+pub fn on_color(c: u32) -> u32 {
+    let l = ((c >> 16u32) & 255u32) * 299u32 + ((c >> 8u32) & 255u32) * 587u32 + (c & 255u32) * 114u32
+    if l > 170000u32 { 0x1a1408 } else { 0xffffff }
+}
+pub fn col(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+pub fn ink(rgb: u32, size: f32, face: u8) -> ui.Style { ui.Style { color: col(rgb), font: ui.Font.sized(size, face) } }
+
+/// Ставит содержимое в точку (x, y) внутри `stack`.
+pub fn at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
+}
+
+/// Скругление с учётом макета. Кружки остаются кружками.
+pub fn rr(v: ui.View<Msg>, r: f32, w: f32, h: f32) -> f32 {
+    let half = std.f32.min(w, h) / 2.0
+    if r >= half - 0.01 && w == h { return r }
+    std.f32.min(r * v.look.round, half)
+}
+priv fn soft(v: ui.View<Msg>, s: ui.Style, w: f32, h: f32) -> ui.Style {
+    let radii: Option<ui.CornerRadii> = match s.radii {
+        .Some(q) => .Some(ui.CornerRadii { tl: rr(v, q.tl, w, h), tr: rr(v, q.tr, w, h), br: rr(v, q.br, w, h), bl: rr(v, q.bl, w, h) })
+        .None => .None
+    }
+    ui.Style { radius: rr(v, s.radius, w, h), radii, ..s }
+}
+
+pub fn box(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, s: ui.Style) {
+    let st = v.style(soft(v, s, w, h))
+    at(mut v, key, x, y) { mut v => v.rect("r", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) }
+}
+pub fn fill(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, rgb: u32, r: f32) {
+    box(mut v, key, x, y, w, h, ui.Style { bg: col(rgb), radius: r })
+}
+
+/// Высота строки Inter: 1,21 размера.
+const LINE: f32 = 1.2102
+pub fn lh(v: ui.View<Msg>, face: u8) -> f32 { if face == MONO { 1.1641 } else { v.look.line } }
+/// Высоты заданы под Inter; у другого шрифта строка выше или ниже — середина остаётся на месте.
+pub fn ty(v: ui.View<Msg>, y: f32, size: f32, face: u8) -> f32 { y + size * (LINE - (if face == MONO && v.look.line == LINE { LINE } else { lh(v, face) })) / 2.0 }
+
+// ───────── движение ─────────
+
+/// Наведение: быстро загорается, чуть медленнее гаснет.
+pub const HOV: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.16, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.24, bounce: 0.0 } }
+
+/// 0…1: насколько подсвечена область `hit` или кнопка с этим ключом.
+pub fn hov(mut v: ui.View<Msg>, key: str) -> f32 {
+    let on = v.is_hovered(v.scope_id().child(key).child("h"))
+    ease(mut v, key, on, HOV)
+}
+/// 0…1: плавное «да/нет».
+pub fn ease(mut v: ui.View<Msg>, key: str, on: bool, token: ui.motion.Token) -> f32 {
+    std.num.clamp<f32>(v.spring(key, if on { 1.0 } else { 0.0 }, token), 0.0, 1.0)
+}
+/// Вспышка: 1 сразу после того, как счётчик вырос, и плавно до 0.
+pub fn pulse(mut v: ui.View<Msg>, key: str, n: u64, token: ui.motion.Token) -> f32 {
+    let to = n.to_f32()
+    std.num.clamp<f32>(to - v.spring(key, to, token), 0.0, 1.0)
+}
+pub fn tint(rgb: u32, a: f32) -> Option<ui.Color> { if a <= 0.004 { .None } else { .Some(ui.Color.from_rgb(rgb, a)) } }
+/// Содержимое с прозрачностью `a` (1 — непрозрачно), левый верхний угол в (x, y).
+pub fn veil(mut v: ui.View<Msg>, key: str, x: f32, y: f32, a: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { opacity: a, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.stack(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v => body(mut v) }
+}
+
+pub fn pal(s: State, v: ui.View<Msg>) -> trolllauncher_blood.themes.Pal {
+    let k = v.look.fade
+    if k <= 0.003 { return s.t }
+    let (a, b) = (s.t, s.t_old)
+    trolllauncher_blood.themes.Pal {
+        bg: mix(a.bg, b.bg, k), content: mix(a.content, b.content, k), panel: mix(a.panel, b.panel, k), raised: mix(a.raised, b.raised, k), hover: mix(a.hover, b.hover, k)
+        border: mix(a.border, b.border, k), input: mix(a.input, b.input, k), text: mix(a.text, b.text, k), dim: mix(a.dim, b.dim, k), faint: mix(a.faint, b.faint, k)
+        green: mix(a.green, b.green, k), yellow: mix(a.yellow, b.yellow, k), blue: mix(a.blue, b.blue, k), danger: mix(a.danger, b.danger, k), accent: mix(a.accent, b.accent, k)
+    }
+}
+
+/// Текст, верх строки в y.
+pub fn top(mut v: ui.View<Msg>, key: str, x: f32, y: f32, s: str, rgb: u32, size: f32, face: u8) {
+    let st = v.style(ink(rgb, size, face))
+    // строки egui стоят на полпикселя выше
+    at(mut v, key, x, ty(v, y, size, face) - 0.5) { mut v => v.text("t", s, st) }
+}
+/// Текст, середина строки в cy.
+pub fn mid(mut v: ui.View<Msg>, key: str, x: f32, cy: f32, s: str, rgb: u32, size: f32, face: u8) {
+    top(mut v, key, x, cy - size * LINE / 2.0, s, rgb, size, face)
+}
+pub fn width(mut v: ui.View<Msg>, s: str, size: f32, face: u8) -> f32 { v.measure_text(s, ui.Font.sized(size, face)) }
+
+/// Обрезает строку с многоточием под ширину w.
+pub fn fit(mut v: ui.View<Msg>, s: str, size: f32, face: u8, w: f32) -> str {
+    if width(mut v, s, size, face) <= w { return s.clone() }
+    let lo: u64 = 0
+    let hi: u64 = s.len()
+    while lo + 1 < hi {
+        let m = (lo + hi) / 2
+        while m > lo && !s.is_char_boundary(m) { m -= 1 }
+        if m == lo { break }
+        if width(mut v, "${s[0..m]}…", size, face) <= w { lo = m } else { hi = m }
+    }
+    "${s[0..lo].trim()}…"
+}
+
+/// Делит текст на строки по словам, не больше `max`.
+pub fn wrap(mut v: ui.View<Msg>, s: str, size: f32, face: u8, w: f32, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        if i < s.len() && s.byte(i) != 32u8 && s.byte(i) != 10u8 { i += 1; continue }
+        let word = s[from..i].clone()
+        let next = if line == "" { word.clone() } else { "${line} ${word}" }
+        if line != "" && width(mut v, next, size, face) > w {
+            if out.len() + 1 == max { out.push(fit(mut v, "${line} ${s[from..s.len()]}", size, face, w)); return out }
+            out.push(line.clone())
+            line = move word
+        } else { line = move next }
+        i += 1
+        from = i
+    }
+    if line != "" { out.push(line) }
+    out
+}
+pub fn lines(mut v: ui.View<Msg>, key: str, x: f32, y: f32, list: Vec<str>, rgb: u32, size: f32, face: u8) {
+    let st = v.style(ink(rgb, size, face))
+    at(mut v, key, x, ty(v, y, size, face)) { mut v =>
+        v.col("c", ui.Box { w: .Hug }) { mut v => for i in 0..list.len() { v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(std.f32.round(size * LINE)) }) { mut v => v.text("t", list[i], st) } } }
+    }
+}
+
+// ───────── иконки на сетке 24×24 ─────────
+
+struct Pen { k: f32, st: ui.canvas.StrokeStyle, ink: ui.Color }
+priv fn p(q: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * q.k, y * q.k) }
+priv fn line(mut c: ui.canvas.Ctx, q: Pen, a: [(f32, f32)], closed: bool = false) {
+    for i in 0..a.len() - 1 { c.line(p(q, a[i].0, a[i].1), p(q, a[i + 1].0, a[i + 1].1), q.st) }
+    if closed { let e = a[a.len() - 1]; c.line(p(q, e.0, e.1), p(q, a[0].0, a[0].1), q.st) }
+}
+priv fn poly(mut c: ui.canvas.Ctx, q: Pen, a: [(f32, f32)]) {
+    for i in 1..a.len() - 1 { c.tri_solid(p(q, a[0].0, a[0].1), p(q, a[i].0, a[i].1), p(q, a[i + 1].0, a[i + 1].1), q.ink, 0u32) }
+    // тонкая обводка сглаживает края треугольников
+    let st = ui.canvas.StrokeStyle { width: 0.9, ink: q.ink, caps: 1u32 }
+    for i in 0..a.len() { let b = a[(i + 1) % a.len()]; c.line(p(q, a[i].0, a[i].1), p(q, b.0, b.1), st) }
+}
+priv fn ring(mut c: ui.canvas.Ctx, q: Pen, x: f32, y: f32, r: f32) { c.arc(p(q, x, y), r * q.k + q.st.width / 2.0, 0.0, 6.2832, q.st) }
+/// Залитый круг: кольцо толщиной в радиус.
+priv fn dot(mut c: ui.canvas.Ctx, q: Pen, x: f32, y: f32, r: f32) {
+    c.arc(p(q, x, y), r * q.k / 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: r * q.k, ink: q.ink })
+}
+priv fn rrect(mut c: ui.canvas.Ctx, q: Pen, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) {
+    line(mut c, q, [(x0 + r, y0), (x1 - r, y0)])
+    line(mut c, q, [(x1, y0 + r), (x1, y1 - r)])
+    line(mut c, q, [(x1 - r, y1), (x0 + r, y1)])
+    line(mut c, q, [(x0, y1 - r), (x0, y0 + r)])
+    let h: f32 = 1.5708
+    c.arc(p(q, x1 - r, y0 + r), r * q.k, -h, 0.0, q.st)
+    c.arc(p(q, x1 - r, y1 - r), r * q.k, 0.0, h, q.st)
+    c.arc(p(q, x0 + r, y1 - r), r * q.k, h, h * 2.0, q.st)
+    c.arc(p(q, x0 + r, y0 + r), r * q.k, h * 2.0, h * 3.0, q.st)
+}
+
+priv fn hue(ic: Ic) -> u32 {
+    match ic {
+        .Home | .Download | .Share | .Globe | .Search => 0x4ea1ff
+        .Library | .Clock => 0xe6a23c
+        .Browse | .Refresh => 0x36c2a0
+        .Skins => 0xe0679f
+        .Plus | .Play | .Check => 0x5cc85c
+        .Stop => 0xe05252
+        .Settings | .Copy => 0xa0aab8
+        .Folder => 0xf0b84a
+        .User => 0x8e8cff
+        .Cube => 0x8fd36a
+        .Heart => 0xff5a6e
+        .Star | .Bell => 0xffc93d
+        .Image => 0xb07cff
+        _ => 0
+    }
+}
+/// Имена картинок стиля «эмодзи» (assets/emoji); порядок — как в `emoji`.
+pub const EMOJI: [str; 18] = ["home", "library", "browse", "skins", "settings", "search", "folder", "user", "clock", "cube", "heart", "star", "refresh", "globe", "image", "copy", "share", "bell"]
+priv fn emoji(ic: Ic) -> u64 {
+    match ic {
+        .Home => 0, .Library => 1, .Browse => 2, .Skins => 3, .Settings => 4, .Search => 5, .Folder => 6, .User => 7, .Clock => 8, .Cube => 9
+        .Heart => 10, .Star => 11, .Refresh => 12, .Globe => 13, .Image => 14, .Copy => 15, .Share => 16, .Bell => 17, _ => 99
+    }
+}
+
+/// Имена значков в своём наборе; порядок — как в `ordinal`.
+pub const PACK: [str; 29] = ["home", "library", "browse", "skins", "plus", "settings", "play", "stop", "search", "download", "close", "minimize", "maximize", "back", "forward", "folder", "check", "user", "clock", "cube", "more", "heart", "star", "refresh", "globe", "image", "copy", "share", "bell"]
+priv fn ordinal(ic: Ic) -> u64 {
+    match ic {
+        .Home => 0, .Library => 1, .Browse => 2, .Skins => 3, .Plus => 4, .Settings => 5, .Play => 6, .Stop => 7, .Search => 8, .Download => 9
+        .Close => 10, .Min => 11, .Max => 12, .Back => 13, .Forward => 14, .Folder => 15, .Check => 16, .User => 17, .Clock => 18, .Cube => 19
+        .More => 20, .Heart => 21, .Star => 22, .Refresh => 23, .Globe => 24, .Image => 25, .Copy => 26, .Share => 27, .Bell => 28, _ => 99
+    }
+}
+
+pub fn icon(mut v: ui.View<Msg>, key: str, ic: Ic, size: f32, ink_rgb: u32) {
+    let look = v.look.icons
+    if look == 6 {
+        // чего нет в наборе, рисуется линиями
+        let n = ordinal(ic)
+        if n < v.look.pics.len() && !v.look.pics[n].is_none() { let id = v.look.pics[n]; v.image(key, ui.Size { w: size, h: size }, id); return }
+    }
+    if look == 5 {
+        let n = emoji(ic)
+        if n < v.look.pics.len() { let id = v.look.pics[n]; v.image(key, ui.Size { w: size, h: size }, id); return }
+    }
+    if look == 4 {
+        let cell = std.f32.max(std.f32.round(size / 12.0 - 0.15), 1.0)
+        let o = (size - cell * 12.0) / 2.0
+        let art = pixels(ic)
+        v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+            for y in 0..12u64 {
+                let x: u64 = 0
+                while x < 12 {
+                    let b = art[y].byte(x)
+                    let from = x
+                    while x < 12 && art[y].byte(x) == b { x += 1 }
+                    if b == 46u8 { continue }
+                    let color = ui.Color.from_rgb(ink_rgb, if b == 43u8 { 0.45 } else { 1.0 })
+                    let (x0, x1, y0, y1) = (o + from.to_f32() * cell, o + x.to_f32() * cell, o + y.to_f32() * cell, o + (y + 1).to_f32() * cell)
+                    c.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), color, 0u32)
+                    c.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), color, 0u32)
+                }
+            }
+        }
+        return
+    }
+    let h = if look == 3 { hue(ic) } else { 0u32 }
+    let rgb = if h > 0u32 { mix(h, ink_rgb, 0.12) } else { ink_rgb }
+    let thick: f32 = match look { 1 => 0.65, 2 => 1.55, 3 => 1.1, _ => 1.0 }
+    let k = size / 24.0
+    let color = ui.Color.from_rgb(rgb, 1.0)
+    let q = Pen { k, ink: color, st: ui.canvas.StrokeStyle { width: 1.7 * std.f32.max(k, 0.75) * thick, ink: color, caps: 1u32 } }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => match ic {
+        .Home => {
+            line(mut c, q, [(4.5, 11.0), (12.0, 4.5), (19.5, 11.0)])
+            line(mut c, q, [(6.5, 9.5), (6.5, 19.5), (17.5, 19.5), (17.5, 9.5)])
+            line(mut c, q, [(10.3, 19.5), (10.3, 14.5), (13.7, 14.5), (13.7, 19.5)])
+        }
+        .Library => {
+            rrect(mut c, q, 4.7, 4.7, 10.6, 10.6, 2.7)
+            rrect(mut c, q, 13.4, 4.7, 19.3, 10.6, 2.7)
+            rrect(mut c, q, 4.7, 13.4, 10.6, 19.3, 2.7)
+            rrect(mut c, q, 13.4, 13.4, 19.3, 19.3, 2.7)
+        }
+        .Browse => { ring(mut c, q, 12.0, 12.0, 8.3); poly(mut c, q, [(15.6, 8.4), (13.3, 13.3), (8.4, 15.6), (10.7, 10.7)]) }
+        .Skins => line(mut c, q, [(8.5, 4.5), (4.0, 7.5), (5.8, 11.3), (8.0, 10.3), (8.0, 19.5), (16.0, 19.5), (16.0, 10.3), (18.2, 11.3), (20.0, 7.5), (15.5, 4.5), (14.0, 6.0), (10.0, 6.0)], true)
+        .Plus => { line(mut c, q, [(12.0, 5.0), (12.0, 19.0)]); line(mut c, q, [(5.0, 12.0), (19.0, 12.0)]) }
+        .Settings => {
+            let da: [f32; 4] = [-0.30, -0.17, 0.17, 0.30]
+            let ra: [f32; 4] = [6.4, 8.6, 8.6, 6.4]
+            let px: f32 = 0.0
+            let py: f32 = 0.0
+            for i in 0..33u64 {
+                let a = 0.7854 * (i / 4).to_f32() + da[i % 4] * 0.7854 * 1.4
+                let x = 12.0 + std.f32.cos(a) * ra[i % 4]
+                let y = 12.0 + std.f32.sin(a) * ra[i % 4]
+                if i > 0 { line(mut c, q, [(px, py), (x, y)]) }
+                px = x
+                py = y
+            }
+            ring(mut c, q, 12.0, 12.0, 2.8)
+        }
+        .Play => poly(mut c, q, [(8.0, 5.0), (19.0, 12.0), (8.0, 19.0)])
+        .Stop => { poly(mut c, q, [(7.3, 6.5), (17.5, 7.3), (16.7, 17.5), (6.5, 16.7)]); rrect(mut c, q, 7.2, 7.2, 16.8, 16.8, 1.4) }
+        .Search => { ring(mut c, q, 10.5, 10.5, 6.0); line(mut c, q, [(15.0, 15.0), (19.5, 19.5)]) }
+        .Download => { line(mut c, q, [(12.0, 4.5), (12.0, 15.0)]); line(mut c, q, [(7.5, 10.5), (12.0, 15.0), (16.5, 10.5)]); line(mut c, q, [(5.0, 19.5), (19.0, 19.5)]) }
+        .Close => { line(mut c, q, [(6.5, 6.5), (17.5, 17.5)]); line(mut c, q, [(17.5, 6.5), (6.5, 17.5)]) }
+        .Min => line(mut c, q, [(6.5, 12.0), (17.5, 12.0)])
+        .Max => rrect(mut c, q, 6.5, 6.5, 17.5, 17.5, 1.5)
+        .Back => line(mut c, q, [(14.5, 6.0), (8.5, 12.0), (14.5, 18.0)])
+        .Forward => line(mut c, q, [(9.5, 6.0), (15.5, 12.0), (9.5, 18.0)])
+        .Folder => line(mut c, q, [(4.0, 6.5), (10.0, 6.5), (12.0, 8.8), (20.0, 8.8), (20.0, 18.5), (4.0, 18.5)], true)
+        .Check => line(mut c, q, [(5.5, 12.5), (10.0, 17.0), (18.5, 7.5)])
+        .User => { ring(mut c, q, 12.0, 8.5, 3.6); line(mut c, q, [(5.0, 19.5), (6.2, 15.6), (9.3, 13.6), (14.7, 13.6), (17.8, 15.6), (19.0, 19.5)]) }
+        .Clock => { ring(mut c, q, 12.0, 12.0, 8.0); line(mut c, q, [(12.0, 7.5), (12.0, 12.0), (15.3, 14.0)]) }
+        .Cube => {
+            line(mut c, q, [(12.0, 3.8), (19.5, 8.0), (19.5, 16.0), (12.0, 20.2), (4.5, 16.0), (4.5, 8.0)], true)
+            line(mut c, q, [(4.5, 8.0), (12.0, 12.2), (19.5, 8.0)])
+            line(mut c, q, [(12.0, 12.2), (12.0, 20.2)])
+        }
+        .More => { dot(mut c, q, 6.0, 12.0, 1.7); dot(mut c, q, 12.0, 12.0, 1.7); dot(mut c, q, 18.0, 12.0, 1.7) }
+        .Heart => line(mut c, q, [(12.0, 19.0), (5.0, 12.5), (4.2, 9.0), (5.8, 6.2), (8.8, 5.4), (12.0, 7.8), (15.2, 5.4), (18.2, 6.2), (19.8, 9.0), (19.0, 12.5)], true)
+        .Star => {
+            let px: f32 = 12.0
+            let py: f32 = 4.1
+            for i in 1..11u64 {
+                let a = 0.62832 * i.to_f32() - 1.5708
+                let r: f32 = if i % 2 == 0 { 8.5 } else { 3.8 }
+                let x = 12.0 + std.f32.cos(a) * r
+                let y = 12.6 + std.f32.sin(a) * r
+                line(mut c, q, [(px, py), (x, y)])
+                px = x
+                py = y
+            }
+        }
+        .Refresh => { c.arc(p(q, 12.0, 12.0), 7.0 * k, 0.6, 5.5, q.st); line(mut c, q, [(13.5, 4.0), (17.0, 5.5), (15.5, 9.0)]) }
+        .Globe => {
+            ring(mut c, q, 12.0, 12.0, 8.0)
+            line(mut c, q, [(4.0, 12.0), (20.0, 12.0)])
+            for s in [-1.0f32, 1.0] {
+                let x: f32 = 12.0 + s * 4.7
+                c.quad_bezier(p(q, 12.0, 4.0), p(q, x, 7.0), p(q, 12.0 + s * 3.5, 12.0), q.st)
+                c.quad_bezier(p(q, 12.0 + s * 3.5, 12.0), p(q, x, 17.0), p(q, 12.0, 20.0), q.st)
+            }
+        }
+        .Image => {
+            rrect(mut c, q, 4.0, 5.0, 20.0, 19.0, 2.0)
+            line(mut c, q, [(4.5, 17.0), (9.5, 11.5), (13.0, 15.0), (15.5, 12.5), (19.5, 16.5)])
+            dot(mut c, q, 15.5, 9.0, 1.5)
+        }
+        .Copy => { rrect(mut c, q, 8.5, 8.5, 19.0, 19.0, 2.0); line(mut c, q, [(15.5, 5.0), (5.0, 5.0), (5.0, 15.5)]) }
+        .Share => { line(mut c, q, [(12.0, 4.5), (12.0, 15.0)]); line(mut c, q, [(7.5, 9.0), (12.0, 4.5), (16.5, 9.0)]); line(mut c, q, [(5.0, 13.0), (5.0, 19.5), (19.0, 19.5), (19.0, 13.0)]) }
+        .Bell => { line(mut c, q, [(6.0, 16.5), (7.0, 10.0), (9.0, 6.5), (12.0, 5.5), (15.0, 6.5), (17.0, 10.0), (18.0, 16.5)], true); line(mut c, q, [(10.0, 19.5), (14.0, 19.5)]) }
+        .Down => poly(mut c, q, [(4.0, 7.0), (20.0, 7.0), (12.0, 19.0)])
+    } }
+}
+/// Иконка серединой в (cx, cy).
+pub fn icon_at(mut v: ui.View<Msg>, key: str, ic: Ic, cx: f32, cy: f32, size: f32, rgb: u32) {
+    at(mut v, key, cx - size / 2.0, cy - size / 2.0) { mut v => icon(mut v, "i", ic, size, rgb) }
+}
+
+// ───────── кнопки, вкладки, переключатели ─────────
+
+priv fn glyph(h: f32) -> f32 { if h >= 38.0 { 18.0 } else { 16.0 } }
+priv fn face_size(h: f32) -> f32 { if h >= 38.0 { 14.5 } else { 13.5 } }
+pub fn button_w(mut v: ui.View<Msg>, label: str, ic: Option<Ic>, h: f32) -> f32 {
+    if label == "" { return h }
+    width(mut v, label, face_size(h), SEMI) + 28.0 + (if ic is .Some(_) { glyph(h) + 7.0 } else { 0.0 })
+}
+pub enum Look { Primary, Secondary, Danger, Ghost }
+/// Кнопка с левым верхним углом в (x, y); возвращает ширину.
+pub fn button(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, y: f32, h: f32, label: str, ic: Option<Ic>, look: Look, move msg: Msg) -> f32 {
+    let w = button_w(mut v, label, ic, h)
+    button_in(mut v, t, key, x, y, w, h, label, ic, look, move msg)
+}
+/// Кнопка заданной ширины.
+pub fn button_in(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, y: f32, w: f32, h: f32, label: str, ic: Option<Ic>, look: Look, move msg: Msg) -> f32 {
+    let (bg, over, fg) = match look {
+        .Primary => (t.accent, lighten(t.accent, 0.14), on_color(t.accent))
+        .Secondary => (t.raised, t.hover, t.text)
+        .Danger => (t.danger, lighten(t.danger, 0.14), 0xffffffu32)
+        .Ghost => (t.hover, t.hover, t.dim)
+    }
+    let k = hov(mut v, key)
+    let now = mix(bg, over, k)
+    let st = v.style(ui.Style { bg: if look is .Ghost { tint(t.hover, k) } else { col(now) }, pressed_bg: col(darken(now, 0.16)), radius: rr(v, std.f32.min(h * 0.25, 10.0), w, h) })
+    let fg = if look is .Ghost { mix(fg, t.text, k) } else { fg }
+    let tx = v.style(ink(fg, face_size(h), SEMI))
+    at(mut v, key, x, y) { mut v =>
+        v.row("h", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 7.0, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.on_click(msg.clone())
+            if ic is .Some(i) { icon(mut v, "i", i, glyph(h), fg) }
+            if label != "" { let cut = fit(mut v, label, face_size(h), SEMI, w - 12.0 - (if ic is .Some(_) { glyph(h) + 7.0 } else { 0.0 })); v.text("t", cut, tx) }
+        }
+    }
+    w
+}
+/// То же, но правый край в x.
+pub fn button_r(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, right: f32, y: f32, h: f32, label: str, ic: Option<Ic>, look: Look, move msg: Msg) -> f32 {
+    let w = button_w(mut v, label, ic, h)
+    let _ = button(mut v, t, key, right - w, y, h, label, ic, look, move msg)
+    w
+}
+
+/// Нажимаемая область: содержимое рисуется поверх. Возвращает подсветку 0…1.
+pub fn hit(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, s: ui.Style, move msg: Msg) -> f32 {
+    hit_with(mut v, key, x, y, w, h, s, msg) { mut v => () }
+}
+
+/// То же, но `after` цепляет обработчики к самой плитке, а не к обёртке, накрывающей соседей.
+pub fn hit_with(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, s: ui.Style, msg: Msg, after: |mut ui.View<Msg>| -> ()) -> f32 {
+    let k = hov(mut v, key)
+    let bg: Option<ui.Color> = match s.hover_bg { .Some(over) => match s.bg { .Some(b) => Option<ui.Color>.Some(b.mix_srgb(over, k)), .None => if k <= 0.004 { Option<ui.Color>.None } else { Option<ui.Color>.Some(over.with_alpha(over.a * k)) } }, .None => s.bg }
+    let border: Option<ui.Color> = match s.hover_border { .Some(over) => match s.border { .Some(b) => Option<ui.Color>.Some(b.mix_srgb(over, k)), .None => .None }, .None => s.border }
+    let st = v.style(ui.Style { bg, border, hover_bg: .None, hover_border: .None, ..soft(v, s, w, h) })
+    at(mut v, key, x, y) { mut v => v.stack("h", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v => v.on_click(msg.clone()) }; after(mut v) }
+    k
+}
+
+pub fn icon_button(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, cx: f32, cy: f32, size: f32, ic: Ic, live: bool, move msg: Msg) {
+    let isz = std.f32.round(size * 0.55)
+    let on = ease(mut v, "${key}~", live, HOV)
+    let k: f32 = 0.0
+    if live { k = hit(mut v, key, cx - size / 2.0, cy - size / 2.0, size, size, ui.Style { hover_bg: col(t.hover), radius: 8.0 }, move msg) }
+    icon_at(mut v, "${key}i", ic, cx, cy, isz, mix(mix(t.dim, t.bg, 0.5), mix(t.dim, t.text, k), on))
+}
+
+/// Вкладки: высота 36, подчёркивание 2,5 переезжает. `make` превращает номер в сообщение.
+pub fn tabs(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, y: f32, names: Vec<str>, sel: u64, make: |u64| -> Msg) {
+    veil(mut v, key, x, y, 1.0) { mut v =>
+        let left: f32 = 0.0
+        let (a, b) = (0.0f32, 0.0f32)
+        for i in 0..names.len() {
+            let w = width(mut v, names[i], 14.0, SEMI)
+            let on = ease(mut v, "on$i", i == sel, HOV)
+            let k: f32 = 0.0
+            if i != sel { k = hit(mut v, "b$i", left, 4.0, w + 22.0, 28.0, ui.Style { hover_bg: col(mix(t.content, t.hover, 0.7)), radius: 7.0 }, make(i)) }
+            else { a = left + 11.0; b = left + 11.0 + w }
+            mid(mut v, "t$i", left + 11.0, 17.5, names[i], mix(mix(t.dim, t.text, k * 0.7), t.text, on), 14.0, SEMI)
+            left += w + 24.0
+        }
+        let x0 = v.spring("x0", a, ui.motion.SNAP)
+        let x1 = v.spring("x1", b, ui.motion.SNAP)
+        fill(mut v, "line", x0, 33.5, std.f32.max(x1 - x0, 1.0), 2.5, t.accent, 2.0)
+    }
+}
+
+pub fn seg_w(mut v: ui.View<Msg>, names: Vec<str>) -> f32 {
+    let w: f32 = 6.0
+    for n in names { w += width(mut v, n, 13.0, MEDIUM) + 24.0 }
+    w
+}
+/// Переключатель с ползущей «таблеткой». `sel` за концом списка — ничего не выбрано.
+pub fn segmented(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, y: f32, names: Vec<str>, sel: u64, room: f32, make: |u64| -> Msg) -> f32 {
+    // тесно — поджимаются поля вокруг слов
+    let pad = std.num.clamp<f32>(24.0 - (seg_w(mut v, names) - room) / names.len().to_f32(), 8.0, 24.0)
+    let total = seg_w(mut v, names) - (24.0 - pad) * names.len().to_f32()
+    veil(mut v, key, x, y, 1.0) { mut v =>
+        box(mut v, "f", 0.0, 0.0, total, 32.0, ui.Style { bg: col(t.input), border: col(t.border), border_w: 1.0, radius: 9.0 })
+        let left: f32 = 3.0
+        let (a, b) = (3.0f32, 0.0f32)
+        for i in 0..names.len() { let w = width(mut v, names[i], 13.0, MEDIUM) + pad; if i == sel { a = left; b = w }; left += w }
+        let px = v.spring("px", a, ui.motion.SNAP)
+        let pw = v.spring("pw", b, ui.motion.SNAP)
+        if pw > 1.0 { fill(mut v, "pill", px, 3.0, pw, 26.0, t.hover, 7.0) }
+        left = 3.0
+        for i in 0..names.len() {
+            let w = width(mut v, names[i], 13.0, MEDIUM) + pad
+            let on = ease(mut v, "on$i", i == sel, HOV)
+            let k: f32 = 0.0
+            if i != sel { k = hit(mut v, "b$i", left, 3.0, w, 26.0, ui.Style {}, make(i)) }
+            mid(mut v, "t$i", left + pad / 2.0, 16.0, names[i], mix(mix(t.dim, t.text, k * 0.7), t.text, on), 13.0, MEDIUM)
+            left += w
+        }
+    }
+    total
+}
+
+pub fn toggle(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, cy: f32, on: bool, move msg: Msg) {
+    let k = ease(mut v, "${key}~", on, ui.motion.SNAP)
+    let h = hov(mut v, key)
+    let bg = mix(mix(t.hover, lighten(t.hover, 0.06), h), t.accent, k)
+    let _ = hit(mut v, key, x, cy - 11.0, 38.0, 22.0, ui.Style { bg: col(bg), radius: 11.0 }, move msg)
+    fill(mut v, "${key}k", x + 3.0 + 16.0 * k, cy - 8.0, 16.0, 16.0, mix(bg, 0xffffff, 0.75 + 0.25 * std.f32.max(k, h)), 8.0)
+}
+
+pub fn chip(mut v: ui.View<Msg>, key: str, x: f32, y: f32, s: str, bg: u32, fg: u32) -> f32 {
+    let w = width(mut v, s, 12.0, MEDIUM) + 16.0
+    fill(mut v, "${key}b", x, y, w, 22.0, bg, 6.0)
+    mid(mut v, key, x + 8.0, y + 11.5, s, fg, 12.0, MEDIUM)
+    w
+}
+
+/// Поле поиска 34 px с лупой.
+pub fn search(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, y: f32, w: f32, hint: str, value: str, send: |move str| -> Msg) {
+    let up = (34.0 - 14.0 * lh(v, REGULAR)) / 2.0 - 0.5
+    let st = v.style(ui.Style { bg: col(t.input), border: col(t.border), border_w: 1.0, radius: rr(v, 9.0, w, 34.0), color: col(if value == "" { t.faint } else { t.text }), caret_ink: col(t.text), pad: ui.Insets { left: 34.0, top: up, right: 10.0, bottom: up }, font: ui.Font.sized(14.0, REGULAR) })
+    at(mut v, key, x, y) { mut v => v.field("f", hint, value, ui.FieldSpec { w: .Fixed(w), h: .Fixed(34.0), style: st }, send) }
+    icon_at(mut v, "${key}i", .Search, x + 18.0, y + 17.0, 16.0, t.faint)
+}
+
+/// Выпадающий список: сама плашка. Список показывает `droplist`.
+pub fn combo(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, y: f32, w: f32, s: str) {
+    let _ = hit_with(mut v, key, x, y, w, 30.0, ui.Style { bg: col(t.raised), hover_bg: col(t.hover), radius: 8.0 }, .Nothing) { mut v => mouse(mut v, .Drop { w: "page", id: key.clone(), x: 0.0, y: 0.0, wd: w }, .Nothing) }
+    let cut = fit(mut v, s, 14.0, REGULAR, w - 46.0)
+    mid(mut v, "${key}t", x + 12.0, y + 15.5, cut, t.text, 14.0, REGULAR)
+    icon_at(mut v, "${key}d", .Down, x + w - 19.0, y + 14.5, 15.0, t.text)
+}
+
+/// Сообщение с местом нажатия: список встаёт под элементом, меню — под кнопкой или у курсора.
+priv fn placed(m: Msg, ev: ui.InputEvent, below: bool) -> Msg {
+    match m.clone() {
+        .Drop { w, id, x: _, y: _, wd } => Msg.Drop { w, id, x: ev.rect.x, y: ev.rect.y + ev.rect.h, wd }
+        .Pop { line, x: _, y: _ } => if below { Msg.Pop { line, x: ev.rect.x, y: ev.rect.y + ev.rect.h + 4.0 } } else { Msg.Pop { line, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y } }
+        _ => m.clone()
+    }
+}
+/// Левая и правая кнопки мыши на последней закрытой плитке; `.Nothing` — не слушать.
+pub fn mouse(mut v: ui.View<Msg>, left: Msg, right: Msg) {
+    v.on_input { move ev => match ev.kind {
+        .Down { button, .. } => {
+            let m = if button == ui.Button.Left { left.clone() } else if button == ui.Button.Right { right.clone() } else { Msg.Nothing }
+            if m is .Nothing { .Pass } else { .Send(placed(m, ev, button == ui.Button.Left)) }
+        }
+        _ => .Pass
+    } }
+}
+/// Круглая кнопка-значок, которая открывает меню под собой.
+pub fn menu_button(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, cx: f32, cy: f32, size: f32, ic: Ic, msg: Msg) {
+    let k = hit_with(mut v, key, cx - size / 2.0, cy - size / 2.0, size, size, ui.Style { hover_bg: col(t.hover), radius: 8.0 }, .Nothing) { mut v => mouse(mut v, msg, .Nothing) }
+    icon_at(mut v, "${key}i", ic, cx, cy, std.f32.round(size * 0.55), mix(t.dim, t.text, k))
+}

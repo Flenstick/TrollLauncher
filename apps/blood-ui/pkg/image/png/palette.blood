@@ -1,0 +1,31 @@
+namespace image
+
+/// The palette entry count a `PLTE` chunk of `len` bytes declares, or `None` when `color` forbids
+/// `PLTE` (only color types `2`, `3`, and `6` allow one), the chunk is empty, not a whole number
+/// of RGB triples, longer than the 256 entries a palette buffer holds, or — for an indexed image —
+/// wider than `depth` bits can address. The prober and the decoder both refuse on `None`, so
+/// neither can write past its palette buffer.
+pub fn png_plte_entries(color: u8, depth: u8, len: u64) -> Option<u32> {
+    if color != 2u8 && color != 3u8 && color != 6u8 { return Option.None }
+    if len == 0u64 || len % 3u64 != 0u64 { return Option.None }
+    let entries: u64 = len / 3u64
+    if entries > 256u64 { return Option.None }
+    if color == 3 && (depth != 1u8 && depth != 2u8 && depth != 4u8 && depth != 8u8) { return Option.None }
+    if color == 3 && entries > (1u64 << depth.to_u64()) { return Option.None }
+    Option.Some(entries.to_u32())
+}
+
+/// Whether a `tRNS` chunk of `len` bytes fits its color type: exactly one sample for grayscale,
+/// three for truecolor, and for an indexed image between one alpha and the `PLTE` entries it
+/// extends. Truecolor-alpha and grayscale-alpha images carry no `tRNS`.
+pub fn png_trns_len_ok(color: u8, len: u64, plte_entries: Option<u32>) -> bool {
+    match color {
+        0 => len == 2u64,
+        2 => len == 6u64,
+        3 => match plte_entries {
+            Option.Some(entries) => len != 0u64 && len <= entries.to_u64(),
+            Option.None => false,
+        },
+        _ => false,
+    }
+}

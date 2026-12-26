@@ -1,0 +1,1052 @@
+namespace image
+
+pub const WEBP_MAX_DIMENSION: u32 = 16_384
+priv const WEBP_MAX_DISTANCE: u32 = 1_048_576 - WEBP_DISTANCE_BIAS
+priv const WEBP_MAX_MATCH: u32 = 4096
+priv const WEBP_STAGE_CAP: u64 = 16_384
+
+@derive(Copy)
+priv struct WebpRun { priv at: u32, priv length: u32, priv distance: u32 }
+
+priv struct WebpPlan {
+    priv runs: Vec<WebpRun>,
+    priv green: [u32; 280],
+    priv red: [u32; 256],
+    priv blue: [u32; 256],
+    priv alpha: [u32; 256],
+    priv distance: [u32; 40],
+}
+
+@derive(Copy)
+priv struct WebpPrefix { priv symbol: u32, priv extra: u32, priv bits: u32 }
+
+/// Invert VP8L's length/distance prefix code. After 1..4, the represented
+/// range doubles every other symbol.
+@inline
+@overflow(wrap)
+priv fn webp_encode_prefix(value: u32) -> WebpPrefix {
+    if value <= 4 { return WebpPrefix { symbol: value - 1, extra: 0, bits: 0 } }
+    let v = value - 1
+    let bits = 30 - v.leading_zeros()
+    let low = (v >> bits) & 1
+    WebpPrefix { symbol: bits * 2 + 2 + low, extra: v - ((2 + low) << bits), bits }
+}
+
+/// Average left and above, subtract in independent byte lanes, then
+/// subtract green and exchange red/blue for the VP8L word order.
+@inline
+@overflow(wrap)
+priv fn webp_residual4_val(src: [u8], at: u64, stride: u64) -> (simd<u32, 4>, simd<u32, 4>) {
+    let left = std.simd.u32x4.load(src, at - 4)
+    let top = std.simd.u32x4.load(src, at - stride)
+    let pred = (left & top) + (((left ^ top) & word4(0xfefefefe)) >> word4(1))
+    let value = std.simd.u32x4.load(src, at)
+    let high = word4(0x80808080)
+    let biased = (value | high) - (pred & word4(0x7f7f7f7f))
+    let delta = biased ^ ((value ^ pred ^ high) & high)
+    let green = (delta >> word4(8)) & word4(255)
+    let r = (delta - green) & word4(255)
+    let b = ((delta >> word4(16)) - green) & word4(255)
+    ((delta & word4(0xff00ff00)) | (r << word4(16)) | b, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn webp_residual_one(value: u32, pred: u32) -> u32 {
+    let green = ((value >> 8) - (pred >> 8)) & 255
+    let red = (value - pred - green) & 255
+    let blue = ((value >> 16) - (pred >> 16) - green) & 255
+    let alpha = (value - (pred & 0xff000000)) & 0xff000000
+    alpha | (red << 16) | (green << 8) | blue
+}
+
+/// The first row and column use the specified fixed edge predictors.
+/// Each interior group reads its own neighbours from the source.
+/// Also reports whether every source pixel has alpha == 255 in one pass.
+@inline(always) @overflow(wrap)
+priv fn webp_store_u8x32_as_u32(v: simd<u8, 32>, mut dst: [u32], at: u64)
+    requires dst.len() >= 8 && at <= dst.len() - 8 {
+    let t = [0u8; 32]
+    std.simd.u8x32.store(v, mut t, 0)
+    std.simd.u32x4.store_slice(std.simd.u32x4.load(t, 0), mut dst, at)
+    std.simd.u32x4.store_slice(std.simd.u32x4.load(t, 16), mut dst, at + 4)
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_res8_step(
+    left: simd<u8, 32>,
+    top: simd<u8, 32>,
+    val: simd<u8, 32>,
+    fe: simd<u8, 32>,
+    one: simd<u8, 32>,
+    gm: simd<u8, 32>,
+    rb: simd<u8, 32>,
+) -> simd<u8, 32> {
+    let pred = (left & top) + (((left ^ top) & fe) >> one)
+    let delta = val - pred
+    let dg = delta - std.simd.u8x32.swizzle(delta, gm)
+    std.simd.u8x32.swizzle(dg, rb)
+}
+
+/// Vectorized interior row residuals (8 and 16 pixels/iter with paired `u8x32`).
+/// Returns `(next_alpha_v, pixels_written)`.
+priv fn webp_residual_row_vec(
+    src: [u8],
+    top_off: u64,
+    cur_off: u64,
+    mut dst: [u32],
+    dst_off: u64,
+    count: u64,
+    alpha_in: simd<u8, 32>,
+) -> (simd<u8, 32>, u64) {
+    if count < 8 || cur_off < 4 || count > (src.len() >> 2) { return (alpha_in, 0) }
+    let bytes = count * 4
+    if top_off > src.len() - bytes || cur_off > src.len() - bytes || dst_off > dst.len() || count > dst.len() - dst_off {
+        return (alpha_in, 0)
+    }
+    let fe = std.simd.u8x32.splat(0xfeu8)
+    let one = std.simd.u8x32.splat(1u8)
+    let gm = std.simd.u8x32.from_array([
+        1, 128, 1, 128, 5, 128, 5, 128, 9, 128, 9, 128, 13, 128, 13, 128,
+        1, 128, 1, 128, 5, 128, 5, 128, 9, 128, 9, 128, 13, 128, 13, 128,
+    ])
+    let rb = std.simd.u8x32.from_array([
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    ])
+    let av = alpha_in
+    let n16 = count >> 4
+    for k in 0..n16 {
+        let d = k * 16
+        let b = d * 4
+        let v0 = std.simd.u8x32.load(src, cur_off + b)
+        let v1 = std.simd.u8x32.load(src, cur_off + b + 32)
+        let r0 = webp_res8_step(std.simd.u8x32.load(src, cur_off + b - 4), std.simd.u8x32.load(src, top_off + b), v0, fe, one, gm, rb)
+        let r1 = webp_res8_step(std.simd.u8x32.load(src, cur_off + b + 28), std.simd.u8x32.load(src, top_off + b + 32), v1, fe, one, gm, rb)
+        av &= v0 & v1
+        webp_store_u8x32_as_u32(r0, mut dst, dst_off + d)
+        webp_store_u8x32_as_u32(r1, mut dst, dst_off + d + 8)
+    }
+    let done = n16 * 16
+    if count - done >= 8 {
+        let b = done * 4
+        let v0 = std.simd.u8x32.load(src, cur_off + b)
+        let r0 = webp_res8_step(std.simd.u8x32.load(src, cur_off + b - 4), std.simd.u8x32.load(src, top_off + b), v0, fe, one, gm, rb)
+        av &= v0
+        webp_store_u8x32_as_u32(r0, mut dst, dst_off + done)
+        done += 8
+    }
+    (av, done)
+}
+
+@overflow(wrap)
+priv fn webp_residuals_with_opaque(source: view Image) -> (Vec<u32>, bool) {
+    let width = source.w.to_u64()
+    let height = source.h.to_u64()
+    if width == 0 || height == 0 { return ([], true) }
+    let stride = width * 4
+    let src = source.pixels.view_of()
+    let pixels: Vec<u32> = Vec.filled(width * height, 0)
+    let dst = pixels.view_of_mut()
+    let first = std.bytes.load_u32_le(src, 0)
+    let alpha_acc: u32 = first
+    let alpha_v = std.simd.u8x32.splat(0xffu8)
+    let alpha_v4 = word4(0xff00_0000)
+    dst[0] = webp_residual_one(first, 0xff000000)
+    let prev = first
+    for x in 1..width {
+        let value = std.bytes.load_u32_le(src, x * 4)
+        alpha_acc &= value
+        dst[x] = webp_residual_one(value, prev)
+        prev = value
+    }
+    let interior = width - 1
+    for y in 1..height {
+        let row = y * width
+        let row_b = row * 4
+        let v0 = std.bytes.load_u32_le(src, row_b)
+        alpha_acc &= v0
+        let t0 = std.bytes.load_u32_le(src, row_b - stride)
+        dst[row] = webp_residual_one(v0, t0)
+        let (nav, done) = if interior >= 8 {
+            webp_residual_row_vec(src, row_b - stride + 4, row_b + 4, mut dst, row + 1, interior, alpha_v)
+        } else {
+            (alpha_v, 0u64)
+        }
+        alpha_v = nav
+        let at = row + 1 + done
+        let end = row + width
+        let at_b = row_b + 4 + done * 4
+        if at + 4 <= end {
+            let (res0, val0) = webp_residual4_val(src, at_b, stride)
+            alpha_v4 &= val0
+            std.simd.u32x4.store_slice(res0, mut dst, at)
+            at += 4
+            at_b += 16
+        }
+        let lp = std.bytes.load_u32_le(src, at_b - 4)
+        while at < end {
+            let value = std.bytes.load_u32_le(src, at_b)
+            alpha_acc &= value
+            let top = std.bytes.load_u32_le(src, at_b - stride)
+            dst[at] = webp_residual_one(value, average_bytes(lp, top))
+            lp = value
+            at += 1
+            at_b += 4
+        }
+    }
+    let amask = std.simd.u8x32.from_array([
+        0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+        0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+    ])
+    let mask4 = word4(0xff00_0000)
+    let is_opaque = (alpha_acc & 0xff00_0000) == 0xff00_0000
+        && ((alpha_v & amask) == amask).bitmask() == 0xffff_ffffu32
+        && ((alpha_v4 & mask4) == mask4).bitmask() == 15
+    (move pixels, is_opaque)
+}
+
+/// Four matching residual words are needed to emit a reference. Estimate
+/// repetition on evenly spaced four-word runs before building a full match
+/// index. A miss here can only affect compression, not the decoded pixels.
+@overflow(wrap)
+priv fn webp_repetitive(pixels: [u32]) -> bool {
+    if pixels.len() < 65536 { return true }
+    let step = pixels.len() / 2048
+    let seen = [0u32; 1024]
+    let hits: u32 = 0
+    for i in 0..2048u64 {
+        let at = i * step
+        let pair = pixels[at] * 0x1e35_a7bd + pixels[at + 1] * 0x9e37_79b1
+        let hash = pair + pixels[at + 2] * 0x85eb_ca6b + pixels[at + 3] * 0xc2b2_ae35
+        let key = hash >> 22
+        if seen[key] == hash { hits += 1 }
+        seen[key] = hash
+    }
+    hits >= 16
+}
+
+@overflow(wrap)
+priv fn webp_hist_opaque(pixels: [u32], mut plan: WebpPlan) {
+    let g0 = [0u32; 256]; let g1 = [0u32; 256]; let g2 = [0u32; 256]; let g3 = [0u32; 256]
+    let r0 = [0u32; 256]; let r1 = [0u32; 256]; let r2 = [0u32; 256]; let r3 = [0u32; 256]
+    let b0 = [0u32; 256]; let b1 = [0u32; 256]; let b2 = [0u32; 256]; let b3 = [0u32; 256]
+    let n = pixels.len()
+    let i: u64 = 0
+    while n - i >= 4 {
+        let p0 = pixels[i]; let p1 = pixels[i + 1]; let p2 = pixels[i + 2]; let p3 = pixels[i + 3]
+        let kg0 = (p0 >> 8) & 255; let kr0 = (p0 >> 16) & 255; let kb0 = p0 & 255
+        g0[kg0] += 1; r0[kr0] += 1; b0[kb0] += 1
+        let kg1 = (p1 >> 8) & 255; let kr1 = (p1 >> 16) & 255; let kb1 = p1 & 255
+        g1[kg1] += 1; r1[kr1] += 1; b1[kb1] += 1
+        let kg2 = (p2 >> 8) & 255; let kr2 = (p2 >> 16) & 255; let kb2 = p2 & 255
+        g2[kg2] += 1; r2[kr2] += 1; b2[kb2] += 1
+        let kg3 = (p3 >> 8) & 255; let kr3 = (p3 >> 16) & 255; let kb3 = p3 & 255
+        g3[kg3] += 1; r3[kr3] += 1; b3[kb3] += 1
+        i += 4
+    }
+    while i < n {
+        let p = pixels[i]
+        let kg = (p >> 8) & 255; let kr = (p >> 16) & 255; let kb = p & 255
+        g0[kg] += 1; r0[kr] += 1; b0[kb] += 1
+        i += 1
+    }
+    for k in 0..256u64 {
+        plan.green[k] = g0[k] + g1[k] + g2[k] + g3[k]
+        plan.red[k] = r0[k] + r1[k] + r2[k] + r3[k]
+        plan.blue[k] = b0[k] + b1[k] + b2[k] + b3[k]
+    }
+    plan.alpha[0] = n.to_u32()
+}
+
+@overflow(wrap)
+priv fn webp_hist_alpha(pixels: [u32], mut plan: WebpPlan) {
+    let g0 = [0u32; 256]; let g1 = [0u32; 256]; let g2 = [0u32; 256]; let g3 = [0u32; 256]
+    let r0 = [0u32; 256]; let r1 = [0u32; 256]; let r2 = [0u32; 256]; let r3 = [0u32; 256]
+    let b0 = [0u32; 256]; let b1 = [0u32; 256]; let b2 = [0u32; 256]; let b3 = [0u32; 256]
+    let a0 = [0u32; 256]; let a1 = [0u32; 256]; let a2 = [0u32; 256]; let a3 = [0u32; 256]
+    let n = pixels.len()
+    let i: u64 = 0
+    while n - i >= 4 {
+        let p0 = pixels[i]; let p1 = pixels[i + 1]; let p2 = pixels[i + 2]; let p3 = pixels[i + 3]
+        g0[(p0 >> 8) & 255] += 1; r0[(p0 >> 16) & 255] += 1; b0[p0 & 255] += 1; a0[p0 >> 24] += 1
+        g1[(p1 >> 8) & 255] += 1; r1[(p1 >> 16) & 255] += 1; b1[p1 & 255] += 1; a1[p1 >> 24] += 1
+        g2[(p2 >> 8) & 255] += 1; r2[(p2 >> 16) & 255] += 1; b2[p2 & 255] += 1; a2[p2 >> 24] += 1
+        g3[(p3 >> 8) & 255] += 1; r3[(p3 >> 16) & 255] += 1; b3[p3 & 255] += 1; a3[p3 >> 24] += 1
+        i += 4
+    }
+    while i < n {
+        let p = pixels[i]
+        g0[(p >> 8) & 255] += 1; r0[(p >> 16) & 255] += 1; b0[p & 255] += 1; a0[p >> 24] += 1
+        i += 1
+    }
+    for k in 0..256u64 {
+        plan.green[k] = g0[k] + g1[k] + g2[k] + g3[k]
+        plan.red[k] = r0[k] + r1[k] + r2[k] + r3[k]
+        plan.blue[k] = b0[k] + b1[k] + b2[k] + b3[k]
+        plan.alpha[k] = a0[k] + a1[k] + a2[k] + a3[k]
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_match_len(pixels: [u32], prev: u64, cur: u64, limit: u64) -> u64 {
+    let plen = pixels.len()
+    if limit < 4 || prev > plen || cur > plen || limit > plen - prev || limit > plen - cur { return 0 }
+    if (std.simd.u32x4.load_slice(pixels, prev) != std.simd.u32x4.load_slice(pixels, cur)).bitmask() != 0 { return 0 }
+    let length: u64 = 4
+    while limit - length >= 16 {
+        let m1 = (std.simd.u32x4.load_slice(pixels, prev + length) != std.simd.u32x4.load_slice(pixels, cur + length)).bitmask()
+        if m1 != 0 { return length + m1.trailing_zeros().to_u64() }
+        let m2 = (std.simd.u32x4.load_slice(pixels, prev + length + 4) != std.simd.u32x4.load_slice(pixels, cur + length + 4)).bitmask()
+        if m2 != 0 { return length + 4 + m2.trailing_zeros().to_u64() }
+        let m3 = (std.simd.u32x4.load_slice(pixels, prev + length + 8) != std.simd.u32x4.load_slice(pixels, cur + length + 8)).bitmask()
+        if m3 != 0 { return length + 8 + m3.trailing_zeros().to_u64() }
+        let m4 = (std.simd.u32x4.load_slice(pixels, prev + length + 12) != std.simd.u32x4.load_slice(pixels, cur + length + 12)).bitmask()
+        if m4 != 0 { return length + 12 + m4.trailing_zeros().to_u64() }
+        length += 16
+    }
+    while limit - length >= 4 {
+        let m = (std.simd.u32x4.load_slice(pixels, prev + length) != std.simd.u32x4.load_slice(pixels, cur + length)).bitmask()
+        if m != 0 { return length + m.trailing_zeros().to_u64() }
+        length += 4
+    }
+    while length < limit && pixels[prev + length] == pixels[cur + length] { length += 1 }
+    length
+}
+
+/// Pick the best match among a unit run, the row above, the last used
+/// distance, and the two-pixel hash slot. The zero-extra-bit short-distance
+/// planes (distance 1 and width) win on ties and whenever a farther candidate
+/// is only one pixel longer (l > best_len + bonus).
+@inline(always) @overflow(wrap)
+priv fn webp_best_match(
+    pixels: [u32], count: u64, i: u64, value: u32, next: u32,
+    width64: u64, max_dist: u64, max_match: u64, last_dist: u64,
+    shift: u32, rmask: u64, mut recent: [u64],
+) -> (u64, u64)
+    requires i + 4 <= count && count <= pixels.len && rmask < recent.len {
+    let rem = count - i
+    let limit = if max_match < rem { max_match } else { rem }
+    let best_len: u64 = 0u64
+    let best_dist: u64 = 0u64
+    if i >= 1u64 && pixels[i - 1u64] == value && value == next {
+        let l = webp_match_len(pixels, i - 1u64, i, limit)
+        if l > 0u64 {
+            best_len = l
+            best_dist = 1u64
+        }
+    }
+    if best_len < limit && width64 > 1u64 && width64 <= max_dist && i >= width64
+        && pixels[i - width64] == value && pixels[i - width64 + 1u64] == next {
+        let l = webp_match_len(pixels, i - width64, i, limit)
+        if l > best_len {
+            best_len = l
+            best_dist = width64
+        }
+    }
+    if best_len < limit && last_dist > 1u64 && last_dist != width64 && last_dist <= max_dist
+        && i >= last_dist && pixels[i - last_dist] == value && pixels[i - last_dist + 1u64] == next {
+        let l = webp_match_len(pixels, i - last_dist, i, limit)
+        let bonus = if best_dist == 1u64 || best_dist == width64 { 1u64 } else { 0u64 }
+        if l > best_len + bonus {
+            best_len = l
+            best_dist = last_dist
+        }
+    }
+    if best_len < limit {
+        let hash = value * 0x1e35_a7bd + next * 0x9e37_79b1
+        let key = (hash >> shift).to_u64() & rmask
+        let entry = recent[key]
+        recent[key] = (hash.to_u64() << 32) | i
+        let prev = entry & 0xffff_ffff
+        if (entry >> 32).to_u32() == hash && prev < i && i - prev <= max_dist {
+            let d = i - prev
+            if d != best_dist {
+                let l = webp_match_len(pixels, prev, i, limit)
+                let bonus = if best_dist == 1u64 || best_dist == width64 { 1u64 } else { 0u64 }
+                if l > best_len + bonus {
+                    best_len = l
+                    best_dist = d
+                }
+            }
+        }
+    }
+    (best_len, best_dist)
+}
+
+/// Keep the transformed pixels as the literal stream. The plan only needs
+/// to record the ranges replaced by matches, plus the five histograms.
+@overflow(wrap)
+priv fn webp_plan_with(pixels: [u32], width: u32, is_opaque: bool) -> WebpPlan {
+    let plan = WebpPlan {
+        runs: [], green: [0; 280], red: [0; 256], blue: [0; 256], alpha: [0; 256], distance: [0; 40],
+    }
+    if !webp_repetitive(pixels) {
+        if is_opaque { webp_hist_opaque(pixels, mut plan) } else { webp_hist_alpha(pixels, mut plan) }
+        return plan
+    }
+    let count = pixels.len
+    let count32 = count.to_u32()
+    let bits: u32 = 8
+    while bits < 13 && (1u32 << bits) < count32 { bits += 1 }
+    let shift = 32 - bits
+    // Hash a pair, not a single residual: photographs repeat individual
+    // residuals constantly, but few begin a four-pixel match. A short
+    // fingerprint avoids reading an unrelated, usually cold, position.
+    let recent_vec: Vec<u64> = Vec.filled(1u64 << bits, count)
+    let recent = recent_vec.view_of_mut()
+    let rmask = recent.len - 1
+    let max_dist = WEBP_MAX_DISTANCE.to_u64()
+    let max_match = WEBP_MAX_MATCH.to_u64()
+    let width64 = width.to_u64()
+    let last_dist: u64 = 0u64
+    let lit_count: u32 = 0
+    let i: u64 = 0
+    if count >= 4 {
+        let stop = count - 4
+        if is_opaque {
+            while i <= stop {
+                let value = pixels[i]
+                let next = pixels[i + 1]
+                let (length, distance) = webp_best_match(
+                    pixels, count, i, value, next, width64, max_dist, max_match, last_dist,
+                    shift, rmask, mut recent,
+                )
+                if length >= 4 {
+                    let plane = if distance == width64 { 1u32 } else if distance == 1 { 2u32 } else { WEBP_DISTANCE_BIAS + distance.to_u32() }
+                    let len32 = length.to_u32()
+                    plan.runs.push(WebpRun { at: i.to_u32(), length: len32, distance: plane })
+                    plan.green[256 + webp_encode_prefix(len32).symbol] += 1
+                    plan.distance[webp_encode_prefix(plane).symbol] += 1
+                    last_dist = distance
+                    i += length
+                    continue
+                }
+                plan.green[(value >> 8) & 255] += 1
+                plan.red[(value >> 16) & 255] += 1
+                plan.blue[value & 255] += 1
+                lit_count += 1
+                i += 1
+            }
+        } else {
+            while i <= stop {
+                let value = pixels[i]
+                let next = pixels[i + 1]
+                let (length, distance) = webp_best_match(
+                    pixels, count, i, value, next, width64, max_dist, max_match, last_dist,
+                    shift, rmask, mut recent,
+                )
+                if length >= 4 {
+                    let plane = if distance == width64 { 1u32 } else if distance == 1 { 2u32 } else { WEBP_DISTANCE_BIAS + distance.to_u32() }
+                    let len32 = length.to_u32()
+                    plan.runs.push(WebpRun { at: i.to_u32(), length: len32, distance: plane })
+                    plan.green[256 + webp_encode_prefix(len32).symbol] += 1
+                    plan.distance[webp_encode_prefix(plane).symbol] += 1
+                    last_dist = distance
+                    i += length
+                    continue
+                }
+                plan.green[(value >> 8) & 255] += 1
+                plan.red[(value >> 16) & 255] += 1
+                plan.blue[value & 255] += 1
+                plan.alpha[value >> 24] += 1
+                lit_count += 1
+                i += 1
+            }
+        }
+    }
+    while i < count {
+        let value = pixels[i]
+        let kg = (value >> 8) & 255; let kr = (value >> 16) & 255; let kb = value & 255
+        plan.green[kg] += 1
+        plan.red[kr] += 1
+        plan.blue[kb] += 1
+        if !is_opaque {
+            let ka = value >> 24
+            plan.alpha[ka] += 1
+        }
+        lit_count += 1
+        i += 1
+    }
+    if is_opaque { plan.alpha[0] = lit_count }
+    plan
+}
+
+priv fn webp_single(mut w: entropy.Writer, symbol: u32) {
+    w.put(1, 2)
+    if symbol <= 1 {
+        w.put(symbol << 1, 2)
+    } else {
+        w.put(1, 1)
+        w.put(symbol, 8)
+    }
+}
+
+/// VP8L compresses code lengths with a second, smaller tree. Symbols 16,
+/// 17 and 18 repeat the preceding length, short zero runs and long zero runs.
+priv fn webp_lengths(tree: entropy.Codes, size: u32) -> Vec<WebpPrefix> {
+    let out: Vec<WebpPrefix> = []
+    let at: u32 = 0
+    while at < size {
+        let n = tree.words[at] & 15
+        let start = at
+        while at < size && (tree.words[at] & 15) == n { at += 1 }
+        let left = at - start
+        if n != 0 {
+            out.push(WebpPrefix { symbol: n, extra: 0, bits: 0 })
+            left -= 1
+        }
+        while left >= 3 {
+            let token = if n != 0 {
+                WebpPrefix { symbol: 16, extra: std.num.min<u32>(left, 6) - 3, bits: 2 }
+            } else if left >= 11 {
+                WebpPrefix { symbol: 18, extra: std.num.min<u32>(left, 138) - 11, bits: 7 }
+            } else {
+                WebpPrefix { symbol: 17, extra: left - 3, bits: 3 }
+            }
+            left -= token.extra + (if token.symbol == 18 { 11 } else { 3 })
+            out.push(token)
+        }
+        for _ in 0..left { out.push(WebpPrefix { symbol: n, extra: 0, bits: 0 }) }
+    }
+    out
+}
+
+priv fn webp_write_tree(mut w: entropy.Writer, frequencies: [u32]) -> entropy.Codes {
+    let tree = entropy.canonical(frequencies, 15)
+    if tree.single is .Some(symbol) {
+        webp_single(mut w, symbol)
+        return tree
+    }
+    let tokens = webp_lengths(tree, frequencies.len().to_u32())
+    let freq = [0u32; 19]
+    for t in tokens {
+        let index = t.symbol
+        freq[index] += 1
+    }
+    let codes = entropy.canonical(freq, 7)
+    let lengths = [0u32; 19]
+    let count: u32 = 4
+    for i in 0..19u32 {
+        let slot = WEBP_CODE_ORDER[i]
+        lengths[i] = if codes.single == .Some(slot) { 1 } else { codes.words[slot] & 15 }
+        if lengths[i] != 0 && i + 1 > count { count = i + 1 }
+    }
+    w.put(0, 1)
+    w.put(count - 4, 4)
+    for i in 0..count { w.put(lengths[i], 3) }
+    w.put(0, 1)
+    for t in tokens {
+        w.code(codes.words[t.symbol])
+        w.put(t.extra, t.bits)
+    }
+    tree
+}
+
+@inline
+@overflow(wrap)
+priv fn webp_stage_put(mut stage: [u8], mut pos: u64, mut acc: u64, mut used: u64, value: u64, width: u64) {
+    acc |= value << (used & 63)
+    used += width
+    std.bytes.store_u64_le_slice(mut stage, pos, acc)
+    let out_b = used >> 3
+    pos += out_b
+    acc >>= out_b << 3
+    used &= 7
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_flush_bits(mut stage: [u8], pos: u64, acc: u64, used: u64, val: u64, len: u64) -> (u64, u64, u64) {
+    let a = acc | (val << used)
+    let u = used + len
+    std.bytes.store_u64_le_slice(mut stage, pos, a)
+    (pos + (u >> 3), a >> (u & 56), u & 7)
+}
+
+@overflow(wrap)
+priv fn webp_emit_lit_opaque(
+    gw: view [u32; 256], rw: view [u32; 256], bw: view [u32; 256],
+    pixels: [u32], from: u64, to: u64,
+    mut stage: [u8], pos0: u64, acc0: u64, used0: u64, mut out: Vec<u8>,
+) -> (u64, u64, u64) {
+    if to > pixels.len() || stage.len() < WEBP_STAGE_CAP { return (pos0, acc0, used0) }
+    let pos = pos0; let acc = acc0; let used = used0; let i = from
+    while i < to {
+        if pos >= WEBP_STAGE_CAP - 128 { out.push_bytes(stage[0..pos]); pos = 0 }
+        let room = (WEBP_STAGE_CAP - 16 - pos) / 6
+        let rem = to - i
+        let chunk_end = i + (if room < rem { room } else { rem })
+        while i + 4 <= chunk_end {
+            let p0 = pixels[i]; let p1 = pixels[i + 1]; let p2 = pixels[i + 2]; let p3 = pixels[i + 3]
+            let g0 = gw[((p0 >> 8) & 255).to_u64()]; let r0 = rw[((p0 >> 16) & 255).to_u64()]; let b0 = bw[(p0 & 255).to_u64()]
+            let g1 = gw[((p1 >> 8) & 255).to_u64()]; let r1 = rw[((p1 >> 16) & 255).to_u64()]; let b1 = bw[(p1 & 255).to_u64()]
+            let g2 = gw[((p2 >> 8) & 255).to_u64()]; let r2 = rw[((p2 >> 16) & 255).to_u64()]; let b2 = bw[(p2 & 255).to_u64()]
+            let g3 = gw[((p3 >> 8) & 255).to_u64()]; let r3 = rw[((p3 >> 16) & 255).to_u64()]; let b3 = bw[(p3 & 255).to_u64()]
+            let v0 = (g0 >> 8).to_u64() | ((r0 >> 8).to_u64() << g0.to_u64()) | ((b0 >> 8).to_u64() << (g0 + r0).to_u64())
+            let l0 = ((g0 + r0 + b0) & 63).to_u64()
+            let v1 = (g1 >> 8).to_u64() | ((r1 >> 8).to_u64() << g1.to_u64()) | ((b1 >> 8).to_u64() << (g1 + r1).to_u64())
+            let l1 = ((g1 + r1 + b1) & 63).to_u64()
+            let v2 = (g2 >> 8).to_u64() | ((r2 >> 8).to_u64() << g2.to_u64()) | ((b2 >> 8).to_u64() << (g2 + r2).to_u64())
+            let l2 = ((g2 + r2 + b2) & 63).to_u64()
+            let v3 = (g3 >> 8).to_u64() | ((r3 >> 8).to_u64() << g3.to_u64()) | ((b3 >> 8).to_u64() << (g3 + r3).to_u64())
+            let l3 = ((g3 + r3 + b3) & 63).to_u64()
+            let l01 = l0 + l1; let l23 = l2 + l3
+            if l01 + l23 <= 56 {
+                let (p, a, u) = webp_flush_bits(mut stage, pos, acc, used, (v0 | (v1 << l0)) | ((v2 | (v3 << l2)) << l01), l01 + l23)
+                pos = p; acc = a; used = u
+            } else {
+                if l01 <= 56 {
+                    let (p, a, u) = webp_flush_bits(mut stage, pos, acc, used, v0 | (v1 << l0), l01)
+                    pos = p; acc = a; used = u
+                } else {
+                    let (p, a, u) = webp_flush_bits(mut stage, pos, acc, used, v0, l0)
+                    let (p, a, u) = webp_flush_bits(mut stage, p, a, u, v1, l1)
+                    pos = p; acc = a; used = u
+                }
+                if l23 <= 56 {
+                    let (p, a, u) = webp_flush_bits(mut stage, pos, acc, used, v2 | (v3 << l2), l23)
+                    pos = p; acc = a; used = u
+                } else {
+                    let (p, a, u) = webp_flush_bits(mut stage, pos, acc, used, v2, l2)
+                    let (p, a, u) = webp_flush_bits(mut stage, p, a, u, v3, l3)
+                    pos = p; acc = a; used = u
+                }
+            }
+            i += 4
+        }
+        while i < chunk_end {
+            let p = pixels[i]
+            let gc = gw[((p >> 8) & 255).to_u64()]; let rc = rw[((p >> 16) & 255).to_u64()]; let bc = bw[(p & 255).to_u64()]
+            let val = (gc >> 8).to_u64() | ((rc >> 8).to_u64() << gc.to_u64()) | ((bc >> 8).to_u64() << (gc + rc).to_u64())
+            let (np, na, nu) = webp_flush_bits(mut stage, pos, acc, used, val, ((gc + rc + bc) & 63).to_u64())
+            pos = np; acc = na; used = nu; i += 1
+        }
+    }
+    (pos, acc, used)
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_flush_alpha_px(mut stage: [u8], pos: u64, acc: u64, used: u64, lo: u32, hi: u32, gr_raw: u32, l: u64) -> (u64, u64, u64) {
+    if l <= 56 {
+        return webp_flush_bits(mut stage, pos, acc, used, lo.to_u64() | (hi.to_u64() << gr_raw.to_u64()), l)
+    }
+    let gr = (gr_raw & 31).to_u64()
+    let (p, a, u) = webp_flush_bits(mut stage, pos, acc, used, lo.to_u64(), gr)
+    webp_flush_bits(mut stage, p, a, u, hi.to_u64(), l - gr)
+}
+
+@overflow(wrap)
+priv fn webp_emit_lit_alpha_fast(
+    gw: view [u32; 256], rw: view [u32; 256], bw: view [u32; 256], aw: view [u32; 256],
+    pixels: [u32], from: u64, to: u64,
+    mut stage: [u8], pos0: u64, acc0: u64, used0: u64, mut out: Vec<u8>,
+) -> (u64, u64, u64) {
+    if to > pixels.len() || stage.len() < WEBP_STAGE_CAP { return (pos0, acc0, used0) }
+    let pos = pos0; let acc = acc0; let used = used0; let i = from
+    while i < to {
+        if pos >= WEBP_STAGE_CAP - 128 { out.push_bytes(stage[0..pos]); pos = 0 }
+        let room = (WEBP_STAGE_CAP - 16 - pos) / 8
+        let rem = to - i
+        let chunk_end = i + (if room < rem { room } else { rem })
+        while i + 3 <= chunk_end {
+            let p0 = pixels[i]; let p1 = pixels[i + 1]; let p2 = pixels[i + 2]
+            let g0 = gw[((p0 >> 8) & 255).to_u64()]; let r0 = rw[((p0 >> 16) & 255).to_u64()]
+            let b0 = bw[(p0 & 255).to_u64()]; let a0 = aw[(p0 >> 24).to_u64()]
+            let g1 = gw[((p1 >> 8) & 255).to_u64()]; let r1 = rw[((p1 >> 16) & 255).to_u64()]
+            let b1 = bw[(p1 & 255).to_u64()]; let a1 = aw[(p1 >> 24).to_u64()]
+            let g2 = gw[((p2 >> 8) & 255).to_u64()]; let r2 = rw[((p2 >> 16) & 255).to_u64()]
+            let b2 = bw[(p2 & 255).to_u64()]; let a2 = aw[(p2 >> 24).to_u64()]
+            let lo0 = (g0 >> 8) | ((r0 >> 8) << g0); let hi0 = (b0 >> 8) | ((a0 >> 8) << b0); let gr0 = g0 + r0; let l0 = ((gr0 + b0 + a0) & 63).to_u64()
+            let lo1 = (g1 >> 8) | ((r1 >> 8) << g1); let hi1 = (b1 >> 8) | ((a1 >> 8) << b1); let gr1 = g1 + r1; let l1 = ((gr1 + b1 + a1) & 63).to_u64()
+            let lo2 = (g2 >> 8) | ((r2 >> 8) << g2); let hi2 = (b2 >> 8) | ((a2 >> 8) << b2); let gr2 = g2 + r2; let l2 = ((gr2 + b2 + a2) & 63).to_u64()
+            let l01 = l0 + l1
+            if l01 + l2 <= 56 {
+                let v0 = lo0.to_u64() | (hi0.to_u64() << gr0.to_u64())
+                let v1 = lo1.to_u64() | (hi1.to_u64() << gr1.to_u64())
+                let v2 = lo2.to_u64() | (hi2.to_u64() << gr2.to_u64())
+                let (p, a, u) = webp_flush_bits(mut stage, pos, acc, used, v0 | (v1 << l0) | (v2 << l01), l01 + l2)
+                pos = p; acc = a; used = u
+            } else {
+                if l01 <= 56 {
+                    let v0 = lo0.to_u64() | (hi0.to_u64() << gr0.to_u64())
+                    let v1 = lo1.to_u64() | (hi1.to_u64() << gr1.to_u64())
+                    let (p, a, u) = webp_flush_bits(mut stage, pos, acc, used, v0 | (v1 << l0), l01)
+                    pos = p; acc = a; used = u
+                } else {
+                    let (p, a, u) = webp_flush_alpha_px(mut stage, pos, acc, used, lo0, hi0, gr0, l0)
+                    let (p, a, u) = webp_flush_alpha_px(mut stage, p, a, u, lo1, hi1, gr1, l1)
+                    pos = p; acc = a; used = u
+                }
+                let (p, a, u) = webp_flush_alpha_px(mut stage, pos, acc, used, lo2, hi2, gr2, l2)
+                pos = p; acc = a; used = u
+            }
+            i += 3
+        }
+        while i < chunk_end {
+            let p = pixels[i]
+            let gc = gw[((p >> 8) & 255).to_u64()]; let rc = rw[((p >> 16) & 255).to_u64()]
+            let bc = bw[(p & 255).to_u64()]; let ac = aw[(p >> 24).to_u64()]
+            let lo = (gc >> 8) | ((rc >> 8) << gc); let hi = (bc >> 8) | ((ac >> 8) << bc)
+            let gr = gc + rc
+            let (np, na, nu) = webp_flush_alpha_px(mut stage, pos, acc, used, lo, hi, gr, ((gr + bc + ac) & 63).to_u64())
+            pos = np; acc = na; used = nu; i += 1
+        }
+    }
+    (pos, acc, used)
+}
+
+@overflow(wrap)
+priv fn webp_write_pixels(move w: entropy.Writer, pixels: [u32], plan: WebpPlan) -> entropy.Writer {
+    let green = webp_write_tree(mut w, plan.green)
+    let red = webp_write_tree(mut w, plan.red)
+    let blue = webp_write_tree(mut w, plan.blue)
+    let alpha = webp_write_tree(mut w, plan.alpha)
+    let distance = webp_write_tree(mut w, plan.distance)
+    let stage = [0u8; 16384]
+    let pos: u64 = 0
+    let (bytes, acc, used) = w.flush_parts()
+    let alpha_single = alpha.single is .Some(_)
+    let gw8 = [0u32; 256]
+    let rw = [0u32; 256]
+    let bw = [0u32; 256]
+    let aw = [0u32; 256]
+    for k in 0..256u64 {
+        let gc = green.words[k]; let rc = red.words[k]; let bc = blue.words[k]
+        gw8[k] = ((gc >> 4) << 8) | (gc & 15)
+        rw[k] = ((rc >> 4) << 8) | (rc & 15)
+        bw[k] = ((bc >> 4) << 8) | (bc & 15)
+        if !alpha_single {
+            let ac = alpha.words[k]
+            aw[k] = ((ac >> 4) << 8) | (ac & 15)
+        }
+    }
+    let runs_len = plan.runs.len()
+    let i: u64 = 0
+    for index in 0..runs_len + 1 {
+        let end = if index == runs_len { pixels.len() } else { plan.runs[index].at.to_u64() }
+        if i < end {
+            if alpha_single {
+                let (p, a, u) = webp_emit_lit_opaque(gw8, rw, bw, pixels, i, end, mut stage, pos, acc, used, mut bytes)
+                pos = p; acc = a; used = u
+            } else {
+                let (p, a, u) = webp_emit_lit_alpha_fast(gw8, rw, bw, aw, pixels, i, end, mut stage, pos, acc, used, mut bytes)
+                pos = p; acc = a; used = u
+            }
+            i = end
+        }
+        if index == runs_len { break }
+        if pos >= WEBP_STAGE_CAP - 128 {
+            bytes.push_bytes(stage[0..pos])
+            pos = 0
+        }
+        let run = plan.runs[index]
+        let l = webp_encode_prefix(run.length)
+        let d = webp_encode_prefix(run.distance)
+        let lc = green.words[256 + l.symbol]
+        webp_stage_put(mut stage, mut pos, mut acc, mut used, (lc >> 4).to_u64(), (lc & 15).to_u64())
+        if l.bits != 0 { webp_stage_put(mut stage, mut pos, mut acc, mut used, l.extra.to_u64(), l.bits.to_u64()) }
+        let dc = distance.words[d.symbol]
+        webp_stage_put(mut stage, mut pos, mut acc, mut used, (dc >> 4).to_u64(), (dc & 15).to_u64())
+        if d.bits != 0 { webp_stage_put(mut stage, mut pos, mut acc, mut used, d.extra.to_u64(), d.bits.to_u64()) }
+        i += run.length.to_u64()
+    }
+    if pos > 0 { bytes.push_bytes(stage[0..pos]) }
+    entropy.Writer.from_parts(move bytes, acc, used)
+}
+
+@inline @overflow(wrap)
+priv fn webp_sub_bytes(a: u32, b: u32) -> u32 {
+    ((a - b) & 0xffu32)
+        | ((((a >> 8) - (b >> 8)) & 0xffu32) << 8)
+        | ((((a >> 16) - (b >> 16)) & 0xffu32) << 16)
+        | ((((a >> 24) - (b >> 24)) & 0xffu32) << 24)
+}
+
+@inline @overflow(wrap)
+priv fn webp_pal_lookup(keys: view [u32; 512], vals: view [u16; 512], px: u32) -> u32 {
+    loop (slot: u64 = ((px * 0x9e37_79b1u32) >> 23).to_u64()) {
+        let v = vals[slot]
+        if v == 0u16 { break 0u32 }
+        if keys[slot] == px { break (v - 1u16).to_u32() }
+        continue((slot + 1u64) & 511u64)
+    }
+}
+
+priv struct WebpIndexed {
+    priv delta: Vec<u32>,
+    priv packed: Vec<u32>,
+    priv xsize: u32,
+    priv is_opaque: bool,
+}
+
+@overflow(wrap)
+priv fn webp_try_index(src: [u8], width: u32, height: u32) -> Option<WebpIndexed> {
+    let wu = width.to_u64()
+    let hu = height.to_u64()
+    let count = wu * hu
+    let src_len = src.len()
+    if count == 0u64 || width > WEBP_MAX_DIMENSION || height > WEBP_MAX_DIMENSION || src_len < count * 4u64 {
+        return .None
+    }
+    let keys = [0u32; 512]
+    let vals = [0u16; 512]
+    let colors = [0u32; 256]
+    let first = std.bytes.load_u32_le(src, 0u64)
+    let n: u32 = 1u32
+    let is_opaque = (first >> 24) == 255u32
+    let prev_px = first
+    let prev_vec = std.simd.u32x8.splat(first)
+    let first_slot = ((first * 0x9e37_79b1u32) >> 23).to_u64()
+    keys[first_slot] = first
+    vals[first_slot] = 1u16
+    colors[0] = first
+    let i: u64 = 1u64
+    let lim8 = if count >= 8u64 && src_len >= 32u64 { count - 8u64 } else { 0u64 }
+    while i < count {
+        if i <= lim8 && (i << 2) <= src_len - 32u64 {
+            let v = std.simd.u32x8.load(src, i << 2)
+            let diff = ~(v == prev_vec).bitmask() & 0xffu32
+            if diff == 0u32 {
+                i += 8u64
+                continue
+            }
+            i += diff.trailing_zeros().to_u64()
+        }
+        let px = std.bytes.load_u32_le(src, i << 2)
+        i += 1u64
+        if px == prev_px { continue }
+        prev_px = px
+        prev_vec = std.simd.u32x8.splat(px)
+        let slot = ((px * 0x9e37_79b1u32) >> 23).to_u64()
+        while true {
+            let v = vals[slot]
+            if v == 0u16 {
+                if n == 256u32 { return .None }
+                keys[slot] = px
+                vals[slot] = (n + 1u32).to_u16()
+                colors[n.to_u64()] = px
+                n += 1u32
+                if (px >> 24) != 255u32 { is_opaque = false }
+                break
+            }
+            if keys[slot] == px { break }
+            slot = (slot + 1u64) & 511u64
+        }
+    }
+    if n > 16u32 && n.to_u64() * 2u64 > count { return .None }
+    let nu = n.to_u64()
+    // Without bit packing (width_bits == 0), constant-alpha grayscale and
+    // constant-RGB alpha masks already collapse to a single predicted channel
+    // under predictor-7 + subtract-green, so unsorted 8-bit indices would
+    // discard prediction and bloat the output.
+    if n > 16u32 {
+        let first_a = first >> 24
+        let first_rgb = first & 0x00ff_ffffu32
+        let all_gray = true
+        let all_same_rgb = true
+        for ci in 0..nu {
+            let c = colors[ci]
+            let r = c & 0xffu32
+            if r != ((c >> 8) & 0xffu32) || r != ((c >> 16) & 0xffu32) || (c >> 24) != first_a {
+                all_gray = false
+            }
+            if (c & 0x00ff_ffffu32) != first_rgb {
+                all_same_rgb = false
+            }
+            if !all_gray && !all_same_rgb { break }
+        }
+        if all_gray || all_same_rgb { return .None }
+    }
+    let delta: Vec<u32> = Vec.with_capacity<u32>(nu)
+    let prev_argb: u32 = 0u32
+    for ci in 0..nu {
+        let argb = webp_argb_to_rgba(colors[ci])
+        if ci == 0u64 {
+            delta.push(argb)
+        } else {
+            delta.push(webp_sub_bytes(argb, prev_argb))
+        }
+        prev_argb = argb
+    }
+    let width_bits = webp_palette_width_bits(nu)
+    let xsize = webp_subsample(width, width_bits)
+    let xsu = xsize.to_u64()
+    let packed: Vec<u32> = Vec.filled<u32>(xsu * hu, 0u32)
+    let dst = packed.view_of_mut()
+    let cache_px = first
+    let cache_idx: u32 = 0u32
+    let cache_vec = std.simd.u32x8.splat(first)
+    if width_bits == 0u32 {
+        let p: u64 = 0u64
+        let at: u64 = 0u64
+        while p < count {
+            if p + 8u64 <= count && at + 32u64 <= src_len {
+                let v = std.simd.u32x8.load(src, at)
+                let diff = ~(v == cache_vec).bitmask() & 0xffu32
+                if diff == 0u32 {
+                    let outb = cache_idx << 8
+                    webp_st4(std.simd.u32x4.splat(outb), mut dst, p)
+                    webp_st4(std.simd.u32x4.splat(outb), mut dst, p + 4u64)
+                    p += 8u64
+                    at += 32u64
+                    continue
+                }
+            }
+            let px = std.bytes.load_u32_le(src, at)
+            if px != cache_px {
+                cache_px = px
+                cache_idx = webp_pal_lookup(keys, vals, px)
+                cache_vec = std.simd.u32x8.splat(px)
+            }
+            dst[p] = cache_idx << 8
+            p += 1u64
+            at += 4u64
+        }
+    } else if width_bits == 1u32 {
+        let full = wu >> 1
+        let odd = (wu & 1) != 0
+        for y in 0..hu {
+            let dr = y * xsu
+            let bo = y * wu * 4u64
+            let x: u64 = 0u64
+            while x < full {
+                if x + 4u64 <= full && bo + 32u64 <= src_len {
+                    let v = std.simd.u32x8.load(src, bo)
+                    let diff = ~(v == cache_vec).bitmask() & 0xffu32
+                    if diff == 0u32 {
+                        let outb = (cache_idx | (cache_idx << 4)) << 8
+                        webp_st4(std.simd.u32x4.splat(outb), mut dst, dr + x)
+                        x += 4u64
+                        bo += 32u64
+                        continue
+                    }
+                }
+                let p0 = std.bytes.load_u32_le(src, bo)
+                if p0 != cache_px {
+                    cache_px = p0
+                    cache_idx = webp_pal_lookup(keys, vals, p0)
+                    cache_vec = std.simd.u32x8.splat(p0)
+                }
+                let i0 = cache_idx
+                let p1 = std.bytes.load_u32_le(src, bo + 4u64)
+                if p1 != cache_px {
+                    cache_px = p1
+                    cache_idx = webp_pal_lookup(keys, vals, p1)
+                    cache_vec = std.simd.u32x8.splat(p1)
+                }
+                dst[dr + x] = (i0 | (cache_idx << 4)) << 8
+                x += 1u64
+                bo += 8u64
+            }
+            if odd {
+                let p0 = std.bytes.load_u32_le(src, bo)
+                if p0 != cache_px {
+                    cache_px = p0
+                    cache_idx = webp_pal_lookup(keys, vals, p0)
+                    cache_vec = std.simd.u32x8.splat(p0)
+                }
+                dst[dr + full] = cache_idx << 8
+            }
+        }
+    } else {
+        let bpp = 8u32 >> width_bits
+        let per_word = 1u64 << width_bits.to_u64()
+        let rep_mul = if width_bits == 2u32 { 0x55u32 } else { 0xffu32 }
+        let out_step = 8u64 >> width_bits.to_u64()
+        for y in 0..hu {
+            let dr = y * xsu
+            let bo = y * wu * 4u64
+            let x: u64 = 0u64
+            while x < wu {
+                if x + 8u64 <= wu && bo + 32u64 <= src_len {
+                    let v = std.simd.u32x8.load(src, bo)
+                    let diff = ~(v == cache_vec).bitmask() & 0xffu32
+                    if diff == 0u32 {
+                        let outb = (cache_idx * rep_mul) << 8
+                        let bi = dr + (x >> width_bits.to_u64())
+                        for k in 0..out_step { dst[bi + k] = outb }
+                        x += 8u64
+                        bo += 32u64
+                        continue
+                    }
+                }
+                let take = std.num.min<u64>(wu - x, per_word)
+                let byte_bits: u32 = 0u32
+                for k in 0..take {
+                    let px = std.bytes.load_u32_le(src, bo + (k << 2))
+                    if px != cache_px {
+                        cache_px = px
+                        cache_idx = webp_pal_lookup(keys, vals, px)
+                        cache_vec = std.simd.u32x8.splat(px)
+                    }
+                    byte_bits |= cache_idx << (k.to_u32() * bpp)
+                }
+                dst[dr + (x >> width_bits.to_u64())] = byte_bits << 8
+                x += take
+                bo += take << 2
+            }
+        }
+    }
+    .Some(WebpIndexed { delta: delta, packed: packed, xsize: xsize, is_opaque: is_opaque })
+}
+
+priv fn webp_begin_vp8l(cap: u64, width: u32, height: u32, is_opaque: bool) -> entropy.Writer {
+    let w = entropy.Writer.new(cap)
+    w.push_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8L\x00\x00\x00\x00\x2f")
+    w.put(width - 1u32, 14u32)
+    w.put(height - 1u32, 14u32)
+    w.put(if is_opaque { 0u32 } else { 1u32 }, 1u32)
+    w.put(0u32, 3u32)
+    w
+}
+
+/// Lossless VP8L, including exact RGB beneath zero alpha. Images with up to
+/// 256 distinct pixels use color indexing, skipping palettes over 16 colors
+/// that exceed half the pixel count or consist solely of constant-alpha
+/// grayscale or constant-RGB alpha masks; otherwise a single predictor grid
+/// and subtract-green with one set of five trees keep the working set bounded.
+pub fn webp_encode(source: view Image) -> Vec<u8> fails { Error } {
+    if source.w > WEBP_MAX_DIMENSION || source.h > WEBP_MAX_DIMENSION {
+        fail Error.PixelLimit { w: source.w, h: source.h }
+    }
+    let expected = source_bytes(source, MAX_RASTER_PIXELS)?
+    let indexed = webp_try_index(source.pixels.view_of(), source.w, source.h)
+    if indexed is .Some(idx) {
+        let delta = idx.delta.view_of()
+        let packed = idx.packed.view_of()
+        let n_colors = delta.len().to_u32()
+        let plan = webp_plan_with(packed, idx.xsize, true)
+        let pal_plan = webp_plan_with(delta, n_colors, false)
+        let w = webp_begin_vp8l(packed.len() * 4u64 + 4096u64, source.w, source.h, idx.is_opaque)
+        w.put(7, 3)
+        w.put(n_colors - 1, 8)
+        w.put(0, 1)
+        w = webp_write_pixels(move w, delta, pal_plan)
+        w.put(0, 3)
+        w = webp_write_pixels(move w, packed, plan)
+        return webp_finish_vp8l(move w)
+    }
+    let (pixels, is_opaque) = webp_residuals_with_opaque(source)
+    let plan = webp_plan_with(pixels, source.w, is_opaque)
+    let w = webp_begin_vp8l(expected + 2048u64, source.w, source.h, is_opaque)
+    // Predictor, 512x512 tiles, no cache. Singleton trees describe an
+    // all-mode-7 predictor map without emitting any per-tile symbols.
+    w.put(1, 3)
+    w.put(7, 3)
+    w.put(0, 1)
+    for symbol in [7u32, 0, 0, 255, 0] { webp_single(mut w, symbol) }
+    w.put(5, 3) // subtract green
+    w.put(0, 3) // end transforms, no color cache, one Huffman group
+    w = webp_write_pixels(move w, pixels, plan)
+    webp_finish_vp8l(move w)
+}
+
+priv fn webp_finish_vp8l(move w: entropy.Writer) -> Vec<u8> {
+    let out = w.finish()
+    let payload = out.len() - 20
+    if payload & 1 != 0 { out.push(0) }
+    let riff = out.len() - 8
+    out.put_u32_le(4, riff.to_u32())
+    out.put_u32_le(16, payload.to_u32())
+    out
+}

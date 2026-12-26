@@ -1,0 +1,161 @@
+namespace image
+
+pub fn png_encode(source: Image) -> Vec<u8> fails { Error } {
+    png.encode(source)?
+}
+
+/// Writes `need` RGBA8 output bytes onto the end of `out`, reusing `out`'s existing allocation
+/// when it already has bytes or enough capacity for `need`. For an empty `out` with insufficient
+/// capacity, allocates the exact `need` bytes first so fresh decodes avoid power-of-two blowup and
+/// leave `out` untouched on error.
+@inline
+priv fn image_try_write_out_u8(need: u64, mut out: Vec<u8>, f: (mut [u8]) -> Result<(), Error>) fails { Error } {
+    let use_fresh = out.len() == 0u64 && out.cap() < need
+    let saved: Vec<u8> = if use_fresh { std.mem.replace<Vec<u8>>(mut out, Vec.with_capacity_u8(need)) } else { [] }
+    let failed = false
+    let fail_err: Error = .Malformed
+    let _ = out.write_zeroed_u8(need, { mut dst: [u8] =>
+        match f(mut dst) {
+            .Ok(()) => need,
+            .Err(e) => { failed = true; fail_err = e; 0u64 },
+        }
+    })
+    if failed {
+        if use_fresh { out = move saved }
+        fail fail_err
+    }
+}
+
+
+priv fn decode_raster_verified(bytes: [u8], header: Header, move raster: Raster, caps: Caps, rendering: Vp8Rendering) -> Image fails { Error } {
+    match move raster {
+        .Png(frame) => png_decode_frame(bytes, header, frame, caps, .Libpng)?,
+        .Jpeg(frame) => jpeg.decode_frame(bytes, header, move frame, caps, JpegOptions {})?,
+        .Bmp => bmp_decode(bytes, header, caps)?,
+        .Qoi => qoi_decode(bytes, header)?,
+        .Ppm { maxval, cursor } => ppm_decode(bytes, header, maxval, cursor)?,
+        .Gif => gif_decode(bytes, header, caps)?,
+        .Vp8(frame) => vp8_decode(bytes, header, frame, rendering)?,
+        .Vp8L(frame) => webp_lossless(bytes, header, frame)?,
+    }
+}
+
+priv fn decode_raster_into(bytes: [u8], header: Header, move raster: Raster, caps: Caps, rendering: Vp8Rendering, mut out: Vec<u8>) fails { Error } {
+    match move raster {
+        .Jpeg(frame) => {
+            let _ = jpeg.decode_frame_into(bytes, header, move frame, caps, JpegOptions {}, mut out)?
+        },
+        .Png(frame) => png_decode_frame_into(bytes, header, frame, caps, .Libpng, mut out)?,
+        .Vp8(frame) => vp8_decode_into(bytes, header, frame, rendering, mut out)?,
+        .Vp8L(frame) => webp_lossless_into(bytes, header, frame, mut out)?,
+        other => {
+            let img = decode_raster_verified(bytes, header, move other, caps, rendering)?
+            if out.len() == 0u64 { out = move img.pixels } else { out.push_bytes(img.pixels.view_of()) }
+        },
+    }
+}
+
+pub fn decode(bytes: [u8], caps: Caps) -> Image fails { Error } {
+    let source = image_source(bytes, caps)?
+    let header = source.header
+    let _ = pixel_bytes(header.w, header.h, caps.max_pixels)?
+    decode_raster_verified(bytes, header, move source.raster, caps, .Fancy)?
+}
+
+/// Decodes `bytes` as tightly packed RGBA8 pixels appended onto `out` and returns the image
+/// header. Clear `out` first to reuse its capacity across calls; on failure `out` is unchanged.
+pub fn decode_into(bytes: [u8], caps: Caps, mut out: Vec<u8>) -> Header fails { Error } {
+    let source = image_source(bytes, caps)?
+    let header = source.header
+    let _ = pixel_bytes(header.w, header.h, caps.max_pixels)?
+    decode_raster_into(bytes, header, move source.raster, caps, .Fancy, mut out)?
+    header
+}
+
+/// Decodes a JPEG frame with `options` appended onto `out` as RGBA8 pixels and returns `(w, h)`.
+/// Clear `out` first to reuse its capacity across calls; on failure `out` is unchanged.
+pub fn decode_jpeg_into(bytes: [u8], caps: Caps, options: JpegOptions, mut out: Vec<u8>) -> (u32, u32) fails { Error } {
+    let source = image_source(bytes, caps)?
+    let header = source.header
+    let .Jpeg(frame) = move source.raster else { fail Error.Unsupported }
+    jpeg.decode_frame_into(bytes, header, move frame, caps, options, mut out)?
+}
+
+priv fn verify_source_raster(bytes: [u8], move source: Source, caps: Caps) -> (Header, Raster) fails { Error } {
+    let header = source.header
+    let ppm_plain = source.ppm_plain
+    if header.w == 0 || header.h == 0 || source.byte_len != bytes.len() { fail Error.Malformed }
+    let _ = pixel_bytes(header.w, header.h, caps.max_pixels)?
+    let raster = match move source.raster {
+        .Png(frame) => {
+            if header.format != .Png { fail Error.Malformed }
+            let (initial, depth, color, interlace) = png_ihdr(bytes, caps)?
+            let expected = Header { has_alpha: initial.has_alpha || frame.transparency is .Some(_), ..initial }
+            if expected != header || depth != frame.depth || color != frame.color || interlace != frame.interlace {
+                fail Error.Malformed
+            }
+            if frame.palette is .Some(palette) { palette.check_crc(bytes)? }
+            if frame.transparency is .Some(key) { key.check_crc(bytes)? }
+            Raster.Png(frame)
+        },
+        .Jpeg(frame) => {
+            if header.format != .Jpeg || !is_jpeg(bytes) || jpeg.inspect_header(bytes, caps)? != header {
+                fail Error.Malformed
+            }
+            Raster.Jpeg(move frame)
+        },
+        .Bmp => {
+            if header.format != .Bmp { fail Error.Malformed }
+            Raster.Bmp
+        },
+        .Qoi => {
+            if header.format != .Qoi || qoi_header(bytes, caps)? != header { fail Error.Malformed }
+            Raster.Qoi
+        },
+        .Ppm { maxval, cursor } => {
+            if header.format != .Ppm || bytes.len() < 3 || bytes[0] != 'P'
+                || (bytes[1] != '3' && bytes[1] != '6') || (bytes[1] == '3') != ppm_plain
+                || maxval == 0 || maxval > 65535 || cursor.at > bytes.len()
+            {
+                fail Error.Malformed
+            }
+            let (probed, probed_maxval, probed_cursor) = ppm_layout(bytes, caps)?
+            if probed != header || probed_maxval != maxval || probed_cursor.at != cursor.at {
+                fail Error.Malformed
+            }
+            Raster.Ppm { maxval, cursor: probed_cursor }
+        },
+        .Gif => {
+            if header.format != .Gif { fail Error.Malformed }
+            Raster.Gif
+        },
+        .Vp8(frame) => {
+            if header.format != .Webp || !is_webp(bytes) { fail Error.Malformed }
+            let probed = webp_source(bytes, caps)?
+            let .Vp8(probed_frame) = move probed.raster else { fail Error.Malformed }
+            if probed.header != header || probed_frame != frame { fail Error.Malformed }
+            Raster.Vp8(frame)
+        },
+        .Vp8L(frame) => {
+            if header.format != .Webp || !is_webp(bytes) { fail Error.Malformed }
+            let probed = webp_source(bytes, caps)?
+            let .Vp8L(probed_frame) = move probed.raster else { fail Error.Malformed }
+            if probed.header != header || probed_frame != frame { fail Error.Malformed }
+            Raster.Vp8L(frame)
+        },
+    }
+    (header, move raster)
+}
+
+pub fn decode_source(bytes: [u8], move source: Source, caps: Caps, rendering: Vp8Rendering) -> Image fails { Error } {
+    let (header, raster) = verify_source_raster(bytes, move source, caps)?
+    decode_raster_verified(bytes, header, move raster, caps, rendering)?
+}
+
+/// Decodes a probed `source` as tightly packed RGBA8 pixels appended onto `out` and returns its
+/// header. On failure `out` is left unchanged.
+pub fn decode_source_into(bytes: [u8], move source: Source, caps: Caps, rendering: Vp8Rendering, mut out: Vec<u8>) -> Header fails { Error } {
+    let (header, raster) = verify_source_raster(bytes, move source, caps)?
+    decode_raster_into(bytes, header, move raster, caps, rendering, mut out)?
+    header
+}

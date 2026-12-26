@@ -1,0 +1,245 @@
+/// Same/zero-row detection and fused 32-byte scoring with speculative filter emission.
+namespace image.png
+
+@inline
+@overflow(wrap)
+priv fn rgb_pack_shuf32() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16,
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_rgb8_from_32(r: simd<u8, 32>, shuf: simd<u8, 32>, mut dst: [u8], di: u64) {
+    if dst.len() < 28u64 || di > dst.len() - 28u64 { return }
+    let p = std.simd.u8x32.swizzle(r, shuf)
+    let tmp = [0u8; 32]
+    std.simd.u8x32.store(p, mut tmp, 0)
+    std.simd.u8x16.store(std.simd.u8x16.load(tmp, 0), mut dst, di)
+    std.simd.u8x16.store(std.simd.u8x16.load(tmp, 16), mut dst, di + 12)
+}
+
+/// Zero `count` bytes in `dst[from..from + count]` using 32-byte SIMD stores.
+pub fn zero_bytes(mut dst: [u8], from: u64, count: u64) {
+    let n = dst.len()
+    if count == 0u64 || from > n || count > n - from { return }
+    let z = std.simd.u8x32.splat(0u8)
+    let at = from
+    let end = from + count
+    if count >= 32u64 {
+        let lim = end - 32u64
+        while at <= lim {
+            std.simd.u8x32.store(z, mut dst, at)
+            at += 32u64
+        }
+    }
+    while at < end {
+        dst[at] = 0u8
+        at += 1u64
+    }
+}
+
+/// Return `0` when every active byte in `row` is zero and matches `above`, `2`
+/// when `row` matches `above` with at least one nonzero active byte, or `255`
+/// otherwise. Performs no writes so callers backed by zeroed buffers can skip
+/// `zero_bytes`.
+pub fn try_same_row_tag(row: [u8], above: [u8], rgb: bool) -> u8 {
+    let n = row.len()
+    if n < 32u64 || (n & 3u64) != 0u64 || above.len() < n { return 255u8 }
+    let nz = std.simd.u8x32.splat(0u8)
+    let i: u64 = 0u64
+    if rgb {
+        let m = rgb_mask32()
+        if n >= 128u64 {
+            let lim4 = n - 128u64
+            while i <= lim4 {
+                let x0 = std.simd.u8x32.load(row, i)
+                let x1 = std.simd.u8x32.load(row, i + 32u64)
+                let x2 = std.simd.u8x32.load(row, i + 64u64)
+                let x3 = std.simd.u8x32.load(row, i + 96u64)
+                let d0 = x0 ^ std.simd.u8x32.load(above, i)
+                let d1 = x1 ^ std.simd.u8x32.load(above, i + 32u64)
+                let d2 = x2 ^ std.simd.u8x32.load(above, i + 64u64)
+                let d3 = x3 ^ std.simd.u8x32.load(above, i + 96u64)
+                if ((((d0 | d1) | (d2 | d3)) & m) == 0u8).bitmask() != 0xffff_ffffu32 { return 255u8 }
+                nz |= (x0 | x1) | (x2 | x3)
+                i += 128u64
+            }
+        }
+        let lim = n - 32u64
+        while i <= lim {
+            let x = std.simd.u8x32.load(row, i)
+            if (((x ^ std.simd.u8x32.load(above, i)) & m) == 0u8).bitmask() != 0xffff_ffffu32 { return 255u8 }
+            nz |= x
+            i += 32u64
+        }
+        let any_nz = ((nz & m) == 0u8).bitmask() != 0xffff_ffffu32
+        while i < n {
+            let b0 = row[i]
+            let b1 = row[i + 1u64]
+            let b2 = row[i + 2u64]
+            if b0 != above[i] || b1 != above[i + 1u64] || b2 != above[i + 2u64] { return 255u8 }
+            if (b0 | b1 | b2) != 0u8 { any_nz = true }
+            i += 4u64
+        }
+        return if any_nz { 2u8 } else { 0u8 }
+    }
+    if n >= 128u64 {
+        let lim4 = n - 128u64
+        while i <= lim4 {
+            let x0 = std.simd.u8x32.load(row, i)
+            let x1 = std.simd.u8x32.load(row, i + 32u64)
+            let x2 = std.simd.u8x32.load(row, i + 64u64)
+            let x3 = std.simd.u8x32.load(row, i + 96u64)
+            let d0 = x0 ^ std.simd.u8x32.load(above, i)
+            let d1 = x1 ^ std.simd.u8x32.load(above, i + 32u64)
+            let d2 = x2 ^ std.simd.u8x32.load(above, i + 64u64)
+            let d3 = x3 ^ std.simd.u8x32.load(above, i + 96u64)
+            if (((d0 | d1) | (d2 | d3)) == 0u8).bitmask() != 0xffff_ffffu32 { return 255u8 }
+            nz |= (x0 | x1) | (x2 | x3)
+            i += 128u64
+        }
+    }
+    let lim = n - 32u64
+    while i <= lim {
+        let x = std.simd.u8x32.load(row, i)
+        if ((x ^ std.simd.u8x32.load(above, i)) == 0u8).bitmask() != 0xffff_ffffu32 { return 255u8 }
+        nz |= x
+        i += 32u64
+    }
+    let any_nz = (nz == 0u8).bitmask() != 0xffff_ffffu32
+    while i < n {
+        let b = row[i]
+        if b != above[i] { return 255u8 }
+        if b != 0u8 { any_nz = true }
+        i += 1u64
+    }
+    if any_nz { 2u8 } else { 0u8 }
+}
+
+/// Fast path for scanlines identical to `above` (returning `0` when all active
+/// bytes are zero and `2` otherwise, matching `select_filter`'s tie-break), or
+/// `255` when any active byte differs (leaving `out` untouched).
+pub fn try_same_or_zero_row(row: [u8], above: [u8], rgb: bool, mut out: [u8]) -> u8 {
+    let n = row.len()
+    if n < 32u64 || (n & 3u64) != 0u64 || above.len() < n { return 255u8 }
+    let payload = if rgb { (n >> 2u64) * 3u64 } else { n }
+    if out.len() < payload + 1u64 { return 255u8 }
+    let winner = try_same_row_tag(row, above, rgb)
+    if winner == 255u8 { return 255u8 }
+    out[0] = winner
+    zero_bytes(mut out, 1u64, payload)
+    winner
+}
+
+/// Fused 32-byte RGBA scoring + speculative emission for `hint` (1..=4).
+@inline(always)
+priv fn score_emit_rgba_kind(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5], kind: u8)
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len() && rc.len() == dst.len()
+{
+    let n = rc.len()
+    let blocks = n >> 5u64
+    if blocks == 0u64 || blocks > 255u64 { return }
+    let zerou = std.simd.u16x16.splat(0u16)
+    let t0 = zerou; let t1 = zerou; let t2 = zerou; let t3 = zerou; let t4 = zerou
+    let lim = n - 32u64
+    let j: u64 = 0u64
+    while j <= lim {
+        let x = std.simd.u8x32.load(rc, j)
+        let up = std.simd.u8x32.load(ac, j)
+        let left = std.simd.u8x32.load(rp, j)
+        let diag = std.simd.u8x32.load(ap, j)
+        let r1 = std.simd.u8x32.wrapping_sub(x, left)
+        let r2 = std.simd.u8x32.wrapping_sub(x, up)
+        let r3 = std.simd.u8x32.wrapping_sub(x, average32(left, up))
+        let r4 = std.simd.u8x32.wrapping_sub(x, paeth32(left, up, diag))
+        let emit = if kind == 1u8 { r1 } else if kind == 2u8 { r2 } else if kind == 3u8 { r3 } else { r4 }
+        std.simd.u8x32.store(emit, mut dst, j)
+        t0 = accum32(t0, x)
+        t1 = accum32(t1, r1)
+        t2 = accum32(t2, r2)
+        t3 = accum32(t3, r3)
+        t4 = accum32(t4, r4)
+        j += 32u64
+    }
+    totals[0] = totals[0].wrapping_add(sum_u16x16(t0))
+    totals[1] = totals[1].wrapping_add(sum_u16x16(t1))
+    totals[2] = totals[2].wrapping_add(sum_u16x16(t2))
+    totals[3] = totals[3].wrapping_add(sum_u16x16(t3))
+    totals[4] = totals[4].wrapping_add(sum_u16x16(t4))
+}
+
+pub fn score_emit_rgba_sub(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len() && rc.len() == dst.len()
+{ score_emit_rgba_kind(rc, ac, rp, ap, mut dst, mut totals, 1u8) }
+
+pub fn score_emit_rgba_up(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len() && rc.len() == dst.len()
+{ score_emit_rgba_kind(rc, ac, rp, ap, mut dst, mut totals, 2u8) }
+
+pub fn score_emit_rgba_avg(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len() && rc.len() == dst.len()
+{ score_emit_rgba_kind(rc, ac, rp, ap, mut dst, mut totals, 3u8) }
+
+pub fn score_emit_rgba_paeth(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len() && rc.len() == dst.len()
+{ score_emit_rgba_kind(rc, ac, rp, ap, mut dst, mut totals, 4u8) }
+
+/// Fused 32-byte (8 RGBA -> 24 RGB + 4-byte slack) scoring + speculative emission for `hint` (1..=4).
+@inline(always)
+priv fn score_emit_rgb_kind(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5], kind: u8)
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len()
+{
+    let n = rc.len()
+    let blocks = n >> 5u64
+    if blocks == 0u64 || blocks > 255u64 || dst.len() < blocks * 24u64 + 4u64 { return }
+    let m32 = rgb_mask32()
+    let shuf = rgb_pack_shuf32()
+    let zerou = std.simd.u16x16.splat(0u16)
+    let t0 = zerou; let t1 = zerou; let t2 = zerou; let t3 = zerou; let t4 = zerou
+    let lim = blocks * 32u64 - 32u64
+    let dlim = dst.len() - 16u64
+    let j: u64 = 0u64
+    let di: u64 = 0u64
+    while j <= lim && di + 12u64 <= dlim {
+        let x = std.simd.u8x32.load(rc, j)
+        let up = std.simd.u8x32.load(ac, j)
+        let left = std.simd.u8x32.load(rp, j)
+        let diag = std.simd.u8x32.load(ap, j)
+        let r1 = std.simd.u8x32.wrapping_sub(x, left)
+        let r2 = std.simd.u8x32.wrapping_sub(x, up)
+        let r3 = std.simd.u8x32.wrapping_sub(x, average32(left, up))
+        let r4 = std.simd.u8x32.wrapping_sub(x, paeth32(left, up, diag))
+        let emit = if kind == 1u8 { r1 } else if kind == 2u8 { r2 } else if kind == 3u8 { r3 } else { r4 }
+        store_rgb8_from_32(emit, shuf, mut dst, di)
+        t0 = accum32_masked(t0, x, m32)
+        t1 = accum32_masked(t1, r1, m32)
+        t2 = accum32_masked(t2, r2, m32)
+        t3 = accum32_masked(t3, r3, m32)
+        t4 = accum32_masked(t4, r4, m32)
+        j += 32u64; di += 24u64
+    }
+    totals[0] = totals[0].wrapping_add(sum_u16x16(t0))
+    totals[1] = totals[1].wrapping_add(sum_u16x16(t1))
+    totals[2] = totals[2].wrapping_add(sum_u16x16(t2))
+    totals[3] = totals[3].wrapping_add(sum_u16x16(t3))
+    totals[4] = totals[4].wrapping_add(sum_u16x16(t4))
+}
+
+pub fn score_emit_rgb_sub(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len()
+{ score_emit_rgb_kind(rc, ac, rp, ap, mut dst, mut totals, 1u8) }
+
+pub fn score_emit_rgb_up(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len()
+{ score_emit_rgb_kind(rc, ac, rp, ap, mut dst, mut totals, 2u8) }
+
+pub fn score_emit_rgb_avg(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len()
+{ score_emit_rgb_kind(rc, ac, rp, ap, mut dst, mut totals, 3u8) }
+
+pub fn score_emit_rgb_paeth(rc: [u8], ac: [u8], rp: [u8], ap: [u8], mut dst: [u8], mut totals: [u32; 5])
+    requires rc.len() == ac.len() && rc.len() == rp.len() && rc.len() == ap.len()
+{ score_emit_rgb_kind(rc, ac, rp, ap, mut dst, mut totals, 4u8) }

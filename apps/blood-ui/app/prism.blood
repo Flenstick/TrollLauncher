@@ -1,0 +1,281 @@
+/// Макет «Prism Launcher»: сетка сборок по группам, действия справа, остальные страницы — окном поверх.
+namespace trolllauncher_blood.view
+
+/// Свой набор серых, как в prismui.rs; поверх светлых и цветных тем берутся цвета темы.
+priv fn rule_c(t: trolllauncher_blood.themes.Pal) -> u32 { mix(t.bg, t.hover, 0.5) }
+
+priv fn chevron(mut v: ui.View<Msg>, key: str, cx: f32, cy: f32, open: f32, rgb: u32) {
+    at(mut v, key, cx - 7.0, cy - 7.0) { mut v =>
+        v.canvas_static("c", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+            let st = ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.from_rgb(rgb, 1.0), caps: 1u32 }
+            // закрытая смотрит вправо, открытая — вниз
+            let a = open * 1.5708
+            let (co, si) = (std.f32.cos(a), std.f32.sin(a))
+            let tip = ui.canvas.Pt.new(7.0 + 2.0 * co, 7.0 + 2.0 * si)
+            c.line(ui.canvas.Pt.new(7.0 - 2.0 * co + 4.0 * si, 7.0 - 2.0 * si - 4.0 * co), tip, st)
+            c.line(tip, ui.canvas.Pt.new(7.0 - 2.0 * co - 4.0 * si, 7.0 - 2.0 * si + 4.0 * co), st)
+        }
+    }
+}
+
+/// Кнопка тулбара. Возвращает ширину.
+priv fn tool(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, ic: Ic, rgb: u32, text: str, on: bool, move msg: Msg) -> f32 {
+    let w = 42.0 + width(mut v, text, 14.5, REGULAR)
+    let a = ease(mut v, "${key}a", on, ui.motion.SNAP)
+    let k = hov(mut v, key)
+    let _ = hit(mut v, key, x, 5.0, w, 32.0, ui.Style { bg: if a > 0.01 { tint(lighten(t.hover, 0.06), a) } else { tint(t.raised, k) }, border: tint(lighten(t.hover, 0.14), a), border_w: if a > 0.01 { 1.0 } else { 0.0 }, radius: 3.0 }, move msg)
+    icon_at(mut v, "${key}i", ic, x + 19.0, 21.0, 18.0, rgb)
+    mid(mut v, "${key}t", x + 34.0, 21.0, text, t.text, 14.5, REGULAR)
+    w
+}
+
+/// Режет текст на строки под ширину, если надо — прямо посреди слова.
+priv fn chop(mut v: ui.View<Msg>, s: str, size: f32, w: f32, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < s.len() && out.len() < max {
+        let to = from
+        while to < s.len() {
+            let next = to + 1
+            while next < s.len() && !s.is_char_boundary(next) { next += 1 }
+            if to > from && width(mut v, s[from..next], size, REGULAR) > w { break }
+            to = next
+        }
+        // последняя строка с многоточием, если не влезло
+        if out.len() + 1 == max && to < s.len() { out.push(fit(mut v, s[from..s.len()].clone(), size, REGULAR, w)); return out }
+        out.push(s[from..to].trim().clone())
+        from = to
+    }
+    out
+}
+
+pub fn chosen(s: State) -> u64 {
+    for i in 0..s.list.len() { if s.list[i].id == s.sel { return i } }
+    0
+}
+
+/// Группы сетки по порядку: «Без группы», потом свои по имени, Horizon — последним. Пара (id, имя).
+priv fn groups(s: State) -> Vec<(str, str)> {
+    let named: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    let own = false
+    let hz = false
+    for i in s.list {
+        if i.horizon { hz = true; continue }
+        if i.gid == "" { own = true; continue }
+        if !seen.contains(i.gid) { seen.push(i.gid.clone()); named.push((i.gid.clone(), i.group.clone())) }
+    }
+    named.sort_by { (a: (str, str), b: (str, str)) -> Ordering => a.1.lower().cmp(b.1.lower()) }
+    let out: Vec<(str, str)> = []
+    if own { out.push(("", "Без группы")) }
+    for x in named { out.push((x.0.clone(), x.1.clone())) }
+    if hz { out.push(("horizon", "Horizon (Rust)")) }
+    out
+}
+
+priv fn grid(s: State, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let t = pal(s, v)
+    let gap = 8.0 * s.dense
+    let sel = chosen(s)
+    let row_h = 14.0 * lh(v, REGULAR)
+    let y: f32 = 8.0
+    let g: u64 = 0
+    for name in groups(s) {
+        let list: Vec<u64> = []
+        for i in 0..s.list.len() { if (if s.list[i].horizon { "horizon" } else { s.list[i].gid }) == name.0 { list.push(i) } }
+        if list.len() == 0 { continue }
+        list.sort_by { (a: u64, b: u64) -> Ordering => s.list[a].name.lower().cmp(s.list[b].name.lower()) }
+        g += 1
+        let open = ease(mut v, "open$g", !s.folded.contains(name.0), ui.motion.SETTLE)
+        let title = if name.1 == "" { "Без группы" } else { name.1.clone() }
+        let head = mix(t.dim, t.text, 0.3 * hov(mut v, "gh$g"))
+        let _ = hit(mut v, "gh$g", 4.0, y, w - 14.0, 26.0, ui.Style {}, tell("fold", [("id", name.0.clone())]))
+        chevron(mut v, "gc$g", 14.0, y + 13.0, open, head)
+        mid(mut v, "gt$g", 26.0, y + 13.0, title, head, 14.5, SEMI)
+        let tw = width(mut v, title, 14.5, SEMI)
+        fill(mut v, "gl$g", 36.0 + tw, y + 12.5, std.f32.max(w - 52.0 - tw, 1.0), 1.0, mix(t.content, t.hover, 0.5), 0.0)
+        y += 26.0 + gap
+        let pt = s.p_tile
+        let cell = std.f32.max(pt + 52.0, 100.0)
+        let cols = std.num.max(std.f32.floor((w - 14.0 + 5.0) / (cell + 5.0)).to_u64(), 1u64)
+        let full: f32 = 0.0
+        let rows: Vec<f32> = []
+        let texts: Vec<Vec<str>> = []
+        for k in 0..list.len() {
+            let i = list[k]
+            let text = chop(mut v, s.list[i].name, 14.0, cell - 8.0, if i == sel { 8 } else { 4 })
+            if k % cols == 0 { rows.push(0.0) }
+            let r = k / cols
+            rows[r] = std.f32.max(rows[r], pt + 24.0 + text.len().to_f32() * row_h)
+            texts.push(move text)
+        }
+        for r in rows { full += r + gap + 4.0 }
+        if open > 0.02 {
+            veil(mut v, "g$g", 0.0, y - 8.0 * (1.0 - open), open) { mut v =>
+                let ty0: f32 = 0.0
+                for k in 0..list.len() {
+                    if k > 0 && k % cols == 0 { ty0 += rows[k / cols - 1] + gap + 4.0 }
+                    tile_p(s, mut v, list[k], 4.0 + (k % cols).to_f32() * (cell + 5.0), ty0, rows[k / cols], row_h, texts[k], list[k] == sel)
+                }
+            }
+        }
+        y += full * open + 4.0
+    }
+    if g == 0 {
+        let m = if s.error != "" { s.error.clone() } else { "Экземпляров пока нет" }
+        let mw = width(mut v, m, 16.0, SEMI)
+        mid(mut v, "none", (w - mw) / 2.0, 60.0, m, t.dim, 16.0, SEMI)
+    }
+    y + 16.0
+}
+
+priv fn tile_p(s: State, mut v: ui.View<Msg>, i: u64, x: f32, y: f32, h: f32, row_h: f32, text: Vec<str>, on: bool) {
+    let t = pal(s, v)
+    let pt = s.p_tile
+    let cell = std.f32.max(pt + 52.0, 100.0)
+    let k = hov(mut v, "c$i")
+    let a = ease(mut v, "a$i", on, HOV)
+    let ix = x + (cell - pt) / 2.0
+    if k > 0.01 && !on { box(mut v, "r$i", ix - 3.0, y + 5.0, pt + 6.0, pt + 6.0, ui.Style { bg: tint(t.raised, k * 0.7), radius: 3.0 }) }
+    pic(s, mut v, "p$i", "i48/${s.list[i].id}", ix, y + 8.0, pt, pt, 4.0)
+    if live(s, s.list[i].id) > 0 {
+        fill(mut v, "rb$i", ix + pt - 15.0, y + pt - 7.0, 18.0, 18.0, t.content, 3.0)
+        icon_at(mut v, "ri$i", .Play, ix + pt - 6.0, y + pt + 2.0, 14.0, t.green)
+    }
+    let base = mix(mix(t.content, t.panel, 0.6), t.raised, k * 0.5)
+    fill(mut v, "l$i", x, y + pt + 12.0, cell, text.len().to_f32() * row_h + 4.0, mix(base, t.accent, a), 0.0)
+    for n in 0..text.len() {
+        let tw = width(mut v, text[n], 14.0, REGULAR)
+        mid(mut v, "t$i.$n", x + (cell - tw) / 2.0, y + pt + 14.0 + (n.to_f32() + 0.5) * row_h, text[n], mix(t.text, on_color(t.accent), a), 14.0, REGULAR)
+    }
+    // зона нажатия лежит поверх картинки и подписи: события мыши получает верхний узел
+    let none = v.style(ui.Style {})
+    at(mut v, "c$i", x, y) { mut v =>
+        v.stack("h", ui.Box { w: .Fixed(cell), h: .Fixed(h), style: none }) { mut v => v.on_click(.Select { id: s.list[i].id.clone() }) }
+        // обработчик цепляется к последнему закрытому узлу, поэтому он здесь, а не после at
+        mouse(mut v, .Nothing, pop("tile", s.list[i].id))
+    }
+}
+
+priv fn act(id: str, k: u64) -> Msg { .Do { line: cmd_with("act", [("id", id.clone())], [("k", "$k")]) } }
+
+/// Строка действия справа.
+priv fn action(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, x: f32, y: f32, ic: Ic, rgb: u32, text: str, live: bool, more: Msg, msg: Msg) {
+    let down = !(more is .Nothing)
+    if live { let _ = hit_with(mut v, key, x, y, 194.0, 31.0, ui.Style { hover_bg: col(t.raised), radius: 3.0 }, msg) { mut v => if down { mouse(mut v, more, .Nothing) } } }
+    let k = ease(mut v, "${key}l", live, HOV)
+    icon_at(mut v, "${key}i", ic, x + 20.0, y + 15.5, 14.0, mix(t.faint, rgb, k))
+    mid(mut v, "${key}t", x + 32.0, y + 15.5, text, mix(mix(t.dim, t.blue, 0.2), t.text, k), 14.5, REGULAR)
+    if down { chevron(mut v, "${key}c", x + 180.0, y + 15.5, 1.0, t.dim) }
+}
+
+priv fn prism(s: State, mut v: ui.View<Msg>, w: f32, h: f32, shell: f32, turn: f32) {
+    let t = pal(s, v)
+    let plain = mix(t.dim, t.text, 0.5)
+    // строки новостей и состояния внизу выключаются в настройках
+    let low = (if s.p_news { 27.0 } else { 0.0 }) + (if s.p_status { 27.0 } else { 0.0 })
+    veil(mut v, "p_bars", 0.0, 0.0, shell) { mut v =>
+        handle(mut v, 0.0, w, 42.0)
+        fill(mut v, "tl", 0.0, 41.0, w, 1.0, rule_c(t), 0.0)
+        let x: f32 = 14.0
+        x += tool(mut v, t, "home", x, .Home, plain, "Главная", s.page < 2, .Go(1)) + 6.0
+        x += tool(mut v, t, "add", x, .Plus, t.green, "Добавить экземпляр", false, tell("new", [])) + 6.0
+        x += tool(mut v, t, "set", x, .Settings, plain, "Параметры", s.page == 4, if s.page == 4 { .Go(1) } else { .Go(4) }) + 6.0
+        x += tool(mut v, t, "web", x, .Browse, plain, "Обзор", s.page == 2, if s.page == 2 { .Go(1) } else { .Go(2) }) + 6.0
+        x += tool(mut v, t, "skins", x, .Skins, plain, "Скины", s.page == 3, if s.page == 3 { .Go(1) } else { .Go(3) }) + 6.0
+        let ca = ease(mut v, "cat~", s.cat, HOV)
+        let ck = hov(mut v, "cat")
+        if s.p_cat { let _ = hit(mut v, "cat", x, 5.0, 32.0, 32.0, ui.Style { bg: tint(lighten(t.hover, 0.06), std.f32.max(ca, ck * 0.6)), radius: 5.0 }, tell("look", [("k", "cat")])) }
+        if s.p_cat && img(s, if s.cat { "catbtn" } else { "catoff" }) is .Some(id) { at(mut v, "catp", x + 5.0, 10.0) { mut v => v.image("p", ui.Size { w: 22.0, h: 22.0 }, id) } }
+        window_buttons(mut v, t, w - 4.0, 21.0)
+        let aw = width(mut v, "Учётные записи", 14.5, REGULAR) + 46.0
+        let right = w - 120.0
+        // на узком окне остаётся только лицо
+        let names = right - aw - 60.0 > x + 40.0
+        let ax = if names { right - aw } else { right - 38.0 }
+        let _ = hit(mut v, "acc", ax, 5.0, right - ax, 32.0, ui.Style { hover_bg: col(t.raised), radius: 3.0 }, .Section(4))
+        face(s, mut v, "face", ax + 19.0, 21.0, 20.0)
+        if names { mid(mut v, "acct", ax + 36.0, 21.0, "Учётные записи", t.text, 14.5, REGULAR) }
+        if ax - 40.0 > x + 32.0 { loads_button(s, mut v, ax - 24.0, 21.0) }
+        if ax - 300.0 > x + 32.0 { pill(s, mut v, ax - 44.0, 21.0) }
+        // действия выбранной сборки
+        fill(mut v, "side", w - 210.0, 42.0, 210.0, h - 42.0 - low, t.panel, 0.0)
+        let c = chosen(s)
+        if c < s.list.len() {
+            pic(s, mut v, "ico", "i64/${s.list[c].id}", w - 137.0, 56.0, 64.0, 64.0, 4.0)
+            let title = chop(mut v, s.list[c].name, 14.5, 186.0, 4)
+            let row_h = 14.5 * lh(v, REGULAR)
+            for n in 0..title.len() { let tw = width(mut v, title[n], 14.5, REGULAR); mid(mut v, "nm$n", w - 105.0 - tw / 2.0, 142.0 + (n.to_f32() + 0.5) * row_h, title[n], t.text, 14.5, REGULAR) }
+            let y = 158.0 + title.len().to_f32() * row_h
+            let id = s.list[c].id
+            let own = live(s, id)
+            let hz = s.list[c].horizon
+            let ax = w - 202.0
+            let _ = hit(mut v, "icoh", w - 137.0, 56.0, 64.0, 64.0, ui.Style {}, if hz { .Nothing } else { tell("inst", [("k", "icon"), ("id", id.clone())]) })
+            action(mut v, t, "run", ax, y, .Play, (if s.p_icons { plain } else { t.green }), if own == 1 { "Запускается…" } else { "Запустить" }, own == 0, .Nothing, play_msg(s, id))
+            action(mut v, t, "stop", ax, y + 31.0, .Stop, (if s.p_icons { plain } else { lighten(t.danger, 0.15) }), "Остановить", own == 2, .Nothing, play_msg(s, id))
+            action(mut v, t, "edit", ax, y + 70.0, .Cube, plain, "Изменить", true, .Nothing, act(id, 1))
+            action(mut v, t, "grp", ax, y + 101.0, .Star, plain, "Изменить группу", !hz, .Nothing, act(id, 2))
+            action(mut v, t, "dir", ax, y + 132.0, .Folder, plain, "Папка", true, .Nothing, act(id, 3))
+            action(mut v, t, "exp", ax, y + 163.0, .Share, plain, "Экспортировать", !hz, if hz { .Nothing } else { pop("export", id) }, .Nothing)
+            action(mut v, t, "copy", ax, y + 194.0, .Copy, plain, "Копировать", !hz, .Nothing, act(id, 5))
+            action(mut v, t, "del", ax, y + 225.0, .Close, (if s.p_icons { plain } else { lighten(t.danger, 0.15) }), "Удалить", true, .Nothing, act(id, 6))
+        }
+        // новости и строка состояния
+        if s.p_news {
+        let h = if s.p_status { h } else { h + 27.0 }
+        let news = "TrollLauncher ${s.ver}"
+        let nw = width(mut v, news, 14.0, REGULAR)
+        icon_at(mut v, "ni", .Bell, w / 2.0 - nw / 2.0 - 4.0, h - 39.0, 14.0, t.green)
+        mid(mut v, "nt", w / 2.0 - nw / 2.0 + 8.0, h - 39.0, news, t.text, 14.0, REGULAR)
+        let more = "Больше новостей"
+        let mw = width(mut v, more, 14.0, REGULAR)
+        let _ = hit(mut v, "more", w - mw - 36.0, h - 52.0, mw + 28.0, 26.0, ui.Style { hover_bg: col(t.raised), radius: 3.0 }, tell("url", [("u", "https://github.com/Flenstick/TrollLauncher/releases")]))
+        icon_at(mut v, "mi", .Bell, w - mw - 26.0, h - 39.0, 14.0, t.green)
+        mid(mut v, "mt", w - mw - 14.0, h - 39.0, more, t.text, 14.0, REGULAR)
+        }
+        if s.p_status {
+        let all: u64 = 0
+        for i in s.list { all += i.seconds }
+        let line = ""
+        if c < s.list.len() {
+            line = "Minecraft ${s.list[c].game} (${trolllauncher_blood.core.loader_name(s.list[c].loader)})"
+            if s.list[c].day != "" { line = "${line}, в последний раз играли ${s.list[c].day}" }
+            line = "${line}, общее время игры ${trolllauncher_blood.core.prism_time(s.list[c].seconds)} "
+        }
+        let cut = fit(mut v, "${line}Общее время игры: ${trolllauncher_blood.core.prism_time(all)}", 14.0, REGULAR, w - 8.0)
+        mid(mut v, "stat", 2.0, h - 12.0, cut, t.text, 14.0, REGULAR)
+        }
+    }
+    let gw = w - 210.0
+    at(mut v, "p_grid", 0.0, 42.0) { mut v =>
+        v.scroll("g", ui.Box { w: .Fixed(gw), h: .Fixed(h - 42.0 - low) }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(gw), h: .Hug }) { mut v => let end = grid(s, mut v, gw); box(mut v, "end", 0.0, 0.0, 1.0, end, ui.Style {}) }
+        }
+    }
+    // остальные страницы — окном поверх сетки и действий
+    let open = s.page > 1
+    let a = ease(mut v, "win", open, ui.motion.SETTLE)
+    if a > 0.01 {
+        let page = if open { s.page } else { s.win_page }
+        let (ww, wh) = (w - 26.0, h - 108.0)
+        let drop = v.style(ui.Style { opacity: a, scale: 0.97 + 0.03 * a, pad: ui.Insets { left: 14.0, top: 56.0, right: 0.0, bottom: 0.0 } })
+        v.stack("p_win", ui.Box { w: .Hug, h: .Hug, style: drop }) { mut v =>
+            if open { let _ = hit(mut v, "wall", 0.0, 0.0, ww, wh, ui.Style {}, .Nothing) }
+            box(mut v, "bg", 0.0, 0.0, ww, wh, ui.Style { bg: col(t.panel), border: col(mix(t.raised, t.hover, 0.9)), border_w: 1.0, radius: 4.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35 })
+            box(mut v, "hd", 1.0, 1.0, ww - 2.0, 33.0, ui.Style { bg: col(t.bg), radii: .Some(ui.CornerRadii { tl: 4.0, tr: 4.0 }) })
+            fill(mut v, "hl", 0.0, 33.5, ww, 1.0, rule_c(t), 0.0)
+            let title = match page { 2 => "Обзор", 3 => "Скины", 4 => "Параметры", _ => if at_id(s, s.cur) < s.list.len() { "Изменить экземпляр · ${s.list[at_id(s, s.cur)].name}" } else { "" } }
+            mid(mut v, "ht", 14.0, 17.0, title, t.text, 14.5, SEMI)
+            let k = hit(mut v, "x", ww - 35.0, 4.0, 30.0, 26.0, ui.Style { hover_bg: col(t.danger), radius: 3.0 }, .Go(1))
+            icon_at(mut v, "xi", .Close, ww - 20.0, 17.0, 14.0, mix(t.dim, 0xffffff, k))
+            if open && !covered(s) { v.key(.Escape, ui.Mods {}, .Go(1)) }
+            paper(s, mut v, page, 1.0, 34.0, ww - 2.0, wh - 80.0, ww - 14.0, -8.0, turn)
+            fill(mut v, "fl", 0.0, wh - 46.0, ww, 1.0, rule_c(t), 0.0)
+            let bk = hov(mut v, "ok")
+            let _ = hit(mut v, "ok", ww - 112.0, wh - 37.0, 100.0, 28.0, ui.Style { bg: col(mix(t.raised, t.hover, bk)), border: col(mix(t.raised, t.hover, 0.9)), border_w: 1.0, radius: 3.0 }, .Go(1))
+            let cw = width(mut v, "Закрыть", 14.0, REGULAR)
+            mid(mut v, "okt", ww - 62.0 - cw / 2.0, wh - 23.0, "Закрыть", t.text, 14.0, REGULAR)
+        }
+    }
+}

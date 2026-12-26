@@ -1,0 +1,584 @@
+/// Картинки: загрузка, уменьшение, скругление, узор сборки, 3D-скин. Всё на процессоре, без окна.
+namespace trolllauncher_blood.art
+
+/// Картинки готовятся вдвое крупнее, чем показываются: чётко и на масштабе 200 %.
+pub const K: u64 = 2
+
+pub struct Pic { pub w: u64, pub h: u64, pub px: Vec<u8> }
+
+pub fn Pic.new(w: u64, h: u64) -> Pic {
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for _ in 0..w * h * 4 { px.push(0u8) }
+    Pic { w, h, px: move px }
+}
+
+pub fn load(path: str) -> Option<Pic> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    decode(bytes)
+}
+
+pub fn decode(bytes: Vec<u8>) -> Option<Pic> {
+    try {
+        let i = image.decode(bytes.view_of(), image.Caps.default())?
+        let image.Image { w, h, pixels } = move i
+        .Some(Pic { w: w.to_u64(), h: h.to_u64(), px: move pixels })
+    } catch { _ => .None }
+}
+
+priv fn byte(v: f32) -> u8 { std.f32.round(std.num.clamp<f32>(v, 0.0, 255.0)).to_u8() }
+priv fn f(v: u64) -> f32 { v.to_f32() }
+
+/// Уменьшение усреднением по площади; увеличение — плавное.
+pub fn fit(p: Pic, w: u64, h: u64) -> Pic {
+    let out = Pic.new(w, h)
+    let sx = f(p.w) / f(w)
+    let sy = f(p.h) / f(h)
+    for y in 0..h {
+        let y0 = if sy >= 1.0 { f(y) * sy } else { std.f32.max((f(y) + 0.5) * sy - 0.5, 0.0) }
+        let y1 = if sy >= 1.0 { y0 + sy } else { y0 + 1.0 }
+        for x in 0..w {
+            let x0 = if sx >= 1.0 { f(x) * sx } else { std.f32.max((f(x) + 0.5) * sx - 0.5, 0.0) }
+            let x1 = if sx >= 1.0 { x0 + sx } else { x0 + 1.0 }
+            let r: f32 = 0.0
+            let g: f32 = 0.0
+            let b: f32 = 0.0
+            let a: f32 = 0.0
+            let all: f32 = 0.0
+            let j = std.f32.floor(y0).to_u64()
+            while f(j) < y1 {
+                let wy = std.f32.min(y1, f(j) + 1.0) - std.f32.max(y0, f(j))
+                let jj = std.num.min(j, p.h - 1)
+                let i = std.f32.floor(x0).to_u64()
+                while f(i) < x1 {
+                    let k = wy * (std.f32.min(x1, f(i) + 1.0) - std.f32.max(x0, f(i)))
+                    let at = (jj * p.w + std.num.min(i, p.w - 1)) * 4
+                    let pa = p.px[at + 3].to_f32() * k
+                    r += p.px[at].to_f32() * pa
+                    g += p.px[at + 1].to_f32() * pa
+                    b += p.px[at + 2].to_f32() * pa
+                    a += pa
+                    all += k
+                    i += 1
+                }
+                j += 1
+            }
+            if a > 0.0 && all > 0.0 {
+                let at = (y * w + x) * 4
+                out.px[at] = byte(r / a)
+                out.px[at + 1] = byte(g / a)
+                out.px[at + 2] = byte(b / a)
+                out.px[at + 3] = byte(a / all)
+            }
+        }
+    }
+    out
+}
+
+/// Вырезка по центру под пропорции w:h.
+pub fn cover(p: Pic, w: u64, h: u64) -> Pic {
+    let cw = std.num.min(p.w, std.num.max(p.h * w / h, 1u64))
+    let ch = std.num.min(p.h, std.num.max(p.w * h / w, 1u64))
+    if cw == p.w && ch == p.h { return fit(p, w, h) }
+    let ox = (p.w - cw) / 2
+    let oy = (p.h - ch) / 2
+    let c = Pic.new(cw, ch)
+    for y in 0..ch { for x in 0..cw * 4 { c.px[y * cw * 4 + x] = p.px[(y + oy) * p.w * 4 + ox * 4 + x] } }
+    fit(c, w, h)
+}
+
+/// Подложка цветом под прозрачные места.
+pub fn over(mut p: Pic, rgb: u32) {
+    let c = [(rgb >> 16u32) & 255u32, (rgb >> 8u32) & 255u32, rgb & 255u32]
+    for i in 0..p.w * p.h {
+        let a = p.px[i * 4 + 3].to_f32() / 255.0
+        for k in 0..3u64 { p.px[i * 4 + k] = byte(p.px[i * 4 + k].to_f32() * a + c[k].to_f32() * (1.0 - a)) }
+        p.px[i * 4 + 3] = 255u8
+    }
+}
+
+/// Скругление углов радиусом r (в пикселях картинки).
+pub fn round(mut p: Pic, r: f32) {
+    let w = f(p.w)
+    let h = f(p.h)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let cx = f(x) + 0.5
+            let cy = f(y) + 0.5
+            let dx = std.f32.max(std.f32.max(r - cx, cx - (w - r)), 0.0)
+            let dy = std.f32.max(std.f32.max(r - cy, cy - (h - r)), 0.0)
+            if dx > 0.0 && dy > 0.0 {
+                let cov = std.num.clamp<f32>(r + 0.5 - std.f32.sqrt(dx * dx + dy * dy), 0.0, 1.0)
+                let at = (y * p.w + x) * 4 + 3
+                p.px[at] = byte(p.px[at].to_f32() * cov)
+            }
+        }
+    }
+}
+
+/// Полупрозрачность, запечённая в цвет фона: смешивание как в egui, по байтам sRGB.
+pub fn fade(mut p: Pic, bg: u32, k: f32) {
+    let c = [(bg >> 16u32) & 255u32, (bg >> 8u32) & 255u32, bg & 255u32]
+    for i in 0..p.w * p.h {
+        for n in 0..3u64 { p.px[i * 4 + n] = byte(p.px[i * 4 + n].to_f32() * k + c[n].to_f32() * (1.0 - k)) }
+    }
+}
+
+priv fn gamma(v: f32) -> f32 {
+    let x = std.num.clamp<f32>(v, 0.0, 1.0)
+    255.0 * (if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 })
+}
+
+/// Цвет HSV так, как его понимает egui: компоненты линейные.
+pub fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let hh = (h - std.f32.floor(h)) * 6.0
+    let i = std.f32.floor(hh)
+    let t = hh - i
+    let a = v * (1.0 - s)
+    let q = v * (1.0 - s * t)
+    let u = v * (1.0 - s * (1.0 - t))
+    let c: [f32; 3] = match i.to_u64() % 6 { 0 => [v, u, a], 1 => [q, v, a], 2 => [a, v, u], 3 => [a, q, v], 4 => [u, a, v], _ => [v, a, q] }
+    [byte(gamma(c[0])), byte(gamma(c[1])), byte(gamma(c[2]))]
+}
+
+pub fn seed_of(id: str) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn next(mut s: u64) -> u64 {
+    s = s.wrapping_add(0x9E3779B97F4A7C15)
+    let z = s
+    z = (z ^ (z >> 30u32)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27u32)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31u32)
+}
+
+priv fn block(mut p: Pic, x0: f32, y0: f32, x1: f32, y1: f32, c: [u8; 3]) {
+    for y in std.f32.round(y0).to_u64()..std.num.min(std.f32.round(y1).to_u64(), p.h) {
+        for x in std.f32.round(x0).to_u64()..std.num.min(std.f32.round(x1).to_u64(), p.w) {
+            let at = (y * p.w + x) * 4
+            p.px[at] = c[0]
+            p.px[at + 1] = c[1]
+            p.px[at + 2] = c[2]
+            p.px[at + 3] = 255u8
+        }
+    }
+}
+
+/// Симметричный узор 8×8 — аватарка сборки без картинки.
+pub fn pattern(id: str, size: u64) -> Pic {
+    let seed = seed_of(id)
+    let hue = (seed % 1000).to_f32() / 1000.0
+    let p = Pic.new(size, size)
+    let w = f(size)
+    block(mut p, 0.0, 0.0, w, w, hsv(hue, 0.42, 0.20))
+    let m = w * 0.16
+    let cell = (w - m * 2.0) / 8.0
+    let s = seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0xD1B54A32D192ED03
+    for y in 0..8u64 {
+        for x in 0..4u64 {
+            let v = next(mut s) % 100
+            if v < 58 {
+                let c = if v < 18 { hsv(hue, 0.50, 0.96) } else if v < 40 { hsv(hue, 0.62, 0.74) } else { hsv(hue + 0.07, 0.55, 0.52) }
+                for xx in [x, 7 - x] { block(mut p, m + f(xx) * cell, m + f(y) * cell, m + f(xx + 1) * cell, m + f(y + 1) * cell, c) }
+            }
+        }
+    }
+    p
+}
+
+/// Закрашивает выпуклый четырёхугольник со сглаживанием 4×4.
+priv fn quad(mut out: Pic, x: [f32; 4], y: [f32; 4], rgb: u32) {
+    let c = [((rgb >> 16u32) & 255u32).to_f32(), ((rgb >> 8u32) & 255u32).to_f32(), (rgb & 255u32).to_f32()]
+    let lo_x = std.f32.min(std.f32.min(x[0], x[1]), std.f32.min(x[2], x[3]))
+    let hi_x = std.f32.max(std.f32.max(x[0], x[1]), std.f32.max(x[2], x[3]))
+    let lo_y = std.f32.min(std.f32.min(y[0], y[1]), std.f32.min(y[2], y[3]))
+    let hi_y = std.f32.max(std.f32.max(y[0], y[1]), std.f32.max(y[2], y[3]))
+    for py in std.f32.max(lo_y, 0.0).to_u64()..std.num.min(std.f32.max(hi_y + 1.0, 0.0).to_u64(), out.h) {
+        for px in std.f32.max(lo_x, 0.0).to_u64()..std.num.min(std.f32.max(hi_x + 1.0, 0.0).to_u64(), out.w) {
+            let n: u64 = 0
+            for k in 0..16u64 {
+                let sx = f(px) + (f(k % 4) + 0.5) / 4.0
+                let sy = f(py) + (f(k / 4) + 0.5) / 4.0
+                let pos = true
+                let neg = true
+                for i in 0..4u64 {
+                    let j = (i + 1) % 4
+                    let v = cross(x[i], y[i], x[j], y[j], sx, sy)
+                    if v < 0.0 { pos = false }
+                    if v > 0.0 { neg = false }
+                }
+                if pos || neg { n += 1 }
+            }
+            if n == 0 { continue }
+            let a = f(n) / 16.0
+            let to = (py * out.w + px) * 4
+            let was = out.px[to + 3].to_f32() / 255.0
+            let sum = a + was * (1.0 - a)
+            for i in 0..3u64 { out.px[to + i] = byte((c[i] * a + out.px[to + i].to_f32() * was * (1.0 - a)) / sum) }
+            out.px[to + 3] = byte(sum * 255.0)
+        }
+    }
+}
+
+/// Логотип 24×30: четыре изометрических куба. Три цвета — верх, левая и правая грани.
+pub fn logo(w: u64, h: u64, top: u32, left: u32, right: u32) -> Pic {
+    let out = Pic.new(w * K, h * K)
+    let k = std.f32.min(f(w * K) / 242.5, f(h * K) / 315.0)
+    let ox = (f(w * K) - 242.5 * k) / 2.0
+    let oy = (f(h * K) - 315.0 * k) / 2.0
+    let cx: [f32; 5] = [121.2, 121.2, 60.6, 121.2, 181.9]
+    let cy: [f32; 5] = [175.0, 105.0, 0.0, 35.0, 70.0]
+    for i in 0..5u64 {
+        let x = ox + cx[i] * k
+        let y = oy + cy[i] * k
+        let a = 60.6 * k
+        let b = 35.0 * k
+        quad(mut out, [x, x + a, x, x - a], [y, y + b, y + b * 2.0, y + b], top)
+        quad(mut out, [x - a, x, x, x - a], [y + b, y + b * 2.0, y + b * 4.0, y + b * 3.0], left)
+        quad(mut out, [x, x + a, x + a, x], [y + b * 2.0, y + b, y + b * 3.0, y + b * 4.0], right)
+    }
+    out
+}
+
+/// Три повёрнутых квадрата на карточке главной страницы: кусок 214×230 у правого края.
+pub fn deco(colors: [u32; 3]) -> Pic {
+    let out = Pic.new(214 * K, 230 * K)
+    let k = f(K)
+    let dx: [f32; 3] = [-18.0, 60.0, -50.0]
+    let dy: [f32; 3] = [-45.0, 26.0, 120.0]
+    let size: [f32; 3] = [140.0, 160.0, 130.0]
+    let co: f32 = 0.9063
+    let si: f32 = -0.4226
+    for q in 0..3u64 {
+        // центр: правый край минус 85; кусок начинается за 228 от правого края и на 1 ниже верха
+        let cx = 143.0 + dx[q]
+        let cy = 115.0 + dy[q]
+        let h = size[q] / 2.0
+        let ux: [f32; 4] = [-h, h, h, -h]
+        let uy: [f32; 4] = [-h, -h, h, h]
+        let x: [f32; 4] = [0.0; 4]
+        let y: [f32; 4] = [0.0; 4]
+        for i in 0..4u64 {
+            x[i] = (cx + ux[i] * co - uy[i] * si) * k
+            y[i] = (cy + ux[i] * si + uy[i] * co) * k
+        }
+        quad(mut out, x, y, colors[q])
+    }
+    out
+}
+
+// ───────── 3D-скин: те же кубы, проекция и яркость граней, что в skin3d.rs ─────────
+
+@derive(Copy) pub struct V3 { x: f32, y: f32, z: f32 }
+priv fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+@derive(Copy) pub struct Part { w: f32, h: f32, d: f32, u: f32, v: f32, ox: f32, oy: f32, oz: f32, inflate: f32, px: f32, py: f32, swing: f32 }
+@derive(Copy) pub struct Quad { x: [f32; 4], y: [f32; 4], u: [f32; 4], v: [f32; 4], z: f32, shade: f32 }
+
+priv fn parts(old: bool, slim: bool, walk: f32, idle: f32) -> Vec<Part> {
+    let aw: f32 = if slim { 3.0 } else { 4.0 }
+    let out: Vec<Part> = []
+    let sizes: [[f32; 3]; 6] = [[8.0, 8.0, 8.0], [8.0, 12.0, 4.0], [aw, 12.0, 4.0], [aw, 12.0, 4.0], [4.0, 12.0, 4.0], [4.0, 12.0, 4.0]]
+    let arm: [f32; 2] = if old { [40.0, 16.0] } else { [32.0, 48.0] }
+    let leg: [f32; 2] = if old { [0.0, 16.0] } else { [16.0, 48.0] }
+    let skin: [[f32; 2]; 6] = [[0.0, 0.0], [16.0, 16.0], [40.0, 16.0], arm, [0.0, 16.0], leg]
+    let coat: [[f32; 2]; 6] = [[32.0, 0.0], [16.0, 32.0], [40.0, 32.0], [48.0, 48.0], [0.0, 32.0], [0.0, 48.0]]
+    let at: [[f32; 3]; 6] = [[-4.0, 24.0, -4.0], [-4.0, 12.0, -2.0], [-4.0 - aw, 12.0, -2.0], [4.0, 12.0, -2.0], [-4.0, 0.0, -2.0], [0.0, 0.0, -2.0]]
+    let sw = std.f32.sin(walk) * 0.6
+    let ar = sw + std.f32.sin(idle) * 0.05
+    let swing: [f32; 6] = [0.0, 0.0, ar, -ar, -sw, sw]
+    let px: [f32; 6] = [0.0, 0.0, -4.0 - aw / 2.0, 4.0 + aw / 2.0, -2.0, 2.0]
+    let py: [f32; 6] = [0.0, 0.0, 22.0, 22.0, 12.0, 12.0]
+    for i in 0..6u64 {
+        let base = Part { w: sizes[i][0], h: sizes[i][1], d: sizes[i][2], u: skin[i][0], v: skin[i][1], ox: at[i][0], oy: at[i][1], oz: at[i][2], inflate: 0.0, px: px[i], py: py[i] - 16.0, swing: swing[i] }
+        out.push(base)
+        if i == 0 || !old { out.push(Part { u: coat[i][0], v: coat[i][1], inflate: if i == 0 { 0.5 } else { 0.25 }, ..base }) }
+    }
+    out
+}
+
+priv fn turn(p: V3, sy: f32, cy: f32, sp: f32, cp: f32) -> V3 {
+    let x = p.x * cy + p.z * sy
+    let z = p.z * cy - p.x * sy
+    v3(x, p.y * cp - z * sp, p.y * sp + z * cp)
+}
+
+/// Поворот руки или ноги вокруг сустава на высоте py.
+priv fn limb(p: V3, py: f32, sa: f32, ca: f32) -> V3 {
+    let y = p.y - py
+    v3(p.x, y * ca - p.z * sa + py, y * sa + p.z * ca)
+}
+
+/// Поворот плитки скина: в покое и под мышью.
+pub const TILE_YAW: f32 = 0.42
+pub const TILE_OVER: f32 = -0.55
+
+/// Рисует скин в картинку w×h (уже с запасом K).
+pub fn figure(tex: Pic, slim: bool, w: u64, h: u64, yaw: f32, pitch: f32, walk: f32, idle: f32 = 0.0) -> Pic {
+    pose(tex, slim, w, h, std.f32.min(f(h) / 36.0, f(w) / 20.0), yaw, pitch, walk, idle, true)
+}
+/// То же с явным масштабом (пикселей на пиксель скина) и без второго слоя, если `outer` выключен.
+pub fn pose(tex: Pic, slim: bool, w: u64, h: u64, scale: f32, yaw: f32, pitch: f32, walk: f32, idle: f32, outer: bool) -> Pic {
+    let out = Pic.new(w, h)
+    if tex.w < 64 || tex.h < 32 { return out }
+    let old = tex.h < 64
+    let sy = std.f32.sin(yaw)
+    let cy = std.f32.cos(yaw)
+    let sp = std.f32.sin(pitch)
+    let cp = std.f32.cos(pitch)
+    let quads: Vec<Quad> = []
+    for p in parts(old, slim, walk, idle) {
+        if p.inflate > 0.0 && !outer { continue }
+        let i = p.inflate
+        let x0 = p.ox - i
+        let y0 = p.oy - i - 16.0
+        let z0 = p.oz - i
+        let x1 = p.ox + p.w + i
+        let y1 = p.oy + p.h + i - 16.0
+        let z1 = p.oz + p.d + i
+        let faces: [([V3; 4], [f32; 4], V3); 6] = [
+            ([v3(x0, y1, z1), v3(x1, y1, z1), v3(x1, y0, z1), v3(x0, y0, z1)], [p.u + p.d, p.v + p.d, p.w, p.h], v3(0.0, 0.0, 1.0)),
+            ([v3(x1, y1, z0), v3(x0, y1, z0), v3(x0, y0, z0), v3(x1, y0, z0)], [p.u + 2.0 * p.d + p.w, p.v + p.d, p.w, p.h], v3(0.0, 0.0, -1.0)),
+            ([v3(x0, y1, z0), v3(x0, y1, z1), v3(x0, y0, z1), v3(x0, y0, z0)], [p.u, p.v + p.d, p.d, p.h], v3(-1.0, 0.0, 0.0)),
+            ([v3(x1, y1, z1), v3(x1, y1, z0), v3(x1, y0, z0), v3(x1, y0, z1)], [p.u + p.d + p.w, p.v + p.d, p.d, p.h], v3(1.0, 0.0, 0.0)),
+            ([v3(x0, y1, z0), v3(x1, y1, z0), v3(x1, y1, z1), v3(x0, y1, z1)], [p.u + p.d, p.v, p.w, p.d], v3(0.0, 1.0, 0.0)),
+            ([v3(x0, y0, z1), v3(x1, y0, z1), v3(x1, y0, z0), v3(x0, y0, z0)], [p.u + p.d + p.w, p.v, p.w, p.d], v3(0.0, -1.0, 0.0)),
+        ]
+        let sa = std.f32.sin(p.swing)
+        let ca = std.f32.cos(p.swing)
+        for face in faces {
+            let n = turn(limb(face.2, 0.0, sa, ca), sy, cy, sp, cp)
+            if n.z <= 0.001 { continue }
+            let q = Quad { x: [0.0; 4], y: [0.0; 4], u: [0.0; 4], v: [0.0; 4], z: i * 0.6, shade: 0.0 }
+            for k in 0..4u64 {
+                let c = turn(limb(face.0[k], p.py, sa, ca), sy, cy, sp, cp)
+                let far = 60.0 / (60.0 - c.z)
+                q.x[k] = f(w) / 2.0 + c.x * scale * far
+                q.y[k] = f(h) / 2.0 - c.y * scale * far
+                q.z += c.z / 4.0
+            }
+            let t = face.1
+            q.u = [t[0] + 0.02, t[0] + t[2] - 0.02, t[0] + t[2] - 0.02, t[0] + 0.02]
+            q.v = [t[1] + 0.02, t[1] + 0.02, t[1] + t[3] - 0.02, t[1] + t[3] - 0.02]
+            q.shade = std.f32.min(0.72 + 0.28 * std.f32.min(n.z, 1.0) + 0.06 * std.num.clamp<f32>(n.y, 0.0, 1.0), 1.0)
+            quads.push(q)
+        }
+    }
+    quads.sort_by { (a: Quad, b: Quad) -> Ordering => if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal } }
+    let ku = f(tex.w) / 64.0
+    for q in quads {
+        paint(mut out, tex, q, [0, 1, 2], ku)
+        paint(mut out, tex, q, [0, 2, 3], ku)
+    }
+    out
+}
+
+priv fn cross(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 { (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) }
+
+/// Треугольник построчно: границы строки считаются сразу, а u и v растут равными шагами.
+priv fn paint(mut out: Pic, tex: Pic, q: Quad, t: [u64; 3], ku: f32) {
+    let ax = q.x[t[0]]
+    let ay = q.y[t[0]]
+    let bx = q.x[t[1]]
+    let by = q.y[t[1]]
+    let cx = q.x[t[2]]
+    let cy = q.y[t[2]]
+    let area = cross(ax, ay, bx, by, cx, cy)
+    if std.f32.abs(area) < 0.000001 { return }
+    let lo_x = std.f32.max(std.f32.floor(std.f32.min(ax, std.f32.min(bx, cx))), 0.0)
+    let lo_y = std.f32.max(std.f32.floor(std.f32.min(ay, std.f32.min(by, cy))), 0.0).to_u64()
+    let hi_x = std.f32.min(std.f32.max(ax, std.f32.max(bx, cx)) + 1.0, f(out.w))
+    let hi_y = std.num.min(std.f32.max(std.f32.max(ay, std.f32.max(by, cy)) + 1.0, 0.0).to_u64(), out.h)
+    // насколько меняются доли вершин на один пиксель вправо
+    let d0 = (by - cy) / area
+    let d1 = (cy - ay) / area
+    let d2 = -d0 - d1
+    let du = (q.u[t[0]] * d0 + q.u[t[1]] * d1 + q.u[t[2]] * d2) * ku
+    let dv = (q.v[t[0]] * d0 + q.v[t[1]] * d1 + q.v[t[2]] * d2) * ku
+    let sh = (q.shade * 256.0).to_u32()
+    for y in lo_y..hi_y {
+        let py = f(y) + 0.5
+        let px = lo_x + 0.5
+        let w0 = cross(bx, by, cx, cy, px, py) / area
+        let w1 = cross(cx, cy, ax, ay, px, py) / area
+        let w2 = 1.0 - w0 - w1
+        // отрезок строки внутри треугольника, в пикселях от lo_x
+        let from: f32 = 0.0
+        let to = hi_x - lo_x
+        for e in [(w0, d0), (w1, d1), (w2, d2)] {
+            if e.1 > 0.0 { from = std.f32.max(from, -e.0 / e.1) } else if e.1 < 0.0 { to = std.f32.min(to, e.0 / (-e.1)) } else if e.0 < 0.0 { to = -1.0 }
+        }
+        from = std.f32.ceil(from - 0.0005)
+        if to < from { continue }
+        let n = (to - from + 0.0005).to_u64() + 1
+        let x0 = (lo_x + from).to_u64()
+        if x0 >= out.w { continue }
+        n = std.num.min(n, out.w - x0)
+        let u = (q.u[t[0]] * w0 + q.u[t[1]] * w1 + q.u[t[2]] * w2) * ku + du * from
+        let v = (q.v[t[0]] * w0 + q.v[t[1]] * w1 + q.v[t[2]] * w2) * ku + dv * from
+        let pos = (y * out.w + x0) * 4
+        for _ in 0..n {
+            let at = (std.num.min(std.f32.max(v, 0.0).to_u64(), tex.h - 1) * tex.w + std.num.min(std.f32.max(u, 0.0).to_u64(), tex.w - 1)) * 4
+            u += du
+            v += dv
+            let a = tex.px[at + 3]
+            if a == 255u8 {
+                for k in 0..3u64 { out.px[pos + k] = ((tex.px[at + k].to_u32() * sh) >> 8u32).to_u8() }
+                out.px[pos + 3] = 255u8
+            } else if a > 0u8 {
+                let af = a.to_f32() / 255.0
+                let was = out.px[pos + 3].to_f32() / 255.0
+                let sum = af + was * (1.0 - af)
+                for k in 0..3u64 { out.px[pos + k] = byte((tex.px[at + k].to_f32() * q.shade * af + out.px[pos + k].to_f32() * was * (1.0 - af)) / sum) }
+                out.px[pos + 3] = byte(sum * 255.0)
+            }
+            pos += 4
+        }
+    }
+}
+
+/// Лицо со шляпой: квадрат на 8 % больше самого лица.
+pub fn face(tex: Pic, size: u64) -> Pic {
+    let out = Pic.new(size, size)
+    if tex.w < 64 || tex.h < 32 { return out }
+    let k = tex.w / 64
+    let full = f(size)
+    let pad = full * 0.04 / 1.08
+    for y in 0..size {
+        for x in 0..size {
+            let to = (y * size + x) * 4
+            let fx = (f(x) + 0.5 - pad) / (full - pad * 2.0) * 8.0
+            let fy = (f(y) + 0.5 - pad) / (full - pad * 2.0) * 8.0
+            if fx >= 0.0 && fy >= 0.0 && fx < 8.0 && fy < 8.0 {
+                let at = ((8 + fy.to_u64()) * k * tex.w + (8 + fx.to_u64()) * k) * 4
+                for n in 0..4u64 { out.px[to + n] = tex.px[at + n] }
+            }
+            let hx = std.num.min(((f(x) + 0.5) / full * 8.0).to_u64(), 7u64)
+            let hy = std.num.min(((f(y) + 0.5) / full * 8.0).to_u64(), 7u64)
+            let at = ((8 + hy) * k * tex.w + (40 + hx) * k) * 4
+            if tex.px[at + 3] > 127u8 { for n in 0..4u64 { out.px[to + n] = tex.px[at + n] } }
+        }
+    }
+    out
+}
+
+/// Котик 16×16 для кнопки в макете Prism; `dim` — выключен.
+pub fn cat_button(dim: bool) -> Pic {
+    let rows: [str; 16] = ["................", "...K.....K......", "...KK...KK......", "...KKKKKKK......", "...KKKKKKK......", "...KwKKKwK......", "...KKKKKKK......", "....KKKKK.......", "....KKKKKK......", "...KKKKKKKK.....", "...KKKKKKKK.....", "...KKKKKKKKK....", "...KKKKKKKKK.KK.", "...KKKKKKKKKKK..", "....KK..KK......", "................"]
+    let p = Pic.new(48, 48)
+    for y in 0..48u64 {
+        for x in 0..48u64 {
+            let b = rows[y / 3].byte(x / 3)
+            if b == 46u8 { continue }
+            let c = if b == 119u8 { 201.0 } else { 30.0 }
+            let g = byte(if dim { c * 0.55 + 50.0 } else { c })
+            let i = (y * 48 + x) * 4
+            p.px[i] = g
+            p.px[i + 1] = g
+            p.px[i + 2] = g
+            p.px[i + 3] = 255u8
+        }
+    }
+    p
+}
+
+/// Развёртка скина для редактора: шахматка, рисунок, рамки граней; чужой слой притушен. Клетка — `c` пикселей.
+pub fn sheet2d(tex: Pic, slim: bool, layer: u64, c: u64) -> Pic {
+    let n = 64 * c
+    let base: Vec<u8> = []
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let g: f32 = if (x / 4 + y / 4) % 2 == 0 { 46.0 } else { 58.0 }
+            let i = (y * 64 + x) * 4
+            let a = tex.px[i + 3].to_f32() / 255.0
+            for k in 0..3u64 { base.push(byte(tex.px[i + k].to_f32() * a + g * (1.0 - a))) }
+        }
+    }
+    // 0 — вне граней, 1 — грань; старшие биты: где проходит рамка
+    let dim: Vec<bool> = []
+    let edge: Vec<u8> = []
+    for _ in 0..4096u64 { dim.push(false); edge.push(0u8) }
+    for q in faces(slim) {
+        for y in q.1..q.1 + q.3 { for x in q.0..q.0 + q.2 {
+            let i = y * 64 + x
+            dim[i] = q.4 != (layer == 1)
+            let e: u8 = 0u8
+            if x == q.0 { e = e | 1u8 }
+            if x + 1 == q.0 + q.2 { e = e | 2u8 }
+            if y == q.1 { e = e | 4u8 }
+            if y + 1 == q.1 + q.3 { e = e | 8u8 }
+            edge[i] = e
+        } }
+    }
+    let px: Vec<u8> = Vec.with_capacity(n * n * 4)
+    for y in 0..n {
+        for x in 0..n {
+            let i = (y / c) * 64 + x / c
+            let e = edge[i]
+            let line = e != 0u8 && ((e & 1u8) != 0u8 && x % c == 0 || (e & 2u8) != 0u8 && x % c == c - 1 || (e & 4u8) != 0u8 && y % c == 0 || (e & 8u8) != 0u8 && y % c == c - 1)
+            for k in 0..3u64 {
+                let b = base[i * 3 + k].to_f32()
+                if dim[i] { b *= 0.41 }
+                if line { b += (255.0 - b) * 0.14 }
+                px.push(byte(b))
+            }
+            px.push(255u8)
+        }
+    }
+    Pic { w: n, h: n, px: move px }
+}
+
+/// Грани развёртки: x, y, ширина, высота и второй ли это слой.
+fn faces(slim: bool) -> Vec<(u64, u64, u64, u64, bool)> {
+    let aw: u64 = if slim { 3 } else { 4 }
+    let out: Vec<(u64, u64, u64, u64, bool)> = []
+    let parts: [(u64, u64, u64, u64, u64, bool); 12] = [
+        (0, 0, 8, 8, 8, false), (32, 0, 8, 8, 8, true), (16, 16, 8, 12, 4, false), (16, 32, 8, 12, 4, true)
+        (40, 16, aw, 12, 4, false), (40, 32, aw, 12, 4, true), (32, 48, aw, 12, 4, false), (48, 48, aw, 12, 4, true)
+        (0, 16, 4, 12, 4, false), (0, 32, 4, 12, 4, true), (16, 48, 4, 12, 4, false), (0, 48, 4, 12, 4, true)
+    ]
+    for p in parts {
+        let (u, v, w, h, d, o) = p
+        out.push((u + d, v, w, d, o))
+        out.push((u + d + w, v, w, d, o))
+        out.push((u, v + d, d, h, o))
+        out.push((u + d, v + d, w, h, o))
+        out.push((u + d + w, v + d, d, h, o))
+        out.push((u + 2 * d + w, v + d, w, h, o))
+    }
+    out
+}
+
+/// Белая картинка-значок в нужный цвет.
+pub fn paint_over(mut p: Pic, rgb: u32) {
+    for i in 0..p.w * p.h {
+        p.px[i * 4] = ((rgb >> 16u32) & 255u32).to_u8()
+        p.px[i * 4 + 1] = ((rgb >> 8u32) & 255u32).to_u8()
+        p.px[i * 4 + 2] = (rgb & 255u32).to_u8()
+    }
+}
+
+priv fn be(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    if at + n > b.len() { return 0 }
+    let x: u64 = 0
+    for i in 0..n { x = x * 256 + b[at + i].to_u64() }
+    x
+}
+/// Высота строки шрифта в долях размера — из таблицы hhea; «путь#номер» для коллекций ttc.
+pub fn line_height(b: Vec<u8>, index: u64) -> f32 {
+    let from: u64 = if be(b, 0, 4) == 0x74746366 { be(b, 12 + index * 4, 4) } else { 0 }
+    let (up, head) = (0u64, 0u64)
+    for i in 0..be(b, from + 4, 2) {
+        let r = from + 12 + i * 16
+        let tag = be(b, r, 4)
+        if tag == 0x68656164 { head = be(b, r + 8, 4) }
+        if tag == 0x68686561 { up = be(b, r + 8, 4) }
+    }
+    if up == 0 || head == 0 { return 1.2102 }
+    let em = be(b, head + 18, 2)
+    let down = 65536 - be(b, up + 6, 2)
+    let gap = be(b, up + 8, 2)
+    if em == 0 { return 1.2102 }
+    std.num.clamp<f32>((be(b, up + 4, 2) + (if down < 32768 { down } else { 0 }) + (if gap < 32768 { gap } else { 0 })).to_f32() / em.to_f32(), 0.9, 2.2)
+}

@@ -1,0 +1,575 @@
+/// Окно: состояние, боковая панель, шапка и рисование. Цикл событий — в run.blood, разбор сообщений движка — в wire.blood.
+namespace trolllauncher_blood.view
+
+pub enum Msg {
+    Nothing, Tick, Feed, Frame, Back, Fwd, AllThemes, Walk, Copy, Esc, Enter, Undo, Redo
+    /// Готовая команда движку: строка JSON
+    Do { line: str }
+    /// Меню: та же строка, к ней добавится место нажатия
+    Pop { line: str, x: f32, y: f32 }
+    /// Нажатие в окошке `w`: элемент и новое значение (JSON)
+    Ev { w: str, id: str, v: str }
+    Type { w: str, id: str, rev: str, text: str }
+    Slide { w: str, id: str, v: f32, end: bool }
+    Drop { w: str, id: str, x: f32, y: f32, wd: f32 }
+    Pick(u64), Shut { w: str }
+    Go(u64), Open { id: str }, Section(u64), Win(u64), Tab(u64), Kind(u64), LibTab(u64), SkinTab(u64), SkinOver(u64)
+    Select { id: str }, LibFind { text: str }, ModFind { text: str }, BFind { text: str }
+    /// Большой скин тянут мышью
+    Turn { dx: f32, end: bool }
+    /// Кнопку сборки тащат по боковой панели
+    Lift { id: str, y: f32, end: bool }
+    /// Редактор скина: 0 левая кнопка, 1 правая, 2 движение, 3 отпустили, 4 колесо
+    Ed { d3: bool, what: u64, x: f32, y: f32, w: f32, h: f32 }
+}
+
+pub struct Run { pub id: str, pub up: bool, pub since: u64 }
+
+pub struct State {
+    /// Палитра из движка и прежняя: из неё новая проявляется плавно.
+    pub t: trolllauncher_blood.themes.Pal
+    pub t_old: trolllauncher_blood.themes.Pal
+    pub themes: Vec<trolllauncher_blood.themes.Theme>
+    pub theme: str = ""
+    pub accent: u64 = 0
+    pub all_themes: bool = false
+    pub preset: str = ""
+    /// 0 слева, 1 слева с подписями, 2 сверху, 3 как в Prism, 4 снизу
+    pub nav: u64 = 0
+    pub round: f32 = 1.0
+    pub dense: f32 = 1.0
+    /// 0 линии, 1 тонкие, 2 жирные, 3 цветные, 4 пиксели, 5 эмодзи, 6 свой набор
+    pub icons: u64 = 0
+    pub icon_pack: Vec<str> = []
+    pub icon_tint: bool = false
+    pub glyphs: Vec<ui.ImageId> = []
+    pub font: str = "inter"
+    pub font_files: Vec<str> = []
+    pub line: f32 = 1.2102
+    pub motion: bool = true
+    pub scale: f32 = 1.0
+    pub scroll: f32 = 1.0
+    /// Счётчики перемен: по ним запускаются переходы.
+    pub theme_n: u64 = 0
+    pub shell_n: u64 = 0
+    pub page_n: u64 = 0
+    pub sub_n: u64 = 0
+    /// Макет Prism: выбранная сборка, свёрнутые группы и что показывать.
+    pub sel: str = ""
+    pub sel_at: u64 = 0
+    pub folded: Vec<str> = []
+    pub win_page: u64 = 4
+    pub p_tile: f32 = 100.0
+    pub p_icons: bool = false
+    pub p_news: bool = true
+    pub p_status: bool = true
+    pub p_cat: bool = true
+    pub cat: bool = false
+    pub cat_file: str = ""
+    pub cat_op: f32 = 0.55
+    pub cat_fit: u64 = 0
+    pub cat_w: f32 = 1.0
+    pub cat_h: f32 = 1.0
+    /// Поворот плиток скинов при наведении, 0…1.
+    pub turns: Vec<f32> = []
+    pub over: u64 = 9999
+
+    pub ver: str = ""
+    pub ready: bool = false
+    pub error: str = ""
+    pub calm: bool = false
+    pub badge: u64 = 0
+    pub update: str = ""
+    pub list: Vec<trolllauncher_blood.core.Instance> = []
+    pub side: Vec<u64> = []
+    pub runs: Vec<Run> = []
+    pub nick: str = ""
+    pub nick_kind: str = ""
+    pub worn: str = ""
+    pub now: u64 = 0
+    /// 0 главная, 1 библиотека, 2 обзор, 3 скины, 4 настройки, 5 сборка
+    pub page: u64 = 0
+    pub cur: str = ""
+    pub back: Vec<(u64, str)> = []
+    pub fwd: Vec<(u64, str)> = []
+    pub section: u64 = 0
+    pub lib_tab: u64 = 0
+    pub lib_sort: u64 = 0
+    pub lib_find: str = ""
+    pub tab: u64 = 0
+    pub kind: u64 = 0
+    pub mod_find: str = ""
+    pub mods: Vec<trolllauncher_blood.host.Mod> = []
+    pub mods_of: str = ""
+    pub shots: Vec<str> = []
+    pub shots_of: str = ""
+    pub log: Vec<str> = []
+    pub log_of: str = ""
+
+    pub b_src: u64 = 0
+    pub b_kind: u64 = 0
+    pub b_sort: u64 = 0
+    pub b_find: str = ""
+    pub b_match: bool = true
+    pub b_on: Vec<str> = []
+    pub b_wait: bool = false
+    pub target: str = ""
+    pub cats: Vec<(str, str, str)> = []
+    pub hits: Vec<trolllauncher_blood.host.Hit> = []
+    pub total: u64 = 0
+    pub find_error: str = ""
+
+    pub skins: Vec<trolllauncher_blood.host.Skin> = []
+    pub skin: u64 = 0
+    pub skin_tab: u64 = 0
+    pub yaw: f32 = 0.42
+    /// Куда тянут мышью и с какой скоростью крутится, рад/с.
+    pub yaw_to: f32 = 0.42
+    pub spin: f32 = 0.0
+    pub held: bool = false
+    pub step: f32 = 0.0
+    pub walk: bool = false
+    pub lift: str = ""
+    pub lift_y: f32 = 0.0
+
+    /// Окошки, которые описывает движок
+    pub dlg: std.json.Value = .Null
+    pub dlg_was: std.json.Value = .Null
+    pub mnu: std.json.Value = .Null
+    pub mnu_was: std.json.Value = .Null
+    pub set: std.json.Value = .Null
+    pub set_of: u64 = 99
+    pub dl: std.json.Value = .Null
+    pub cf: std.json.Value = .Null
+    pub ed: std.json.Value = .Null
+    pub ed_on: bool = false
+    pub ed_slim: bool = false
+    pub ed_layer: u64 = 0
+    pub ed_over: bool = true
+    pub ed_n: u64 = 0
+    pub ed_yaw: f32 = 0.45
+    pub ed_pitch: f32 = -0.12
+    pub ed_zoom: f32 = 1.0
+    pub ed_paint: bool = false
+    pub ed_turn: bool = false
+    pub ed_x: f32 = 0.0
+    pub ed_y: f32 = 0.0
+    pub ed_cell: Option<(u64, u64)> = .None
+    pub drop: Drop = Drop {}
+    /// Набранное в полях, пока движок не прислал своё: «имя#номер» → текст
+    pub typed: std.Map<str, str>
+    /// Поле, в котором печатали последним: Enter отправит его
+    pub last_w: str = ""
+    pub last_id: str = ""
+    pub last_text: str = ""
+    pub slide_id: str = ""
+    pub slide_v: f32 = 0.0
+    pub slide_end: bool = false
+
+    pub toast: str = ""
+    pub toast_bad: bool = false
+    pub toast_ticks: u64 = 0
+    pub toast_n: u64 = 0
+    pub ticks: u64 = 0
+    pub imgs: std.Map<str, ui.ImageId>
+    pub dims: std.Map<str, (f32, f32)>
+    /// Готовые файлы картинок от движка: имя и путь
+    pub got: Vec<(str, str)> = []
+    pub ed_px: Vec<u8> = []
+    pub ed_file: str = ""
+    pub copy: str = ""
+    pub win: u64 = 0
+    /// Движок закрылся
+    pub gone: bool = false
+    /// Что-то из картинок могло понадобиться: на каком тике проверить
+    pub want_at: u64 = 1
+    /// Команды, которые пора отправить
+    pub out: Vec<str> = []
+}
+
+pub fn at_id(s: State, id: str) -> u64 { for i in 0..s.list.len() { if s.list[i].id == id { return i } }; 99999 }
+/// 0 — не запущена, 1 — запускается, 2 — играет.
+pub fn live(s: State, id: str) -> u64 { for r in s.runs { if r.id == id { return if r.up { 2 } else { 1 } } }; 0 }
+
+pub fn img(s: State, key: str) -> Option<ui.ImageId> { s.imgs.lookup_str(key) }
+
+pub fn palette(all: Vec<trolllauncher_blood.themes.Theme>, id: str) -> trolllauncher_blood.themes.Pal {
+    for x in all { if x.id == id { return x.p } }
+    all[0].p
+}
+
+// ───────── меню и шапка ─────────
+
+const BAR: [f32; 5] = [64.0, 224.0, 0.0, 0.0, 0.0]
+/// Поля вокруг страницы для каждого расположения меню: слева, сверху, справа, снизу.
+const PADS: [[f32; 4]; 5] = [[64.0, 52.0, 0.0, 0.0], [224.0, 52.0, 0.0, 0.0], [8.0, 60.0, 8.0, 8.0], [0.0, 42.0, 210.0, 54.0], [8.0, 52.0, 8.0, 80.0]]
+priv const NAV_ICONS: [Ic; 4] = [.Home, .Library, .Browse, .Skins]
+priv const NAV_NAMES: [str; 4] = ["Главная", "Библиотека", "Обзор", "Скины"]
+priv fn nav_on(s: State, i: u64) -> bool { s.page == i || (i == 1 && s.page == 5) }
+
+priv fn face(s: State, mut v: ui.View<Msg>, key: str, cx: f32, cy: f32, size: f32) {
+    if img(s, "f/${s.worn}") is .Some(id) { at(mut v, key, cx - size / 2.0, cy - size / 2.0) { mut v => v.image("p", ui.Size { w: size, h: size }, id) } }
+    else { icon_at(mut v, key, .User, cx, cy, size * 0.7, pal(s, v).dim) }
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>, h: f32) {
+    let t = pal(s, v)
+    if img(s, "logo24") is .Some(id) { at(mut v, "logo", 20.0, 11.0) { mut v => v.image("p", ui.Size { w: 24.0, h: 30.0 }, id) } }
+    let mark: f32 = -1.0
+    for i in 0..4u64 {
+        let y = 56.0 + i.to_f32() * 48.0
+        nav(mut v, t, "n$i", y, NAV_ICONS[i], nav_on(s, i), .Go(i))
+        if s.page == i { mark = y + 11.0 }
+    }
+    fill(mut v, "div", 18.0, 252.0, 28.0, 1.0, t.border, 0.0)
+    let y: f32 = 262.0
+    let room = h - 140.0
+    for i in s.side {
+        if y + 40.0 > room { break }
+        let id = s.list[i].id
+        let up = s.lift == id
+        pic(s, mut v, "p$i", "i32/${id}", 16.0, if up { s.lift_y - 16.0 } else { y + 4.0 }, 32.0, 32.0, 9.0)
+        let _ = hit_with(mut v, "b$i", 12.0, y, 40.0, 40.0, ui.Style { hover_bg: tint(t.hover, 0.45), radius: 10.0 }, .Open { id: id.clone() }) { mut v => lifting(mut v, id, y) }
+        let on = live(s, id)
+        if on > 0 && !up {
+            fill(mut v, "q$i", 40.0, y + 28.0, 12.0, 12.0, t.bg, 6.0)
+            fill(mut v, "r$i", 42.0, y + 30.0, 8.0, 8.0, if on == 2 { t.green } else { t.accent }, 4.0)
+        }
+        if s.page == 5 && s.cur == id { mark = y + 10.0 }
+        y += 46.0
+    }
+    if s.lift != "" { fill(mut v, "gap", 14.0, 262.0 + slot_of(s, 262.0, 46.0).to_f32() * 46.0 - 4.0, 36.0, 2.0, t.accent, 1.0) }
+    nav(mut v, t, "plus", y - 0.5, .Plus, false, tell("new", []))
+    nav(mut v, t, "set", h - 106.0, .Settings, s.page == 4, .Go(4))
+    if s.page == 4 { mark = h - 95.0 }
+    let _ = hit(mut v, "face", 12.0, h - 52.0, 40.0, 40.0, ui.Style { hover_bg: col(t.hover), radius: 10.0 }, .Section(4))
+    face(s, mut v, "fi", 32.0, h - 32.0, 30.2)
+    // полоска переезжает к открытому разделу
+    let my = v.spring("mark", if mark > 0.0 { mark } else { 67.0 }, ui.motion.SNAP)
+    let ma = ease(mut v, "mark_on", mark > 0.0, HOV)
+    if ma > 0.01 { box(mut v, "mark", 0.0, my, 3.0, 20.0, ui.Style { bg: tint(t.accent, ma), radii: .Some(ui.CornerRadii { tr: 2.0, br: 2.0 }) }) }
+}
+
+/// Кнопку сборки можно тащить вверх и вниз (простое нажатие тогда приходит отсюда же); правая кнопка открывает меню.
+priv fn lifting(mut v: ui.View<Msg>, id: str, y: f32) {
+    v.on_drag { ev =>
+        let far = std.f32.abs(ev.y - ev.start_y) > 6.0
+        match ev.kind {
+            .Move => if far { .Some(Msg.Lift { id: id.clone(), y: y + ev.y, end: false }) } else { .None }
+            .End => if far { .Some(Msg.Lift { id: id.clone(), y: y + ev.y, end: true }) } else { .Some(Msg.Open { id: id.clone() }) }
+            .Cancel => .Some(Msg.Lift { id: "", y: 0.0, end: true })
+            _ => .None
+        }
+    }
+    mouse(mut v, .Nothing, pop("side", id))
+}
+/// Между какими кнопками отпустят ту, что тащат.
+pub fn slot_of(s: State, y0: f32, step: f32) -> u64 { std.num.min(std.f32.max(std.f32.round((s.lift_y - y0) / step), 0.0).to_u64(), s.side.len()) }
+
+/// Просьба открыть меню движка: `m` — какое, `id` — для чего.
+pub fn pop(m: str, id: str) -> Msg { .Pop { line: cmd("menu", [("m", m.clone()), ("id", id.clone())]), x: 0.0, y: 0.0 } }
+
+priv fn nav(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, y: f32, ic: Ic, on: bool, move msg: Msg) {
+    let a = ease(mut v, "${key}a", on, ui.motion.SNAP)
+    let k = hov(mut v, key)
+    let _ = hit(mut v, key, 11.0, y, 42.0, 42.0, ui.Style { bg: tint(t.hover, std.f32.max(a, k)), radius: 10.0 }, move msg)
+    icon_at(mut v, "${key}i", ic, 32.0, y + 21.0, 21.0, mix(mix(t.dim, t.text, k), mix(t.accent, t.text, 0.15), a))
+}
+
+/// Строка широкой панели. Возвращает середину по высоте.
+priv fn wide_row(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, key: str, y: f32, h: f32, ic: Option<Ic>, text: str, on: bool, move msg: Msg) -> f32 {
+    let a = ease(mut v, "${key}a", on, ui.motion.SNAP)
+    let k = hov(mut v, key)
+    let _ = hit(mut v, key, 10.0, y, 204.0, h, ui.Style { bg: tint(t.hover, std.f32.max(k * 0.6, a * 0.9)), radius: 8.0 }, move msg)
+    let cy = y + h / 2.0
+    if a > 0.01 { box(mut v, "${key}m", 10.0, cy - 9.0 * a, 3.0, 18.0 * a, ui.Style { bg: col(t.accent), radius: 2.0 }) }
+    let c = mix(mix(t.dim, t.text, k), t.text, a)
+    if ic is .Some(i) { icon_at(mut v, "${key}i", i, 32.0, cy, 19.0, mix(c, mix(t.accent, t.text, 0.15), a)) }
+    let f = if on { SEMI } else { MEDIUM }
+    let cut = fit(mut v, text, 14.0, f, 150.0)
+    mid(mut v, "${key}t", 52.0, cy, cut, c, 14.0, f)
+    cy
+}
+
+priv fn wide(s: State, mut v: ui.View<Msg>, h: f32) {
+    let t = pal(s, v)
+    if img(s, "logo24") is .Some(id) { at(mut v, "logo", 17.0, 16.0) { mut v => v.image("p", ui.Size { w: 22.0, h: 28.0 }, id) } }
+    mid(mut v, "name", 48.0, 31.0, "TrollLauncher", t.text, 16.0, BOLD)
+    let _ = hit(mut v, "home", 18.0, 16.0, 188.0, 30.0, ui.Style {}, .Go(0))
+    let row = std.f32.max(36.0 * v.look.dense, 30.0)
+    let y: f32 = 62.0
+    for i in 0..4u64 { let _ = wide_row(mut v, t, "n$i", y, row, .Some(NAV_ICONS[i]), NAV_NAMES[i], nav_on(s, i), .Go(i)); y += row + 2.0 }
+    y += 14.0
+    mid(mut v, "sb", 16.0, y + 7.0, "СБОРКИ", t.faint, 11.0, SEMI)
+    y += 11.0 * lh(v, SEMI) + 4.0
+    for i in s.side {
+        if y + row * 2.0 > h - 100.0 { break }
+        let id = s.list[i].id
+        let cy = wide_row(mut v, t, "b$i", y, row, .None, s.list[i].name, s.page == 5 && s.cur == id, .Open { id: id.clone() })
+        pic(s, mut v, "p$i", "i24/${id}", 20.0, if s.lift == id { s.lift_y - 12.0 } else { cy - 12.0 }, 24.0, 24.0, 6.0)
+        let on = live(s, id)
+        if on > 0 { fill(mut v, "r$i", 198.0, cy - 4.0, 8.0, 8.0, if on == 2 { t.green } else { t.accent }, 4.0) }
+        // зона поверх строки: нажатие, перетаскивание и правая кнопка
+        let _ = hit_with(mut v, "z$i", 10.0, y, 204.0, row, ui.Style { hover_bg: tint(t.hover, 0.5), radius: 8.0 }, .Open { id: id.clone() }) { mut v => lifting(mut v, id, y) }
+        y += row + 2.0
+    }
+    if s.lift != "" { fill(mut v, "gap", 16.0, 76.0 + 4.0 * (row + 2.0) + 11.0 * lh(v, SEMI) + 4.0 + slot_of(s, 76.0 + 4.0 * (row + 2.0) + 11.0 * lh(v, SEMI) + 4.0, row + 2.0).to_f32() * (row + 2.0) - 2.0, 192.0, 2.0, t.accent, 1.0) }
+    let _ = wide_row(mut v, t, "plus", y, row, .Some(.Plus), "Создать сборку", false, tell("new", []))
+    let _ = wide_row(mut v, t, "set", h - 12.0 - row * 2.0, row, .Some(.Settings), "Настройки", s.page == 4, .Go(4))
+    let cy = wide_row(mut v, t, "acc", h - 10.0 - row, row, .None, "", false, .Section(4))
+    face(s, mut v, "face", 32.0, cy, 24.0)
+    let nick = fit(mut v, if s.nick == "" { "Войти" } else { s.nick }, 13.5, SEMI, 150.0)
+    mid(mut v, "nick", 52.0, cy - 7.0, nick, t.text, 13.5, SEMI)
+    mid(mut v, "kind", 52.0, cy + 8.0, if s.nick_kind == "" { "без аккаунта" } else { s.nick_kind }, t.dim, 11.5, REGULAR)
+}
+
+/// Место, за которое окно таскают.
+priv fn handle(mut v: ui.View<Msg>, x: f32, w: f32, h: f32) {
+    let none = v.style(ui.Style {})
+    at(mut v, "grab", x, 0.0) { mut v =>
+        v.stack("g", ui.Box { w: .Fixed(w), h: .Fixed(h), style: none }) { mut v => v.on_drag { ev => if ev.kind is .Start { .Some(Msg.Win(0)) } else { .None } } }
+    }
+}
+
+/// Свернуть, развернуть, закрыть; `right` — отступ от правого края окна.
+priv fn window_buttons(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, right: f32, cy: f32) {
+    for i in 0..3u64 {
+        let x = right - 34.0 - i.to_f32() * 36.0
+        let k = hit(mut v, "w$i", x, cy - 15.0, 34.0, 30.0, ui.Style { hover_bg: col(if i == 0 { t.danger } else { t.hover }), radius: 7.0 }, .Win(i + 1))
+        icon_at(mut v, "wi$i", match i { 0 => Ic.Close, 1 => Ic.Max, _ => Ic.Min }, x + 17.0, cy, 15.0, mix(t.dim, if i == 0 { 0xffffff } else { t.text }, k))
+    }
+}
+
+/// Кнопка обновления, запущенная сборка и «Загрузки» — то, что в шапке справа. `x` — правый край.
+priv fn pill(s: State, mut v: ui.View<Msg>, right: f32, cy: f32) {
+    let t = pal(s, v)
+    let x = right
+    if s.update != "" {
+        x -= button_r(mut v, t, "upd", x, cy - 16.0, 32.0, s.update, .Some(.Refresh), .Primary, tell("update", [])) + 8.0
+    }
+    let a = ease(mut v, "pill~", s.runs.len() > 0, ui.motion.SNAP)
+    if a <= 0.01 || s.runs.len() == 0 { return }
+    let r = s.runs[0]
+    let i = at_id(s, r.id)
+    if i >= s.list.len() { return }
+    let name = fit(mut v, s.list[i].name, 13.0, MEDIUM, 160.0)
+    let more = if s.runs.len() > 1 { "  +${s.runs.len() - 1}" } else { "" }
+    let label = if r.up { "${name} · ${trolllauncher_blood.core.clock(if s.now > r.since { s.now - r.since } else { 0 })}$more" } else { "${name} · запуск…$more" }
+    let pw = width(mut v, label, 13.0, MEDIUM) + 26.0 + (if r.up { 38.0 } else { 14.0 })
+    veil(mut v, "pill", x - pw + 16.0 * (1.0 - a), cy - 16.0, a) { mut v =>
+        let _ = hit(mut v, "bg", 0.0, 0.0, pw, 32.0, ui.Style { bg: col(t.panel), hover_bg: col(t.raised), border: col(t.border), border_w: 1.0, radius: 9.0 }, .Open { id: r.id.clone() })
+        if r.up { fill(mut v, "d", 10.0, 12.0, 8.0, 8.0, t.green, 4.0) } else { spinner(mut v, "sp", 14.0, 16.0, 5.0, t.hover, t.accent, s.motion) }
+        mid(mut v, "t", 26.0, 16.0, label, t.text, 13.0, MEDIUM)
+        if r.up {
+            let k = hov(mut v, "s")
+            let _ = hit(mut v, "s", pw - 30.0, 4.0, 24.0, 24.0, ui.Style { bg: col(mix(t.panel, t.danger, 0.15 + 0.85 * k)), radius: 6.0 }, tell("stop", [("id", r.id.clone())]))
+            icon_at(mut v, "i", .Stop, pw - 18.0, 16.0, 12.0, mix(lighten(t.danger, 0.5), 0xffffff, k))
+        }
+    }
+}
+/// Значок загрузок с числом.
+priv fn loads_button(s: State, mut v: ui.View<Msg>, cx: f32, cy: f32) {
+    let t = pal(s, v)
+    icon_button(mut v, t, "dl", cx, cy, 32.0, .Download, true, .Do { line: cmd_with("dl", [], [("on", "true")]) })
+    if s.badge > 0 {
+        let n = "${s.badge}"
+        let w = std.f32.max(width(mut v, n, 10.5, BOLD) + 8.0, 16.0)
+        fill(mut v, "dlb", cx + 13.0 - w / 2.0, cy - 17.0, w, 16.0, t.accent, 8.0)
+        mid(mut v, "dln", cx + 13.0 - w / 2.0 + 4.0 + (w - 8.0 - width(mut v, n, 10.5, BOLD)) / 2.0, cy - 9.0, n, on_color(t.accent), 10.5, BOLD)
+    }
+}
+/// Крутящаяся дуга; кадры даёт таймер «spin» в `run`.
+priv fn spinner(mut v: ui.View<Msg>, key: str, cx: f32, cy: f32, r: f32, back: u32, rgb: u32, live: bool) {
+    let n = r * 2.0 + 4.0
+    at(mut v, key, cx - n / 2.0, cy - n / 2.0) { mut v =>
+        v.canvas("c", ui.Size { w: n, h: n }) { mut c, time =>
+            let a = if live { time.cycle_ns(1_050_000_000) * 6.2832 } else { 0.0 }
+            let mid = ui.canvas.Pt.new(n / 2.0, n / 2.0)
+            c.arc(mid, r + 0.8, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.from_rgb(back, 1.0) })
+            c.arc(mid, r + 0.8, a, a + 1.9, ui.canvas.StrokeStyle { width: 1.8, ink: ui.Color.from_rgb(rgb, 1.0), caps: 1u32 })
+        }
+    }
+}
+
+priv fn topbar(s: State, mut v: ui.View<Msg>, x0: f32, w: f32) {
+    let t = pal(s, v)
+    handle(mut v, x0, w - x0, 52.0)
+    icon_button(mut v, t, "back", x0 + 21.0, 26.0, 30.0, .Back, s.back.len() > 0, .Back)
+    icon_button(mut v, t, "fwd", x0 + 53.0, 26.0, 30.0, .Forward, s.fwd.len() > 0, .Fwd)
+    let k = pulse(mut v, "crumb", s.page_n, ui.motion.GLIDE)
+    let x = x0 + 80.0
+    veil(mut v, "crumbs", x, 0.0, 1.0 - k) { mut v =>
+        let cur = at_id(s, s.cur)
+        if s.page == 5 && cur < s.list.len() {
+            let bw = width(mut v, "Библиотека", 13.5, MEDIUM)
+            let o = hit(mut v, "th", 0.0, 12.0, bw, 28.0, ui.Style {}, .Go(1))
+            mid(mut v, "t0", 0.0, 26.0, "Библиотека", mix(t.dim, t.text, o), 13.5, MEDIUM)
+            mid(mut v, "t1", bw + 9.5, 26.0, "›", t.faint, 13.5, REGULAR)
+            mid(mut v, "t2", bw + 24.0, 26.0, s.list[cur].name, t.text, 13.5, MEDIUM)
+        } else { mid(mut v, "t2", 0.0, 26.0, match s.page { 0 => "Главная", 1 => "Библиотека", 2 => if s.b_src == 1 { "Обзор CurseForge" } else { "Обзор Modrinth" }, 3 => "Скины", _ => "Настройки" }, t.text, 13.5, MEDIUM) }
+    }
+    window_buttons(mut v, t, w - 6.0, 26.0)
+    loads_button(s, mut v, w - 140.0, 26.0)
+    pill(s, mut v, w - 164.0, 26.0)
+}
+
+/// Меню строкой сверху, как в Prism Launcher.
+priv fn topnav(s: State, mut v: ui.View<Msg>, w: f32) {
+    let t = pal(s, v)
+    handle(mut v, 0.0, w, 52.0)
+    fill(mut v, "line", 0.0, 51.0, w, 1.0, mix(t.bg, t.border, 0.6), 0.0)
+    if img(s, "logo24") is .Some(id) { at(mut v, "logo", 13.0, 12.0) { mut v => v.image("p", ui.Size { w: 22.0, h: 28.0 }, id) } }
+    icon_button(mut v, t, "back", 60.0, 26.0, 28.0, .Back, s.back.len() > 0, .Back)
+    icon_button(mut v, t, "fwd", 90.0, 26.0, 28.0, .Forward, s.fwd.len() > 0, .Fwd)
+    fill(mut v, "div", 114.0, 15.0, 1.0, 22.0, t.border, 0.0)
+    let labels = w > 1050.0
+    let x: f32 = 122.0
+    for i in 0..6u64 {
+        let on = if i < 4 { nav_on(s, i) } else { i == 5 && s.page == 4 }
+        let name = if i < 4 { NAV_NAMES[i].clone() } else if i == 4 { "Создать" } else { "Настройки" }
+        let ic = if i < 4 { NAV_ICONS[i] } else if i == 4 { Ic.Plus } else { Ic.Settings }
+        let bw = 36.0 + if labels { width(mut v, name, 13.5, MEDIUM) + 8.0 } else { 0.0 }
+        let a = ease(mut v, "a$i", on, ui.motion.SNAP)
+        let k = hov(mut v, "b$i")
+        let _ = hit(mut v, "b$i", x, 9.0, bw, 34.0, ui.Style { bg: tint(t.hover, std.f32.max(k * 0.7, a * 0.8)), radius: 7.0 }, if i < 4 { Msg.Go(i) } else if i == 4 { tell("new", []) } else { .Go(4) })
+        if a > 0.01 { let lw = (bw - 12.0) * a; fill(mut v, "u$i", x + (bw - lw) / 2.0, 41.0, lw, 2.0, t.accent, 1.0) }
+        let c = mix(mix(t.dim, t.text, k), t.text, a)
+        icon_at(mut v, "i$i", ic, x + 18.0, 26.0, 17.0, mix(c, mix(t.accent, t.text, 0.15), a))
+        if labels { mid(mut v, "t$i", x + 33.0, 26.0, name, c, 13.5, MEDIUM) }
+        x += bw + 2.0
+    }
+    window_buttons(mut v, t, w - 6.0, 26.0)
+    let _ = hit(mut v, "acc", w - 156.0, 9.0, 34.0, 34.0, ui.Style { hover_bg: col(t.hover), radius: 7.0 }, .Section(4))
+    face(s, mut v, "face", w - 139.0, 26.0, 24.0)
+    loads_button(s, mut v, w - 180.0, 26.0)
+    pill(s, mut v, w - 204.0, 26.0)
+}
+
+/// Док снизу: значки подрастают под мышью.
+priv fn dock(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let t = pal(s, v)
+    let room = std.num.clamp<f32>((w - 600.0) / 52.0, 0.0, 8.0).to_u64()
+    let n = std.num.min(room, s.side.len())
+    let total = 48.0 * (7 + n).to_f32() + 14.0 * (if n > 0 { 2.0 } else { 1.0 }) + 20.0
+    let left = std.f32.round((w - total) / 2.0)
+    let top_y = h - 74.0
+    box(mut v, "pill", left, top_y, total, 60.0, ui.Style { bg: col(t.panel), border: col(t.border), border_w: 1.0, radius: 20.0 })
+    let x = left + 10.0
+    for i in 0..7 + n {
+        if (i == 4 && n > 0) || i == 5 + n { fill(mut v, "sep$i", x + 7.0, top_y + 16.0, 1.0, 28.0, t.border, 0.0); x += 14.0 }
+        let inst = i >= 4 && i < 4 + n
+        let k = hov(mut v, "d$i")
+        let grow = 1.0 + 0.14 * k
+        let size = 40.0 * grow
+        let (cx, cy) = (x + 24.0, top_y + 30.0 - 3.0 * k)
+        let on = if i < 4 { nav_on(s, i) } else if inst { s.page == 5 && s.cur == s.list[s.side[i - 4]].id } else { i == 5 + n && s.page == 4 }
+        let msg: Msg = if i < 4 { Msg.Go(i) } else if inst { Msg.Open { id: s.list[s.side[i - 4]].id.clone() } } else if i == 4 + n { tell("new", []) } else if i == 5 + n { Msg.Go(4) } else { Msg.Section(4) }
+        let _ = hit_with(mut v, "d$i", x, top_y + 6.0, 48.0, 48.0, ui.Style {}, msg) { mut v => if inst { mouse(mut v, .Nothing, pop("side", s.list[s.side[i - 4]].id)) } }
+        let a = ease(mut v, "a$i", on, ui.motion.SNAP)
+        if inst {
+            let id = s.list[s.side[i - 4]].id
+            let ps = size - 6.0
+            pic(s, mut v, "p$i", "i40/${id}", cx - ps / 2.0, cy - ps / 2.0, ps, ps, 10.0)
+            if live(s, id) > 0 { fill(mut v, "q$i", cx + 11.0, cy + 11.0, 10.0, 10.0, t.panel, 5.0); fill(mut v, "r$i", cx + 12.5, cy + 12.5, 7.0, 7.0, if live(s, id) == 2 { t.green } else { t.accent }, 3.5) }
+        } else if i == 6 + n { face(s, mut v, "face", cx, cy, 28.0 * grow) }
+        else {
+            if k > 0.01 { box(mut v, "h$i", cx - size / 2.0, cy - size / 2.0, size, size, ui.Style { bg: tint(t.hover, k * 0.7), radius: 12.0 }) }
+            let ic = if i < 4 { NAV_ICONS[i] } else if i == 4 + n { Ic.Plus } else { Ic.Settings }
+            icon_at(mut v, "i$i", ic, cx, cy, 22.0 * grow, mix(mix(t.dim, t.text, k), mix(t.accent, t.text, 0.15), a))
+        }
+        if a > 0.01 { let d = 5.0 * a; fill(mut v, "o$i", x + 24.0 - d / 2.0, top_y + 55.0 - d / 2.0, d, d, t.accent, d / 2.0) }
+        x += 48.0
+    }
+}
+
+// ───────── окно ─────────
+
+priv fn body(s: State, mut v: ui.View<Msg>, page: u64, w: f32) -> f32 {
+    match page { 0 => home(s, mut v, w), 1 => library(s, mut v, w), 2 => browse(s, mut v, w), 3 => skins(s, mut v, w), 4 => settings(s, mut v, w), _ => instance(s, mut v, w) }
+}
+/// Прокручиваемая страница; `up` — поле сверху, `k` — сколько осталось до конца появления.
+priv fn paper(s: State, mut v: ui.View<Msg>, page: u64, x: f32, y: f32, w: f32, h: f32, inner: f32, up: f32, k: f32) {
+    // отрицательных полей в Blood нет: при плотной раскладке прокрутка начинается чуть выше, под шапкой
+    let over = std.f32.min(up, 0.0)
+    let show = v.style(ui.Style { opacity: 1.0 - k, pad: ui.Insets { left: 0.0, top: up - over + 10.0 * k, right: 0.0, bottom: 0.0 } })
+    at(mut v, "page", x, y + over) { mut v =>
+        v.scroll("p$page", ui.Box { w: .Fixed(w), h: .Fixed(h - over) }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(w), h: .Hug, style: show }) { mut v =>
+                let end = body(s, mut v, page, inner)
+                box(mut v, "end", 0.0, 0.0, 1.0, end, ui.Style {})
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    v.look.round = s.round
+    v.look.dense = s.dense
+    v.look.icons = s.icons
+    v.look.line = s.line
+    v.look.pics = s.glyphs.clone()
+    v.look.edge = if s.nav == 3 { 22.0 } else { 32.0 * s.dense + 1.0 }
+    v.look.fade = pulse(mut v, "theme", s.theme_n, ui.motion.SETTLE)
+    let t = pal(s, v)
+    let w = v.width()
+    let h = v.height()
+    let n = s.nav
+    // смена меню: поля страницы плавно переезжают, само меню проявляется
+    let l = v.spring("pl", PADS[n][0], ui.motion.SETTLE)
+    let u = v.spring("pt", PADS[n][1], ui.motion.SETTLE)
+    let r = v.spring("pr", PADS[n][2], ui.motion.SETTLE)
+    let b = v.spring("pb", PADS[n][3], ui.motion.SETTLE)
+    let shell = 1.0 - pulse(mut v, "shell", s.shell_n, ui.motion.SETTLE)
+    let k = pulse(mut v, "turn", s.page_n, ui.motion.GLIDE)
+    let (cw, ch) = (w - l - r, h - u - b)
+    let root = v.style(ui.Style { bg: col(t.bg), clip_children: true })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        let radii = if n == 3 { ui.CornerRadii {} } else if n < 2 { ui.CornerRadii { tl: 14.0 } } else { ui.CornerRadii { tl: 14.0, tr: 14.0, br: 14.0, bl: 14.0 } }
+        box(mut v, "content", l, u, cw, ch, ui.Style { bg: col(t.content), border: col(t.border), border_w: if n == 3 { 0.0 } else { 1.0 }, radii: .Some(radii) })
+        let ca = ease(mut v, "cat", s.cat, ui.motion.SETTLE)
+        if ca > 0.01 && img(s, "cat") is .Some(id) {
+            // 0 — в углу, 1 — вписать, 2 — заполнить с обрезкой, 3 — растянуть
+            let kx = cw / s.cat_w
+            let ky = ch / s.cat_h
+            let q = match s.cat_fit { 0 => std.f32.min(1.0, std.f32.min(kx * 0.45, ky * 0.6)), 1 => std.f32.min(kx, ky), _ => std.f32.max(kx, ky) }
+            let (iw, ih) = if s.cat_fit == 3 { (cw, ch) } else { (s.cat_w * q, s.cat_h * q) }
+            if s.cat_fit == 2 {
+                let cut = v.style(ui.Style { clip_children: true, opacity: ca })
+                at(mut v, "cat", l, u) { mut v => v.stack("cut", ui.Box { w: .Fixed(cw), h: .Fixed(ch), style: cut }) { mut v => v.image("p", ui.Size { w: iw, h: ih }, id) } }
+            } else { veil(mut v, "cat", l + cw - iw - 1.0, u + ch - ih - 1.0 + 12.0 * (1.0 - ca), ca) { mut v => v.image("p", ui.Size { w: iw, h: ih }, id) } }
+        }
+        if n == 3 { prism(s, mut v, w, h, shell, k) }
+        else {
+            let up = 26.0 * (s.dense - 1.0)
+            paper(s, mut v, s.page, l, u, cw, ch, cw, up, k)
+            if up < 0.0 { fill(mut v, "strip", l, u + up, cw, -up, t.bg, 0.0) }
+            veil(mut v, "shell$n", 0.0, 0.0, shell) { mut v => match n {
+                0 => { sidebar(s, mut v, h); topbar(s, mut v, 64.0, w) }
+                1 => { wide(s, mut v, h); topbar(s, mut v, 224.0, w) }
+                2 => topnav(s, mut v, w)
+                _ => { topbar(s, mut v, 0.0, w); dock(s, mut v, w, h) }
+            } }
+        }
+        overlays(s, mut v, w, h)
+        toast(s, mut v, w, h)
+    }
+}
+
+priv fn toast(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let a = ease(mut v, "toast~", s.toast_ticks > 0, ui.motion.SETTLE)
+    if a <= 0.01 || s.toast == "" { return }
+    let t = pal(s, v)
+    let text = wrap(mut v, s.toast, 13.5, MEDIUM, 420.0, 3)
+    let tw: f32 = 0.0
+    for l in text { tw = std.f32.max(tw, width(mut v, l, 13.5, MEDIUM)) }
+    let th = std.f32.max(text.len().to_f32() * 16.0 + 24.0, 44.0)
+    let c = if s.toast_bad { t.danger } else { t.accent }
+    // новое сообщение поверх старого слегка подпрыгивает
+    let again = pulse(mut v, "toast_n", s.toast_n, ui.motion.SNAP)
+    veil(mut v, "toast", w - 18.0 - tw - 58.0 + 30.0 * (1.0 - a), h - 18.0 - th - 6.0 * again, a) { mut v =>
+        box(mut v, "bg", 0.0, 0.0, tw + 58.0, th, ui.Style { bg: col(t.raised), border: col(t.hover), border_w: 1.0, radius: 10.0 })
+        fill(mut v, "i", 9.0, th / 2.0 - 13.0, 26.0, 26.0, mix(t.raised, c, 0.18), 7.0)
+        icon_at(mut v, "k", if s.toast_bad { .Close } else { .Check }, 22.0, th / 2.0, 16.0, c)
+        lines(mut v, "t", 44.0, (th - text.len().to_f32() * 16.0) / 2.0, text, t.text, 13.5, MEDIUM)
+    }
+}

@@ -1,0 +1,569 @@
+/// Decode sequential baseline scans and stream 4:2:0 and 4:4:4 rows.
+namespace image.jpeg
+
+/// Sequential baseline scans without restart markers stay in one loop so the
+/// bit buffer and predictors live across blocks instead of through a per-block ABI.
+@inline(always)
+@overflow(wrap)
+priv fn ensure_bits(seg: [u8], at: u64, buf: u64, cnt: u64, need: u64) -> (u64, u64, u64) fails { image.Error } {
+    if cnt >= need { return (at, buf, cnt) }
+    let (a, b, c) = refill_left(seg, at, buf, cnt, 16)?
+    if c < need { fail image.Error.Malformed }
+    (a, b, c)
+}
+
+@cold
+@overflow(wrap)
+priv fn huff_built(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64, tbl: view Huffman, recover: bool) -> (u32, u64, u64, u64) fails { image.Error } {
+    let at = at_in; let buf = buf_in; let cnt = cnt_in
+    if cnt < 16 { let (a, b, c) = refill_left(seg, at, buf, cnt, 16)?; at = a; buf = b; cnt = c }
+    if cnt >= 16 {
+        let e = tbl.prefix[buf >> 54]
+        if (e & HUFF_SLOW) == 0 { let n = ((e >> 24) & 15).to_u64(); return (e, at, buf << n, cnt - n) }
+        if (e & HUFF_SUBTABLE) != 0 {
+            let s = tbl.secondary[((e & 0x1ffu32).to_u64() + ((buf >> 48) & 63)) & 511]
+            if s != 0 { let n = entry_consumed(s); return (s, at, buf << n, cnt - n) }
+        }
+    }
+    left_symbol(seg, at, buf, cnt, tbl, recover)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_huff_built(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64, tbl: view Huffman, recover: bool) -> (u32, u64, u64, u64) fails { image.Error } {
+    let at = at_in; let buf = buf_in; let cnt = cnt_in
+    if cnt < 16 { let (a, b, c) = fast_refill_16(seg, at, buf, cnt)?; at = a; buf = b; cnt = c }
+    if cnt >= 16 {
+        let e = tbl.prefix[buf >> 54]
+        if (e & HUFF_SLOW) == 0 { let n = ((e >> 24) & 15).to_u64(); return (e, at, buf << n, cnt - n) }
+    }
+    huff_built(seg, at, buf, cnt, tbl, recover)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dc_diff_built(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64, tbl: view Huffman, recover: bool) -> (i32, u64, u64, u64) fails { image.Error } {
+    let (e, at, buf, cnt) = fast_huff_built(seg, at_in, buf_in, cnt_in, tbl, recover)?
+    if (e & HUFF_UNPACKED) == 0 { return (entry_packed(e), at, buf, cnt) }
+    let sz = (e >> 16) & 15u32
+    if sz == 0 { return (0, at, buf, cnt) }
+    let s = sz.to_u64()
+    let (a, b, c) = ensure_bits(seg, at, buf, cnt, s)?
+    (extend((b >> (64 - s)).to_i32(), sz), a, b << s, c - s)
+}
+
+@cold
+@overflow(wrap)
+priv fn decode_ac_slow(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64,
+    ac_t: view Huffman, mut block: [i16; 256], k_in: u32) -> (u32, u64, u64, u64, bool) fails { image.Error } {
+    let at = at_in; let buf = buf_in; let cnt = cnt_in; let k = k_in
+    let p = if cnt >= 10 { ac_t.prefix[buf >> 54] } else { HUFF_SLOW }
+    let e = if (p & HUFF_SLOW) == 0 {
+        let n = ((p >> 24) & 15).to_u64(); buf = buf << n; cnt -= n; p
+    } else {
+        let (es, a, b, c) = left_symbol(seg, at, buf, cnt, ac_t, true)?
+        at = a; buf = b; cnt = c; es
+    }
+    let run = (e >> 20) & 15u32; let sz = (e >> 16) & 15u32
+    if sz == 0 {
+        if run == 15 { return (k + 16, at, buf, cnt, false) }
+        return (k, at, buf, cnt, true)
+    }
+    k += run
+    if (e & HUFF_UNPACKED) == 0 {
+        block[natural_order_wide(k)] = entry_packed(e).to_i16()
+    } else {
+        let s = sz.to_u64(); let (a, b, c) = ensure_bits(seg, at, buf, cnt, s)?
+        block[natural_order_wide(k)] = extend((b >> (64 - s)).to_i32(), sz).to_i16()
+        at = a; buf = b << s; cnt = c - s
+    }
+    (k + 1, at, buf, cnt, false)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clean_top_bits(buf: u64, cnt: u64) -> u64 {
+    // Valid for cnt in 0..=63: keeps top cnt bits and clears low 64 - cnt bits.
+    buf & ((0xffff_ffff_ffff_ffffu64 << (63u64 - cnt)) << 1u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_ac_apply(u: u64, k: u32, mut block: [i16; 256]) -> u32 {
+    let ku = k.to_u64()
+    block[NATURAL_PAD2[(ku + ((u >> 32) & 0xff)) & 255]] = (u & 0xffff).to_i16()
+    block[NATURAL_PAD2[(ku + ((u >> 40) & 0xff)) & 255]] = ((u >> 16) & 0xffff).to_i16()
+    k + ((u >> 48) & 0xff).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_ac_fast_loop(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64,
+    ac_t: view Huffman, mut block: [i16; 256], safe_k: u32,
+) -> (u32, u64, u64, u64) fails { image.Error } {
+    if seg.len() < 8u64 { return (1u32, at_in, clean_top_bits(buf_in, cnt_in), cnt_in) }
+    let safe_end = seg.len() - 8u64
+    let at = at_in; let buf = buf_in; let cnt = cnt_in; let k: u32 = 1u32
+    while k < safe_k {
+        // Branchless 64-bit refill (56..=63 valid bits) whenever fewer than 44 bits remain,
+        // enough for four 11-bit `fast_ac` lookups (4 * 11 = 44 <= 56). When the caller's
+        // fused DC refill already left `cnt >= 44`, skip the redundant load/SWAR/bswap.
+        if cnt < 44u64 {
+            if at > safe_end { break }
+            let word = std.bytes.load_u64_le(seg, at)
+            if ((~word).wrapping_sub(0x0101010101010101u64) & word & 0x8080808080808080u64) == 0u64 {
+                buf |= word.swap_bytes() >> cnt
+                at += (63u64 - cnt) >> 3u64
+                cnt |= 56u64
+            } else {
+                buf = clean_top_bits(buf, cnt)
+                let (a, b, c) = refill_left_tail(seg, at, buf, cnt, 16u64)?
+                at = a; buf = b; cnt = c
+                if cnt < 44u64 { break }
+            }
+        }
+        let i0 = buf >> 53u64; let n0 = ac_t.fast_ac_n[i0].to_u64()
+        if n0 != 0u64 {
+            buf = buf << n0; cnt -= n0
+            k = fast_ac_apply(ac_t.fast_ac[i0], k, mut block)
+            if k >= safe_k { break }
+            let i1 = buf >> 53u64; let n1 = ac_t.fast_ac_n[i1].to_u64()
+            if n1 != 0u64 {
+                buf = buf << n1; cnt -= n1
+                k = fast_ac_apply(ac_t.fast_ac[i1], k, mut block)
+                if k >= safe_k { break }
+                let i2 = buf >> 53u64; let n2 = ac_t.fast_ac_n[i2].to_u64()
+                if n2 != 0u64 {
+                    buf = buf << n2; cnt -= n2
+                    k = fast_ac_apply(ac_t.fast_ac[i2], k, mut block)
+                    if k >= safe_k { break }
+                    let i3 = buf >> 53u64; let n3 = ac_t.fast_ac_n[i3].to_u64()
+                    if n3 != 0u64 {
+                        buf = buf << n3; cnt -= n3
+                        k = fast_ac_apply(ac_t.fast_ac[i3], k, mut block)
+                        continue
+                    }
+                }
+            }
+        }
+        buf = clean_top_bits(buf, cnt)
+        let (k2, a, b, c, done) = decode_ac_slow(seg, at, buf, cnt, ac_t, mut block, k)?
+        k = k2; at = a; buf = b; cnt = c
+        if done { k = if k == 1u32 { 193u32 } else { 128u32 + k }; break }
+    }
+    (k, at, clean_top_bits(buf, cnt), cnt)
+}
+
+@inline
+@overflow(wrap)
+priv fn decode_ac_tail(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64,
+    ac_t: view Huffman, mut block: [i16; 256], k_in: u32,
+) -> (u32, u64, u64, u64) fails { image.Error } {
+    let at = at_in; let buf = buf_in; let cnt = cnt_in; let k = k_in
+    while k <= 63u32 {
+        if cnt < 16u64 {
+            let (a, b, c) = fast_refill_16(seg, at, buf, cnt)?
+            at = a; buf = b; cnt = c
+        }
+        let p = if cnt >= 10u64 { ac_t.prefix[buf >> 54u64] } else { HUFF_SLOW }
+        if (p & HUFF_SLOW) == 0u32 {
+            if (p & HUFF_UNPACKED) == 0u32 {
+                let n = (p >> 24u32).to_u64(); buf = buf << n; cnt -= n
+                k += (p >> 20u32) & 15u32; block[natural_order_wide(k)] = entry_packed(p).to_i16(); k += 1u32; continue
+            }
+            let sym = (p >> 16u32) & 0xffu32
+            if sym == 0u32 {
+                let n = ((p >> 24u32) & 15u32).to_u64(); return (k, at, buf << n, cnt - n)
+            }
+            let sz = sym & 15u32
+            if sz != 0u32 {
+                let n = ((p >> 24u32) & 15u32).to_u64(); buf = buf << n; cnt -= n
+                let s = sz.to_u64()
+                if cnt < s {
+                    let (a, b, c) = ensure_bits(seg, at, buf, cnt, s)?
+                    at = a; buf = b; cnt = c
+                }
+                k += (sym >> 4u32) & 15u32
+                block[natural_order_wide(k)] = extend((buf >> (64u64 - s)).to_i32(), sz).to_i16()
+                buf = buf << s; cnt -= s; k += 1u32; continue
+            }
+        }
+        let (k2, a, b, c, done) = decode_ac_slow(seg, at, buf, cnt, ac_t, mut block, k)?
+        k = k2; at = a; buf = b; cnt = c
+        if done { break }
+    }
+    (k, at, buf, cnt)
+}
+
+@inline
+@overflow(wrap)
+priv fn decode_comp_blocks(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64,
+    dc_t: view Huffman, ac_t: view Huffman, pred_in: i32, quant: view [i32; 64], conv: image.JpegConversion,
+    mut block: [i16; 256], dirty_in: bool, mut plane: [u8], stride: u64, bx0: u32, by0: u32, nx: u32, ny: u32,
+) -> (i32, u64, u64, u64, bool) fails { image.Error } {
+    let at = at_in; let buf = buf_in; let cnt = cnt_in; let pred = pred_in; let dirty = dirty_in
+    let z16 = std.simd.i16x16.splat(0)
+    let safe_k = ac_t.safe_k
+    for iv in 0..ny { for ih in 0..nx {
+        if dirty { for zi in 0..4u64 { std.simd.i16x16.store_slice(z16, mut block, zi * 16) } }
+        let (diff, ad, bd, cd) = dc_diff_built(seg, at, buf, cnt, dc_t, true)?
+        pred = pred.wrapping_add(diff); block[0] = pred.to_i16()
+        let (k0, af, bf, cf) = decode_ac_fast_loop(seg, ad, bd, cd, ac_t, mut block, safe_k)?
+        let k = k0; at = af; buf = bf; cnt = cf
+        if k <= 63 {
+            let (kt, a_t, b_t, c_t) = decode_ac_tail(seg, at, buf, cnt, ac_t, mut block, k)?
+            k = kt; at = a_t; buf = b_t; cnt = c_t
+        }
+        dirty = k != 1 && k != 193
+        let origin = ((by0 + iv) * 8).to_u64() * stride + ((bx0 + ih) * 8).to_u64()
+        if !dirty {
+            fill_dc8(block[0], quant[0], conv, mut plane, origin, stride)
+        } else if (block[0].to_i32() * quant[0] + 8192).to_u32() >= 16384u32 {
+            // Preserve idct8_slice's fill_dc8 shortcut for dirty all-zero-AC blocks (e.g. ZRL+EOB
+            // or quant[i]==0) whenever dc*q0 can wrap under .Pillow's i16 shift or .Scalar's <<13.
+            // block[0] is i16 and quant[0] is u16, so dc*q0 + 8192 never overflows i32.
+            idct8_slice_checked(block, 0, quant[0..64], conv, mut plane, origin, stride)
+        } else {
+            let k_after = if k >= 192 { k - 192 } else if k >= 128 { k - 128 } else { k }
+            if k_after <= 10 { idct8_slice_top(block, quant, conv, mut plane, origin, stride, k_after) }
+            else { idct8_slice_full(block, quant, conv, mut plane, origin, stride) }
+        }
+    } }
+    (pred, at, buf, cnt, dirty)
+}
+
+@overflow(wrap)
+priv fn decode_baseline_3(seg: [u8], start: u64, cols: u32, total: u64,
+    dc0: view Huffman, ac0: view Huffman, dc1: view Huffman, ac1: view Huffman, dc2: view Huffman, ac2: view Huffman,
+    q0: [i32; 64], q1: [i32; 64], q2: [i32; 64],
+    mut p0: [u8], s0: u64, h0: u32, v0: u32, mut p1: [u8], s1: u64, h1: u32, v1: u32, mut p2: [u8], s2: u64, h2: u32, v2: u32,
+    conv: image.JpegConversion) fails { image.Error } {
+    let block = [0i16; 256]; let dirty = false; let pr0: i32 = 0; let pr1: i32 = 0; let pr2: i32 = 0
+    let at = start; let buf: u64 = 0; let cnt: u64 = 0; let mx: u32 = 0; let my: u32 = 0
+    for _ in 0..total {
+        let (n0, a0, b0, c0, d0) = decode_comp_blocks(seg, at, buf, cnt, dc0, ac0, pr0, q0, conv, mut block, dirty, mut p0, s0, mx * h0, my * v0, h0, v0)?
+        let (n1, a1, b1, c1, d1) = decode_comp_blocks(seg, a0, b0, c0, dc1, ac1, pr1, q1, conv, mut block, d0, mut p1, s1, mx * h1, my * v1, h1, v1)?
+        let (n2, a2, b2, c2, d2) = decode_comp_blocks(seg, a1, b1, c1, dc2, ac2, pr2, q2, conv, mut block, d1, mut p2, s2, mx * h2, my * v2, h2, v2)?
+        pr0 = n0; pr1 = n1; pr2 = n2; at = a2; buf = b2; cnt = c2; dirty = d2
+        mx += 1; if mx == cols { mx = 0; my += 1 }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn slice_row(plane: [u8], base: u64, row: u32, stride: u64, span: u64) -> [u8] {
+    let off = base + row.to_u64() * stride
+    plane[off..off + span]
+}
+
+@derive(Copy)
+priv struct DecState {
+    at: u64,
+    buf: u64,
+    cnt: u64,
+    dirty: bool,
+}
+
+@overflow(wrap)
+priv fn decode_one_block(seg: [u8], mut st: DecState,
+    dc_t: view Huffman, ac_t: view Huffman, pred_in: i32, quant: view [i32; 64], conv: image.JpegConversion,
+    mut block: [i16; 256], mut plane: [u8], stride: u64, origin: u64,
+) -> i32 fails { image.Error } {
+    if st.dirty {
+        let z16 = std.simd.i16x16.splat(0)
+        for zi in 0..4u64 { std.simd.i16x16.store_slice(z16, mut block, zi * 16) }
+    }
+    let (diff, ad, bd, cd) = dc_diff_built(seg, st.at, st.buf, st.cnt, dc_t, true)?
+    let pred = pred_in.wrapping_add(diff); block[0] = pred.to_i16()
+    let (k0, af, bf, cf) = decode_ac_fast_loop(seg, ad, bd, cd, ac_t, mut block, ac_t.safe_k)?
+    let k = k0; let at = af; let buf = bf; let cnt = cf
+    if k <= 63 {
+        let (kt, a_t, b_t, c_t) = decode_ac_tail(seg, at, buf, cnt, ac_t, mut block, k)?
+        k = kt; at = a_t; buf = b_t; cnt = c_t
+    }
+    let dirty = k != 1 && k != 193
+    if !dirty {
+        fill_dc8(block[0], quant[0], conv, mut plane, origin, stride)
+    } else if (block[0].to_i32() * quant[0] + 8192).to_u32() >= 16384u32 {
+        idct8_slice_checked(block, 0, quant[0..64], conv, mut plane, origin, stride)
+    } else {
+        let k_after = if k >= 192 { k - 192 } else if k >= 128 { k - 128 } else { k }
+        if k_after <= 10 { idct8_slice_top(block, quant, conv, mut plane, origin, stride, k_after) }
+        else { idct8_slice_full(block, quant, conv, mut plane, origin, stride) }
+    }
+    st.at = at; st.buf = buf; st.cnt = cnt; st.dirty = dirty
+    pred
+}
+
+/// Stream a single-scan baseline 4:2:0 YCbCr image directly into `dst` one MCU row at a time,
+/// keeping the two ping-pong Y/Cb/Cr strip buffers in L2 instead of allocating full-frame planes.
+@overflow(wrap)
+pub fn decode_baseline_420_stream(
+    data: [u8], segment: Segment, meta: Metadata,
+    dc0: view Huffman, ac0: view Huffman, dc1: view Huffman, ac1: view Huffman, dc2: view Huffman, ac2: view Huffman,
+    q0: [u16; 64], q1: [u16; 64], q2: [u16; 64],
+    alloc_x0: u32, alloc_x1: u32, alloc_x2: u32,
+    conv: image.JpegConversion, mut dst: [u8],
+) fails { image.Error } {
+    let width = meta.w
+    let height = meta.h
+    if width == 0u32 || height == 0u32 { return }
+    if (height & 3u32) != 0u32 || alloc_x0 == 0u32 || alloc_x1 == 0u32 || alloc_x2 == 0u32 { fail image.Error.Malformed }
+    if segment.end > data.len() || segment.start > segment.end { fail image.Error.Malformed }
+    let wu = width.to_u64(); let hu = height.to_u64()
+    if wu > 1_000_000_000u64 || hu > 1_000_000_000u64 || wu * hu > 536_870_912u64 { fail image.Error.Malformed }
+    if wu * 4u64 * hu > dst.len() { fail image.Error.Malformed }
+    let cols = ceil_div(width, 16)
+    let mcu_rows = ceil_div(height, 16)
+    let down_w = (width + 1) / 2
+    let down_h = (height + 1) / 2
+    let y_stride = alloc_x0.to_u64() * 8
+    let cb_stride = alloc_x1.to_u64() * 8
+    let cr_stride = alloc_x2.to_u64() * 8
+    let col_u = cols.to_u64()
+    if y_stride > 67_108_864u64 || cb_stride > 67_108_864u64 || cr_stride > 67_108_864u64 { fail image.Error.Malformed }
+    if y_stride < wu || y_stride < col_u * 16u64 || cb_stride < down_w.to_u64() || cb_stride < col_u * 8u64 || cr_stride < down_w.to_u64() || cr_stride < col_u * 8u64 {
+        fail image.Error.Malformed
+    }
+    let y_band = y_stride * 16
+    let cb_band = cb_stride * 8
+    let cr_band = cr_stride * 8
+    let y_buf = Vec.filled<u8>(y_band * 2, 0)
+    let cb_buf = Vec.filled<u8>(cb_band * 2, 0)
+    let cr_buf = Vec.filled<u8>(cr_band * 2, 0)
+    let wq0 = widen_quant(q0); let wq1 = widen_quant(q1); let wq2 = widen_quant(q2)
+    let seg: [u8] = data[0..segment.end]
+    let block = [0i16; 256]
+    let st = DecState { at: segment.start, buf: 0, cnt: 0, dirty: false }
+    let pr0: i32 = 0; let pr1: i32 = 0; let pr2: i32 = 0
+    let y_span = width.to_u64()
+    let row_bytes = y_span * 4
+    let y_row8 = y_stride * 8
+    let steps = chroma_h16_steps(width, down_w, std.num.min<u64>(cb_stride, cr_stride))
+    let hbuf = Vec.filled<i16>(steps << 6u64, 0i16)
+    for my in 0..mcu_rows {
+        let cur = (my & 1).to_u64()
+        let prev = 1 - cur
+        let cy_off = cur * y_band
+        let cc_off = cur * cb_band
+        let cr_off = cur * cr_band
+        let py_off = prev * y_band
+        let pc_off = prev * cb_band
+        let pcr_off = prev * cr_band
+        if cols > 0 {
+            let p0 = y_buf.slice_mut(cy_off, cy_off + y_band)
+            let p1 = cb_buf.slice_mut(cc_off, cc_off + cb_band)
+            let p2 = cr_buf.slice_mut(cr_off, cr_off + cr_band)
+            for mx in 0..cols {
+                let bx1 = (mx * 8).to_u64()
+                let bx2 = bx1 * 2
+                pr0 = decode_one_block(seg, mut st, dc0, ac0, pr0, wq0, conv, mut block, mut p0, y_stride, bx2)?
+                pr0 = decode_one_block(seg, mut st, dc0, ac0, pr0, wq0, conv, mut block, mut p0, y_stride, bx2 + 8)?
+                pr0 = decode_one_block(seg, mut st, dc0, ac0, pr0, wq0, conv, mut block, mut p0, y_stride, y_row8 + bx2)?
+                pr0 = decode_one_block(seg, mut st, dc0, ac0, pr0, wq0, conv, mut block, mut p0, y_stride, y_row8 + bx2 + 8)?
+                pr1 = decode_one_block(seg, mut st, dc1, ac1, pr1, wq1, conv, mut block, mut p1, cb_stride, bx1)?
+                pr2 = decode_one_block(seg, mut st, dc2, ac2, pr2, wq2, conv, mut block, mut p2, cr_stride, bx1)?
+            }
+        }
+        let yv = y_buf.view_of(); let cbv = cb_buf.view_of(); let crv = cr_buf.view_of()
+        let hslice = hbuf.slice_mut(0, steps << 6)
+        if my == 0u32 && height >= 4u32 && steps > 0u64 {
+            seed_chroma_h16(
+                slice_row(cbv, cc_off, 0u32, cb_stride, cb_stride),
+                slice_row(crv, cr_off, 0u32, cr_stride, cr_stride),
+                steps, mut hslice,
+            )
+        }
+        if my > 0 {
+            let prev_yb = (my - 1) * 16 + 12
+            render_ycc_420_quad_cached(
+                slice_row(yv, py_off, 12, y_stride, y_span), slice_row(yv, py_off, 13, y_stride, y_span),
+                slice_row(yv, py_off, 14, y_stride, y_span), slice_row(yv, py_off, 15, y_stride, y_span),
+                slice_row(cbv, pc_off, 5, cb_stride, cb_stride), slice_row(cbv, pc_off, 6, cb_stride, cb_stride),
+                slice_row(cbv, pc_off, 7, cb_stride, cb_stride), slice_row(cbv, cc_off, 0, cb_stride, cb_stride),
+                slice_row(crv, pcr_off, 5, cr_stride, cr_stride), slice_row(crv, pcr_off, 6, cr_stride, cr_stride),
+                slice_row(crv, pcr_off, 7, cr_stride, cr_stride), slice_row(crv, cr_off, 0, cr_stride, cr_stride),
+                width, down_w, steps, mut hslice, mut dst, prev_yb.to_u64() * row_bytes,
+            )
+        }
+        let local_max_c = std.num.min<u32>(7, down_h - 1 - my * 8)
+        for q in 0..3u32 {
+            let ybase = my * 16 + q * 4
+            if ybase + 4 > height { break }
+            let ly = q * 4
+            let r1 = q * 2
+            let r2 = std.num.min<u32>(r1 + 1, local_max_c)
+            let r3 = std.num.min<u32>(r1 + 2, local_max_c)
+            let cb_top = if q == 0 && my > 0 { slice_row(cbv, pc_off, 7, cb_stride, cb_stride) }
+                else if q == 0 { slice_row(cbv, cc_off, 0, cb_stride, cb_stride) }
+                else { slice_row(cbv, cc_off, r1 - 1, cb_stride, cb_stride) }
+            let cr_top = if q == 0 && my > 0 { slice_row(crv, pcr_off, 7, cr_stride, cr_stride) }
+                else if q == 0 { slice_row(crv, cr_off, 0, cr_stride, cr_stride) }
+                else { slice_row(crv, cr_off, r1 - 1, cr_stride, cr_stride) }
+            render_ycc_420_quad_cached(
+                slice_row(yv, cy_off, ly, y_stride, y_span), slice_row(yv, cy_off, ly + 1, y_stride, y_span),
+                slice_row(yv, cy_off, ly + 2, y_stride, y_span), slice_row(yv, cy_off, ly + 3, y_stride, y_span),
+                cb_top, slice_row(cbv, cc_off, r1, cb_stride, cb_stride),
+                slice_row(cbv, cc_off, r2, cb_stride, cb_stride), slice_row(cbv, cc_off, r3, cb_stride, cb_stride),
+                cr_top, slice_row(crv, cr_off, r1, cr_stride, cr_stride),
+                slice_row(crv, cr_off, r2, cr_stride, cr_stride), slice_row(crv, cr_off, r3, cr_stride, cr_stride),
+                width, down_w, steps, mut hslice, mut dst, ybase.to_u64() * row_bytes,
+            )
+        }
+    }
+    let last_yb = (mcu_rows - 1) * 16 + 12
+    if last_yb + 4 <= height {
+        let last = ((mcu_rows - 1) & 1).to_u64()
+        let ly_off = last * y_band; let lc_off = last * cb_band; let lcr_off = last * cr_band
+        let yv = y_buf.view_of(); let cbv = cb_buf.view_of(); let crv = cr_buf.view_of()
+        let hslice = hbuf.slice_mut(0, steps << 6)
+        render_ycc_420_quad_cached(
+            slice_row(yv, ly_off, 12, y_stride, y_span), slice_row(yv, ly_off, 13, y_stride, y_span),
+            slice_row(yv, ly_off, 14, y_stride, y_span), slice_row(yv, ly_off, 15, y_stride, y_span),
+            slice_row(cbv, lc_off, 5, cb_stride, cb_stride), slice_row(cbv, lc_off, 6, cb_stride, cb_stride),
+            slice_row(cbv, lc_off, 7, cb_stride, cb_stride), slice_row(cbv, lc_off, 7, cb_stride, cb_stride),
+            slice_row(crv, lcr_off, 5, cr_stride, cr_stride), slice_row(crv, lcr_off, 6, cr_stride, cr_stride),
+            slice_row(crv, lcr_off, 7, cr_stride, cr_stride), slice_row(crv, lcr_off, 7, cr_stride, cr_stride),
+            width, down_w, steps, mut hslice, mut dst, last_yb.to_u64() * row_bytes,
+        )
+    }
+}
+
+/// Shared 8-row MCU band streamer for single-scan baseline 4:2:2 (`is_422 == true`) and 4:4:4 YCbCr.
+@inline
+@overflow(wrap)
+priv fn decode_baseline_ycc8_stream(
+    data: [u8], segment: Segment, meta: Metadata,
+    dc0: view Huffman, ac0: view Huffman, dc1: view Huffman, ac1: view Huffman, dc2: view Huffman, ac2: view Huffman,
+    q0: [u16; 64], q1: [u16; 64], q2: [u16; 64],
+    alloc_x0: u32, alloc_x1: u32, alloc_x2: u32,
+    conv: image.JpegConversion, mut dst: [u8], is_422: bool,
+) fails { image.Error } {
+    let width = meta.w
+    let height = meta.h
+    if width == 0u32 || height == 0u32 { return }
+    if alloc_x0 == 0u32 || alloc_x1 == 0u32 || alloc_x2 == 0u32 { fail image.Error.Malformed }
+    if segment.end > data.len() || segment.start > segment.end { fail image.Error.Malformed }
+    let wu = width.to_u64(); let hu = height.to_u64()
+    if wu > 1_000_000_000u64 || hu > 1_000_000_000u64 || wu * hu > 536_870_912u64 { fail image.Error.Malformed }
+    let row_bytes = wu * 4u64
+    if row_bytes * hu > dst.len() { fail image.Error.Malformed }
+    let cols = ceil_div(width, if is_422 { 16u32 } else { 8u32 })
+    let mcu_rows = ceil_div(height, 8u32)
+    let down_w = if is_422 { (width + 1u32) / 2u32 } else { width }
+    let s0 = alloc_x0.to_u64() * 8u64; let s1 = alloc_x1.to_u64() * 8u64; let s2 = alloc_x2.to_u64() * 8u64
+    let col_u = cols.to_u64()
+    let luma_min = if is_422 { col_u * 16u64 } else { col_u * 8u64 }
+    let chroma_min = down_w.to_u64()
+    if s0 > 67_108_864u64 || s1 > 67_108_864u64 || s2 > 67_108_864u64 { fail image.Error.Malformed }
+    if s0 < wu || s0 < luma_min || s1 < chroma_min || s1 < col_u * 8u64 || s2 < chroma_min || s2 < col_u * 8u64 {
+        fail image.Error.Malformed
+    }
+    let y_buf = Vec.filled<u8>(s0 * 8u64, 0u8)
+    let cb_buf = Vec.filled<u8>(s1 * 8u64, 0u8)
+    let cr_buf = Vec.filled<u8>(s2 * 8u64, 0u8)
+    let wq0 = widen_quant(q0); let wq1 = widen_quant(q1); let wq2 = widen_quant(q2)
+    let seg: [u8] = data[0u64..segment.end]
+    let block = [0i16; 256]
+    let st = DecState { at: segment.start, buf: 0u64, cnt: 0u64, dirty: false }
+    let pr0: i32 = 0; let pr1: i32 = 0; let pr2: i32 = 0
+    for my in 0..mcu_rows {
+        let p0 = y_buf.slice_mut(0, s0 * 8)
+        let p1 = cb_buf.slice_mut(0, s1 * 8)
+        let p2 = cr_buf.slice_mut(0, s2 * 8)
+        if is_422 {
+            for mx in 0..cols {
+                let bx1 = (mx * 8u32).to_u64()
+                let bx2 = bx1 * 2u64
+                pr0 = decode_one_block(seg, mut st, dc0, ac0, pr0, wq0, conv, mut block, mut p0, s0, bx2)?
+                pr0 = decode_one_block(seg, mut st, dc0, ac0, pr0, wq0, conv, mut block, mut p0, s0, bx2 + 8u64)?
+                pr1 = decode_one_block(seg, mut st, dc1, ac1, pr1, wq1, conv, mut block, mut p1, s1, bx1)?
+                pr2 = decode_one_block(seg, mut st, dc2, ac2, pr2, wq2, conv, mut block, mut p2, s2, bx1)?
+            }
+        } else {
+            for mx in 0..cols {
+                let bx = (mx * 8u32).to_u64()
+                pr0 = decode_one_block(seg, mut st, dc0, ac0, pr0, wq0, conv, mut block, mut p0, s0, bx)?
+                pr1 = decode_one_block(seg, mut st, dc1, ac1, pr1, wq1, conv, mut block, mut p1, s1, bx)?
+                pr2 = decode_one_block(seg, mut st, dc2, ac2, pr2, wq2, conv, mut block, mut p2, s2, bx)?
+            }
+        }
+        let yv = y_buf.view_of(); let cbv = cb_buf.view_of(); let crv = cr_buf.view_of()
+        let base_y = my * 8u32
+        let rows_this = std.num.min<u32>(8u32, height - base_y)
+        for ry in 0..rows_this {
+            let ryu = ry.to_u64()
+            let dst_off = (base_y + ry).to_u64() * row_bytes
+            if is_422 {
+                render_ycc_422_row(yv, ryu * s0, cbv, ryu * s1, crv, ryu * s2, width, down_w, mut dst, dst_off)
+            } else {
+                render_ycc_444_row(yv, ryu * s0, cbv, ryu * s1, crv, ryu * s2, width, mut dst, dst_off)
+            }
+        }
+    }
+}
+
+/// Stream a single-scan baseline 4:2:2 YCbCr image directly into `dst` one 8-row MCU band at a time.
+@overflow(wrap)
+pub fn decode_baseline_422_stream(
+    data: [u8], segment: Segment, meta: Metadata,
+    dc0: view Huffman, ac0: view Huffman, dc1: view Huffman, ac1: view Huffman, dc2: view Huffman, ac2: view Huffman,
+    q0: [u16; 64], q1: [u16; 64], q2: [u16; 64],
+    alloc_x0: u32, alloc_x1: u32, alloc_x2: u32,
+    conv: image.JpegConversion, mut dst: [u8],
+) fails { image.Error } {
+    decode_baseline_ycc8_stream(data, segment, meta, dc0, ac0, dc1, ac1, dc2, ac2, q0, q1, q2, alloc_x0, alloc_x1, alloc_x2, conv, mut dst, true)?
+}
+
+/// Stream a single-scan baseline grayscale image directly into `dst` one 8-row block band at a time.
+@overflow(wrap)
+pub fn decode_baseline_gray_stream(
+    data: [u8], segment: Segment, meta: Metadata,
+    dc0: view Huffman, ac0: view Huffman, q0: [u16; 64], alloc_x0: u32,
+    conv: image.JpegConversion, mut dst: [u8],
+) fails { image.Error } {
+    let width = meta.w
+    let height = meta.h
+    if width == 0u32 || height == 0u32 { return }
+    if alloc_x0 == 0u32 { fail image.Error.Malformed }
+    if segment.end > data.len() || segment.start > segment.end { fail image.Error.Malformed }
+    let wu = width.to_u64(); let hu = height.to_u64()
+    if wu > 1_000_000_000u64 || hu > 1_000_000_000u64 || wu * hu > 536_870_912u64 { fail image.Error.Malformed }
+    let row_bytes = wu * 4u64
+    if row_bytes * hu > dst.len() { fail image.Error.Malformed }
+    let cols = ceil_div(width, 8u32)
+    let mcu_rows = ceil_div(height, 8u32)
+    let s0 = alloc_x0.to_u64() * 8u64
+    if s0 > 67_108_864u64 || s0 < wu || s0 < cols.to_u64() * 8u64 { fail image.Error.Malformed }
+    let y_buf = Vec.filled<u8>(s0 * 8u64, 0u8)
+    let wq0 = widen_quant(q0)
+    let seg: [u8] = data[0u64..segment.end]
+    let block = [0i16; 256]
+    let st = DecState { at: segment.start, buf: 0u64, cnt: 0u64, dirty: false }
+    let pr0: i32 = 0
+    for my in 0..mcu_rows {
+        let p0 = y_buf.slice_mut(0, s0 * 8)
+        for mx in 0..cols {
+            let bx = (mx * 8u32).to_u64()
+            pr0 = decode_one_block(seg, mut st, dc0, ac0, pr0, wq0, conv, mut block, mut p0, s0, bx)?
+        }
+        let yv = y_buf.view_of()
+        let base_y = my * 8u32
+        let rows_this = std.num.min<u32>(8u32, height - base_y)
+        for ry in 0..rows_this {
+            render_gray_row(yv, ry.to_u64() * s0, width, mut dst, (base_y + ry).to_u64() * row_bytes)
+        }
+    }
+}
+
+/// Stream a single-scan baseline 4:4:4 YCbCr image directly into `dst` one 8-row MCU band at a time.
+@overflow(wrap)
+pub fn decode_baseline_444_stream(
+    data: [u8], segment: Segment, meta: Metadata,
+    dc0: view Huffman, ac0: view Huffman, dc1: view Huffman, ac1: view Huffman, dc2: view Huffman, ac2: view Huffman,
+    q0: [u16; 64], q1: [u16; 64], q2: [u16; 64],
+    alloc_x0: u32, alloc_x1: u32, alloc_x2: u32,
+    conv: image.JpegConversion, mut dst: [u8],
+) fails { image.Error } {
+    decode_baseline_ycc8_stream(data, segment, meta, dc0, ac0, dc1, ac1, dc2, ac2, q0, q1, q2, alloc_x0, alloc_x1, alloc_x2, conv, mut dst, false)?
+}

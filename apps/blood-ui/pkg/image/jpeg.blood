@@ -1,0 +1,37 @@
+namespace image
+
+pub fn jpeg_encode(source: Image, quality: u32) -> Vec<u8> fails { Error } {
+    jpeg.encode(source, quality)?
+}
+
+/// Baseline JPEG with one chroma sample per 2×2 luma block. Like
+/// jpeg_encode, accepts quality 1–100 and ignores the alpha channel.
+pub fn jpeg_encode_420(source: Image, quality: u32) -> Vec<u8> fails { Error } {
+    jpeg.encode_420(source, quality)?
+}
+
+/// The scalar IJG range table folds samples to signed ten bits before
+/// clipping; the native packed IDCT saturates directly. The two readers
+/// also differ on whether to round the final CMYK product.
+@derive(Copy, Eq)
+pub enum JpegConversion { Scalar, Pillow }
+
+@derive(Copy)
+pub struct JpegOptions {
+    scale: u32 = 8,
+    conversion: JpegConversion = .Pillow,
+}
+
+/// Scaled JPEG, in eighths. The portable scaled ABI uses scalar IJG range
+/// limiting and truncating CMYK. Use jpeg_decode_with for Pillow rounding.
+pub fn jpeg_decode(bytes: [u8], caps: Caps, scale: u32) -> Image fails { Error } {
+    jpeg_decode_with(bytes, caps, JpegOptions { scale, conversion: .Scalar })?
+}
+
+/// Decode at 1, 2, 4 or 8 eighths. The defaults match image.decode.
+pub fn jpeg_decode_with(bytes: [u8], caps: Caps, options: JpegOptions) -> Image fails { Error } {
+    let source = image_source(bytes, caps)?
+    let header = source.header
+    let .Jpeg(frame) = move source.raster else { fail Error.Unsupported }
+    jpeg.decode_frame(bytes, header, move frame, caps, options)?
+}

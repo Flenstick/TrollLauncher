@@ -1,0 +1,667 @@
+namespace image.jpeg
+
+pub const LUMA_QUANT: [u16; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+]
+pub const CHROMA_QUANT: [u16; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99,
+    24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+]
+
+@derive(Copy)
+pub struct EncodeTable {
+    entries: [u32; 256],
+}
+
+/// Direct lookup for run in 0..16 and nonzero AC coefficient in -64..64:
+/// index is `(run << 7) | (coeff + 64)`, value is `(((code << size) | encoded) << 5) | (len + size)`
+/// (max `16 + 7 = 23` bits per entry; paired two-symbol update is at most `46 <= 56` bits).
+@derive(Copy)
+priv struct AcFastTable {
+    entries: [u32; 2048],
+}
+
+priv struct HuffEnc {
+    dc: EncodeTable,
+    ac: EncodeTable,
+    fast: AcFastTable,
+}
+
+@derive(Copy)
+priv struct BitState {
+    buffer: u64,
+    count: u32,
+    pos: u64,
+}
+
+pub struct BitWriter {
+    bytes: Vec<u8>,
+    buffer: u64,
+    count: u32,
+    /// 8-byte guard past 16384 so 8-byte stores at `pos & 0x3fff` stay in bounds without a check.
+    stage: [u8; 16392],
+    pos: u64,
+}
+
+/// Luma sampling grid. Both modes are baseline Huffman JPEG; 4:2:0 packs
+/// four luma blocks and two box-averaged chroma blocks into a 16x16 MCU.
+@derive(Copy, Eq)
+priv enum Subsampling { Y444, Y420 }
+
+/// Scale a quantization table for a JPEG quality factor, clamped to 1..=100.
+pub fn scaled_quant(base: [u16; 64], quality: u32) -> [u16; 64] {
+    let q = std.num.clamp<u32>(quality, 1u32, 100u32)
+    let scale = if q < 50 { 5000 / q } else { 200 - q * 2 }
+    let out = [0u16; 64]
+    for i in 0..64 {
+        let value = (base[i].to_u32() * scale + 50) / 100
+        out[i] = (if value < 1 { 1 } else if value > 255 { 255 } else { value }).to_u16()
+    }
+    out
+}
+
+@inline(always)
+priv fn rgb_ycc_direct(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let rf = r.to_u32().to_f32()
+    let gf = g.to_u32().to_f32()
+    let bf = b.to_u32().to_f32()
+    let y = (76.245f32 / 255.0f32) * rf + (149.685f32 / 255.0f32) * gf + (29.07f32 / 255.0f32) * bf
+    let cb = (-43.0185f32 / 255.0f32) * rf + (-84.4815f32 / 255.0f32) * gf + (127.5f32 / 255.0f32) * bf + 128.0f32
+    let cr = (127.5f32 / 255.0f32) * rf + (-106.7685f32 / 255.0f32) * gf + (-20.7315f32 / 255.0f32) * bf + 128.0f32
+    (y.to_u8(), cb.to_u8(), cr.to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u8_lanes_to_f32(v: simd<i32, 8>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        a[4].to_f32(), a[5].to_f32(), a[6].to_f32(), a[7].to_f32(),
+    ])
+}
+
+/// Truncate non-negative `f32x8` in `[0.0, 255.0]` toward zero and center by -128.
+@inline(always)
+@overflow(wrap)
+priv fn f32_lanes_to_centered(v: simd<f32, 8>) -> simd<i32, 8> {
+    let magic = std.simd.f32x8.splat(8388608.0f32); let sum = v + magic; let buf = [0u8; 32]
+    std.simd.f32x8.store(sum, mut buf, 0)
+    std.simd.i32x8.load(buf, 0) - lanes8(0x4b00_0080) - std.simd.i32x8.select((sum - magic) > v, lanes8(1), lanes8(0))
+}
+
+/// Interior 8x8 4:4:4 tile in f32x8; exact IEEE-754 match to `rgb_ycc_direct`.
+@inline(always)
+@overflow(wrap)
+priv fn tile_444_interior(pixels: [u8], stride: u64, base: u64, mut y_block: [i32; 64], mut cb_block: [i32; 64], mut cr_block: [i32; 64]) {
+    if stride > 1_000_000_000u64 { return }
+    let span = stride * 7u64 + 32u64
+    if span > pixels.len() || base > pixels.len() - span { return }
+    let ps: [u8] = pixels[base..base + span]
+    let yr = std.simd.f32x8.splat(76.245f32 / 255.0f32); let yg = std.simd.f32x8.splat(149.685f32 / 255.0f32); let yb = std.simd.f32x8.splat(29.07f32 / 255.0f32)
+    let cbr = std.simd.f32x8.splat(-43.0185f32 / 255.0f32); let cbg = std.simd.f32x8.splat(-84.4815f32 / 255.0f32); let half = std.simd.f32x8.splat(127.5f32 / 255.0f32)
+    let crg = std.simd.f32x8.splat(-106.7685f32 / 255.0f32); let crb = std.simd.f32x8.splat(-20.7315f32 / 255.0f32)
+    let c128 = std.simd.f32x8.splat(128.0f32); let c255 = std.simd.f32x8.splat(255.0f32); let mask = lanes8(255)
+    for y in 0..8u64 {
+        let rgba = std.simd.i32x8.load(ps, y * stride)
+        let r = u8_lanes_to_f32(rgba & mask); let g = u8_lanes_to_f32((rgba >> lanes8(8)) & mask); let b = u8_lanes_to_f32((rgba >> lanes8(16)) & mask)
+        let off = y * 8
+        std.simd.i32x8.store_slice(f32_lanes_to_centered(((yr * r) + (yg * g)) + (yb * b)), mut y_block, off)
+        std.simd.i32x8.store_slice(f32_lanes_to_centered(std.simd.f32x8.min((((cbr * r) + (cbg * g)) + (half * b)) + c128, c255)), mut cb_block, off)
+        std.simd.i32x8.store_slice(f32_lanes_to_centered(std.simd.f32x8.min((((half * r) + (crg * g)) + (crb * b)) + c128, c255)), mut cr_block, off)
+    }
+}
+
+/// Convert one MCU directly from RGBA. The last tile replicates edge pixels.
+@cold
+@overflow(wrap)
+priv fn tile_at(source: view image.Image, bx: u32, by: u32, mut y_block: [i32; 64], mut cb_block: [i32; 64], mut cr_block: [i32; 64]) {
+    let width = source.w.to_u64()
+    let last_x = source.w - 1
+    let last_y = source.h - 1
+    for y in 0..8u32 {
+        let sy = if by + y > last_y { last_y } else { by + y }
+        for x in 0..8u32 {
+            let sx = if bx + x > last_x { last_x } else { bx + x }
+            let at = (sy.to_u64() * width + sx.to_u64()) * 4
+            let (yy, cb, cr) = rgb_ycc_direct(source.pixels[at], source.pixels[at + 1], source.pixels[at + 2])
+            let slot = y * 8 + x
+            y_block[slot] = yy.to_i32() - 128
+            cb_block[slot] = cb.to_i32() - 128
+            cr_block[slot] = cr.to_i32() - 128
+        }
+    }
+}
+
+/// Eight RGBA pixels, extending the last column only on the right edge.
+@inline
+priv fn rgb8_load(source: view image.Image, x: u32, y: u32) -> simd<i32, 8> {
+    let start = y.to_u64() * source.w.to_u64() * 4
+    if x + 8 <= source.w { return std.simd.i32x8.load(source.pixels, start + x.to_u64() * 4) }
+    let rgba = [0i32; 8]
+    for i in 0..8u32 {
+        let sx = std.num.min<u32>(x + i, source.w - 1)
+        rgba[i] = std.bytes.load_u32_le(source.pixels, start + sx.to_u64() * 4).to_i32()
+    }
+    std.simd.i32x8.from_array(rgba)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rgba8_to_ycc_420(rgba: simd<i32, 8>) -> (simd<i16, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let r = rgba & lanes8(255)
+    let g = (rgba >> lanes8(8)) & lanes8(255)
+    let b = (rgba >> lanes8(16)) & lanes8(255)
+    let dr = r - b
+    let dg = g - b
+    let yy = dr * lanes8(19595) + dg * lanes8(5702) + (dg << lanes8(15)) + (b << lanes8(16))
+    let y16 = narrow_i32x8(((yy + lanes8(32768)) >> lanes8(16)) - lanes8(128))
+    let cb = (dr * lanes8(-11059) + dg * lanes8(-21709) + lanes8(32767)) >> lanes8(16)
+    let cr = ((dr << lanes8(15)) - dg * lanes8(27439) + lanes8(32767)) >> lanes8(16)
+    (y16, cb, cr)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn havg4_store_i16(s: simd<i32, 8>, mut dst: [i16; 64], at: u64) {
+    let u = s.to_array()
+    dst[at] = ((u[0] + u[1] + 1) >> 2).to_i16()
+    dst[at + 1] = ((u[2] + u[3] + 2) >> 2).to_i16()
+    dst[at + 2] = ((u[4] + u[5] + 1) >> 2).to_i16()
+    dst[at + 3] = ((u[6] + u[7] + 2) >> 2).to_i16()
+}
+
+/// Interior 8x8 quadrant into `i16` blocks, keeping only two rows live so YMM constants stay in registers.
+@inline(always)
+@overflow(wrap)
+priv fn tile_420_quad(pixels: [u8], stride: u64, base: u64, offset: u64,
+    mut y_block: [i16; 64], mut cb_block: [i16; 64], mut cr_block: [i16; 64]) {
+    if stride > 1_000_000_000u64 { return }
+    let span = stride * 7u64 + 32u64
+    if span > pixels.len() || base > pixels.len() - span { return }
+    let ps: [u8] = pixels[base..base + span]
+    let p: u64 = 0u64
+    let (y0, cb0, cr0) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, p)); p += stride
+    let (y1, cb1, cr1) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, p)); p += stride
+    std.simd.i16x16.store_slice(concat_i16x8(y0, y1), mut y_block, 0)
+    havg4_store_i16(cb0 + cb1, mut cb_block, offset)
+    havg4_store_i16(cr0 + cr1, mut cr_block, offset)
+
+    let (y2, cb2, cr2) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, p)); p += stride
+    let (y3, cb3, cr3) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, p)); p += stride
+    std.simd.i16x16.store_slice(concat_i16x8(y2, y3), mut y_block, 16)
+    havg4_store_i16(cb2 + cb3, mut cb_block, offset + 8)
+    havg4_store_i16(cr2 + cr3, mut cr_block, offset + 8)
+
+    let (y4, cb4, cr4) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, p)); p += stride
+    let (y5, cb5, cr5) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, p)); p += stride
+    std.simd.i16x16.store_slice(concat_i16x8(y4, y5), mut y_block, 32)
+    havg4_store_i16(cb4 + cb5, mut cb_block, offset + 16)
+    havg4_store_i16(cr4 + cr5, mut cr_block, offset + 16)
+
+    let (y6, cb6, cr6) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, p)); p += stride
+    let (y7, cb7, cr7) = rgba8_to_ycc_420(std.simd.i32x8.load(ps, p))
+    std.simd.i16x16.store_slice(concat_i16x8(y6, y7), mut y_block, 48)
+    havg4_store_i16(cb6 + cb7, mut cb_block, offset + 24)
+    havg4_store_i16(cr6 + cr7, mut cr_block, offset + 24)
+}
+
+@overflow(wrap)
+priv fn tile_420_mcu_interior(pixels: [u8], stride: u64, base: u64,
+    mut y0: [i16; 64], mut y1: [i16; 64], mut y2: [i16; 64], mut y3: [i16; 64],
+    mut cb_block: [i16; 64], mut cr_block: [i16; 64]) {
+    if stride > 1_000_000_000u64 { return }
+    let span = stride * 15 + 64
+    if span > pixels.len() || base > pixels.len() - span { return }
+    tile_420_quad(pixels, stride, base, 0, mut y0, mut cb_block, mut cr_block)
+    tile_420_quad(pixels, stride, base + 32, 4, mut y1, mut cb_block, mut cr_block)
+    tile_420_quad(pixels, stride, base + 8 * stride, 32, mut y2, mut cb_block, mut cr_block)
+    tile_420_quad(pixels, stride, base + 8 * stride + 32, 36, mut y3, mut cb_block, mut cr_block)
+}
+
+/// One luma quadrant and its 4×4 chroma cells (edge MCUs and tests).
+@cold
+@overflow(wrap)
+priv fn tile_420(source: view image.Image, bx: u32, by: u32, offset: u64,
+    mut y_block: [i16; 64], mut cb_block: [i16; 64], mut cr_block: [i16; 64]) {
+    for row in 0..4u64 {
+        let cb = lanes8(0)
+        let cr = lanes8(0)
+        for dy in 0..2u64 {
+            let y = row * 2 + dy
+            let sy = std.num.min<u32>(by + y.to_u32(), source.h - 1)
+            let (y16, cbt, crt) = rgba8_to_ycc_420(rgb8_load(source, bx, sy))
+            std.simd.i16x8.store_slice(y16, mut y_block, y * 8)
+            cb += cbt; cr += crt
+        }
+        let at = offset + row * 8
+        let u = std.simd.i32x8.to_array(cb)
+        let v = std.simd.i32x8.to_array(cr)
+        cb_block[at] = ((u[0] + u[1] + 1) >> 2).to_i16()
+        cb_block[at + 1] = ((u[2] + u[3] + 2) >> 2).to_i16()
+        cb_block[at + 2] = ((u[4] + u[5] + 1) >> 2).to_i16()
+        cb_block[at + 3] = ((u[6] + u[7] + 2) >> 2).to_i16()
+        cr_block[at] = ((v[0] + v[1] + 1) >> 2).to_i16()
+        cr_block[at + 1] = ((v[2] + v[3] + 2) >> 2).to_i16()
+        cr_block[at + 2] = ((v[4] + v[5] + 1) >> 2).to_i16()
+        cr_block[at + 3] = ((v[6] + v[7] + 2) >> 2).to_i16()
+    }
+}
+
+/// Pre-shift each code left by its payload bit width (`symbol & 15`) and store
+/// `len + size` in the low 5 bits. EOB (0x00), ZRL (0xf0), and DC-0 have size 0,
+/// so every default table entry (max len 16 + max size 11 = 27) fits in u32.
+priv fn encode_table_raw(counts: [u8], symbols: [u8]) -> EncodeTable {
+    let out = EncodeTable { entries: [0; 256] }
+    let code: u32 = 0
+    let index: u32 = 0
+    for len in 1..17u32 {
+        for _ in 0..counts[len] {
+            let symbol = symbols[index]
+            let size = (symbol & 15u8).to_u32()
+            out.entries[symbol] = ((code << size) << 5) | (len + size)
+            code += 1
+            index += 1
+        }
+        code <<= 1
+    }
+    out
+}
+
+/// Copy staged raw entropy bytes into `writer.bytes`, inserting `0x00` after
+/// every `0xff` byte using 32-byte SIMD scanning.
+@cold
+@overflow(wrap)
+priv fn flush_stage(mut writer: BitWriter) {
+    let pos = writer.pos
+    if pos == 0 { return }
+    let src: [u8] = writer.stage[0..pos]
+    let ff = std.simd.u8x32.splat(0xffu8)
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i + 32 <= pos {
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.load(src, i) == ff)
+        if m == 0u32 { i += 32; continue }
+        let k = i + m.trailing_zeros().to_u64()
+        writer.bytes.push_bytes(src[run_start..k + 1])
+        writer.bytes.push(0u8)
+        run_start = k + 1
+        i = k + 1
+    }
+    while i < pos {
+        if src[i] == 0xffu8 {
+            writer.bytes.push_bytes(src[run_start..i + 1])
+            writer.bytes.push(0u8)
+            run_start = i + 1
+        }
+        i += 1
+    }
+    if run_start < pos {
+        writer.bytes.push_bytes(src[run_start..pos])
+    }
+    writer.pos = 0
+}
+
+@overflow(wrap)
+priv fn ac_fast_table(ac: view EncodeTable) -> AcFastTable {
+    let out = AcFastTable { entries: [0u32; 2048] }
+    for off in 0..128u32 {
+        let coeff = off.to_i32() - 64
+        if coeff == 0 { continue }
+        let (size, encoded) = magnitude(coeff)
+        let enc5 = encoded << 5
+        for run in 0..16u32 {
+            let base = ac.entries[((run << 4) | size).to_u8()]
+            out.entries[((run << 7) | off).to_u64()] = base | enc5
+        }
+    }
+    out
+}
+
+/// Append `count` bits (1..=56, top bits of `value` zero) branchlessly into `stage`.
+/// Invariant: `cnt_in` is in `0..=7`, the top `cnt_in` bits of `buf_in` hold pending
+/// MSB-first bits, and the remaining `64 - cnt_in` bits are zero. Byte stuffing
+/// (`0xff` -> `0xff 0x00`) is deferred to `flush_stage`.
+@inline(always)
+@overflow(wrap)
+priv fn put_bits_fast(mut stage: [u8; 16392], buf_in: u64, cnt_in: u32, pos_in: u64, value: u64, count: u32) -> (u64, u32, u64) {
+    let new_cnt = cnt_in + count
+    let combined = buf_in | (value << (64u32 - new_cnt).to_u64())
+    std.bytes.store_u64_le_slice(mut stage, pos_in & 0x3fff, combined.swap_bytes())
+    let adv = (new_cnt >> 3).to_u64()
+    (combined << (adv << 3), new_cnt & 7u32, pos_in + adv)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn magnitude(value: i32) -> (u32, u32) {
+    let sign = value >> 31
+    let bits = (value ^ sign) - sign
+    let size = 32 - bits.to_u32().leading_zeros()
+    let mask = (1u32 << size) - 1
+    (size, (value + sign).to_u32() & mask)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_ac_one_slow(mut stage: [u8; 16392], buf_in: u64, cnt_in: u32, pos_in: u64,
+    run_in: u32, coeff: i32, ac: view EncodeTable) -> (u64, u32, u64) {
+    let buf = buf_in; let cnt = cnt_in; let pos = pos_in; let run = run_in
+    let zrl = ac.entries[0xf0u8]
+    while run >= 16u32 {
+        let (b1, c1, p1) = put_bits_fast(mut stage, buf, cnt, pos, (zrl >> 5).to_u64(), zrl & 31u32)
+        buf = b1; cnt = c1; pos = p1
+        run -= 16u32
+    }
+    let (size, encoded) = magnitude(coeff)
+    let ac_entry = ac.entries[((run << 4) | size).to_u8()]
+    put_bits_fast(mut stage, buf, cnt, pos, ((ac_entry >> 5) | encoded).to_u64(), ac_entry & 31u32)
+}
+
+@cold
+@overflow(wrap)
+priv fn encode_ac_slow(mut stage: [u8; 16392], mut bs: BitState, run: u32, coeff: i32, ac: view EncodeTable) {
+    let (b, c, p) = emit_ac_one_slow(mut stage, bs.buffer, bs.count, bs.pos, run, coeff, ac)
+    bs.buffer = b; bs.count = c; bs.pos = p
+}
+
+/// `packed` carries `run0[7:0] | run1[15:8] | c0[31:16] | c1[47:32]` so the cold call stays in 4 registers.
+@cold
+@overflow(wrap)
+priv fn encode_ac_pair_slow(mut stage: [u8; 16392], mut bs: BitState, packed: u64, ac: view EncodeTable) {
+    let run0 = (packed & 255u64).to_u32()
+    let run1 = ((packed >> 8u64) & 255u64).to_u32()
+    let c0 = ((packed >> 16u64).to_u16().to_i16()).to_i32()
+    let c1 = ((packed >> 32u64).to_u16().to_i16()).to_i32()
+    let (b0, c0_out, p0) = emit_ac_one_slow(mut stage, bs.buffer, bs.count, bs.pos, run0, c0, ac)
+    let (b1, c1_out, p1) = emit_ac_one_slow(mut stage, b0, c0_out, p0, run1, c1, ac)
+    bs.buffer = b1; bs.count = c1_out; bs.pos = p1
+}
+
+@overflow(wrap)
+priv fn encode_block(mut stage: [u8; 16392], mut bs: BitState,
+    active: u64, coeffs: view [i16; 256], pred: i32, enc: view HuffEnc) -> i32 {
+    let dc_val = coeffs[0].to_i32()
+    let (dc_size, dc_enc) = magnitude(dc_val - pred)
+    let dc_entry = enc.dc.entries[dc_size.to_u8()]
+    let dc_bits = ((dc_entry >> 5) | dc_enc).to_u64()
+    let dc_len = dc_entry & 31u32
+    let buf_in = bs.buffer; let cnt_in = bs.count; let pos_in = bs.pos
+    if active == 0u64 {
+        let eob = enc.ac.entries[0u8]
+        let eob_len = eob & 31u32
+        let (b, c, p) = put_bits_fast(mut stage, buf_in, cnt_in, pos_in, (dc_bits << eob_len.to_u64()) | (eob >> 5).to_u64(), dc_len + eob_len)
+        bs.buffer = b; bs.count = c; bs.pos = p
+        return dc_val
+    }
+    let (buf, cnt, pos) = put_bits_fast(mut stage, buf_in, cnt_in, pos_in, dc_bits, dc_len)
+    let remaining = active
+    let next: u32 = 1u32
+    // Pair two nonzero AC coefficients into one 64-bit reservoir update (max 23 + 23 = 46 <= 56 bits).
+    while true {
+        let r1 = remaining & remaining.wrapping_sub(1u64)
+        if r1 == 0u64 { break }
+        let k0 = remaining.trailing_zeros().to_u32()
+        let k1 = r1.trailing_zeros().to_u32()
+        remaining = r1 & r1.wrapping_sub(1u64)
+        let run0 = k0 - next
+        let run1 = k1 - k0 - 1u32
+        next = k1 + 1u32
+        let c0 = coeffs[ZIGZAG[k0 & 63u32].to_u64()].to_i32()
+        let c1 = coeffs[ZIGZAG[k1 & 63u32].to_u64()].to_i32()
+        let o0 = (c0 + 64).to_u32()
+        let o1 = (c1 + 64).to_u32()
+        if ((o0 | o1) < 128u32) && ((run0 | run1) < 16u32) {
+            let e0 = enc.fast.entries[(((run0 << 7) | o0) & 2047u32).to_u64()]
+            let e1 = enc.fast.entries[(((run1 << 7) | o1) & 2047u32).to_u64()]
+            let t0 = e0 & 31u32
+            let t1 = e1 & 31u32
+            let packed = ((e0 >> 5).to_u64() << t1.to_u64()) | (e1 >> 5).to_u64()
+            let (bp, cp, pp) = put_bits_fast(mut stage, buf, cnt, pos, packed, t0 + t1)
+            buf = bp; cnt = cp; pos = pp
+        } else {
+            bs.buffer = buf; bs.count = cnt; bs.pos = pos
+            let packed = run0.to_u64() | (run1.to_u64() << 8u64) | ((c0.to_u32() & 0xffffu32).to_u64() << 16u64) | ((c1.to_u32() & 0xffffu32).to_u64() << 32u64)
+            encode_ac_pair_slow(mut stage, mut bs, packed, enc.ac)
+            buf = bs.buffer; cnt = bs.count; pos = bs.pos
+        }
+    }
+    if remaining != 0u64 {
+        let k = remaining.trailing_zeros().to_u32()
+        let run = k - next
+        next = k + 1u32
+        let coeff = coeffs[ZIGZAG[k & 63u32].to_u64()].to_i32()
+        let c_off = (coeff + 64).to_u32()
+        if c_off < 128u32 && run < 16u32 {
+            let entry = enc.fast.entries[(((run << 7) | c_off) & 2047u32).to_u64()]
+            let bits = (entry >> 5).to_u64()
+            let len = entry & 31u32
+            if next < 64u32 {
+                let eob = enc.ac.entries[0u8]
+                let eob_len = eob & 31u32
+                let (b2, c2, p2) = put_bits_fast(mut stage, buf, cnt, pos, (bits << eob_len.to_u64()) | (eob >> 5).to_u64(), len + eob_len)
+                bs.buffer = b2; bs.count = c2; bs.pos = p2
+                return dc_val
+            }
+            let (b2, c2, p2) = put_bits_fast(mut stage, buf, cnt, pos, bits, len)
+            buf = b2; cnt = c2; pos = p2
+        } else {
+            bs.buffer = buf; bs.count = cnt; bs.pos = pos
+            encode_ac_slow(mut stage, mut bs, run, coeff, enc.ac)
+            buf = bs.buffer; cnt = bs.count; pos = bs.pos
+        }
+    }
+    if next < 64u32 {
+        let eob = enc.ac.entries[0u8]
+        let (b3, c3, p3) = put_bits_fast(mut stage, buf, cnt, pos, (eob >> 5).to_u64(), eob & 31u32)
+        buf = b3; cnt = c3; pos = p3
+    }
+    bs.buffer = buf; bs.count = cnt; bs.pos = pos
+    dc_val
+}
+
+priv fn finish_bits(mut writer: BitWriter) {
+    if writer.count > 0 {
+        if writer.pos >= 16384 { flush_stage(mut writer) }
+        let shift = 8 - writer.count
+        let byte = ((writer.buffer >> 56) | ((1u64 << shift) - 1)).to_u8()
+        writer.stage[writer.pos] = byte
+        writer.pos += 1
+        writer.buffer = 0
+        writer.count = 0
+    }
+    flush_stage(mut writer)
+}
+
+priv fn push16(mut out: Vec<u8>, value: u64) {
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+priv fn emit_dht_raw(mut out: Vec<u8>, class: u8, id: u8, counts: [u8], symbols: [u8]) {
+    push16(mut out, 0xffc4)
+    push16(mut out, 19 + symbols.len())
+    out.push((class << 4) | id)
+    for i in 1..17 { out.push(counts[i]) }
+    out.push_bytes(symbols)
+}
+
+priv fn emit_header(mut out: Vec<u8>, w: u32, h: u32, luma: [u16; 64], chroma: [u16; 64], sampling: u8) {
+    push16(mut out, 0xffd8)
+    for byte in [0xffu8, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0] { out.push(byte) }
+    for table in 0..2u32 {
+        let quant = if table == 0 { luma } else { chroma }
+        push16(mut out, 0xffdb)
+        push16(mut out, 67)
+        out.push(table.to_u8())
+        for i in 0..64u32 { out.push(quant[ZIGZAG[i]].to_u8()) }
+    }
+    push16(mut out, 0xffc0)
+    push16(mut out, 17)
+    out.push(8)
+    push16(mut out, h.to_u64())
+    push16(mut out, w.to_u64())
+    out.push(3)
+    for byte in [1u8, sampling, 0, 2, 0x11, 1, 3, 0x11, 1] { out.push(byte) }
+    emit_dht_raw(mut out, 0, 0, DEFAULT_DC_LUMA_COUNTS[0..17], DEFAULT_DC_SYMBOLS[0..12])
+    emit_dht_raw(mut out, 1, 0, DEFAULT_AC_LUMA_COUNTS[0..17], DEFAULT_AC_LUMA_SYMBOLS[0..162])
+    emit_dht_raw(mut out, 0, 1, DEFAULT_DC_CHROMA_COUNTS[0..17], DEFAULT_DC_SYMBOLS[0..12])
+    emit_dht_raw(mut out, 1, 1, DEFAULT_AC_CHROMA_COUNTS[0..17], DEFAULT_AC_CHROMA_SYMBOLS[0..162])
+    push16(mut out, 0xffda)
+    push16(mut out, 12)
+    for byte in [3u8, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0] { out.push(byte) }
+}
+
+pub fn encode(source: view image.Image, quality: u32) -> Vec<u8> fails { image.Error } {
+    encode_with(source, quality, .Y444)?
+}
+
+pub fn encode_420(source: view image.Image, quality: u32) -> Vec<u8> fails { image.Error } {
+    encode_with(source, quality, .Y420)?
+}
+
+@cold
+priv fn encode_420_edge_mcu(source: view image.Image, bx: u32, by: u32,
+    mut stage: [u8; 16392], mut bs: BitState,
+    mut preds: [i32; 3], y_quant: view Quantizer, c_quant: view Quantizer, positions: view [u64; 2048],
+    enc0: view HuffEnc, enc1: view HuffEnc) {
+    let y_block = [0i16; 64]
+    let cb_block = [0i16; 64]
+    let cr_block = [0i16; 64]
+    let ws = [0i16; 256]
+    let dc_zero = enc0.dc.entries[0u8]
+    let ac_zero = enc0.ac.entries[0u8]
+    for i in 0..4u32 {
+        let dx = (i & 1) * 8
+        let dy = (i >> 1) * 8
+        tile_420(source, bx + dx, by + dy, (dy * 4 + dx / 2).to_u64(), mut y_block, mut cb_block, mut cr_block)
+        if bx + dx >= source.w || by + dy >= source.h {
+            let (bd, cd, od) = put_bits_fast(mut stage, bs.buffer, bs.count, bs.pos, (dc_zero >> 5).to_u64(), dc_zero & 31u32)
+            let (ba, ca, oa) = put_bits_fast(mut stage, bd, cd, od, (ac_zero >> 5).to_u64(), ac_zero & 31u32)
+            bs.buffer = ba; bs.count = ca; bs.pos = oa
+        } else {
+            let active = fdct_quant_420(y_block, mut ws, y_quant, positions)
+            preds[0] = encode_block(mut stage, mut bs, active, ws, preds[0], enc0)
+        }
+    }
+    if by + 16 > source.h {
+        let filled = (source.h - by + 1) / 2 * 8
+        for j in filled..64u32 {
+            cb_block[j] = cb_block[j - 8]
+            cr_block[j] = cr_block[j - 8]
+        }
+    }
+    let acb = fdct_quant_420(cb_block, mut ws, c_quant, positions)
+    preds[1] = encode_block(mut stage, mut bs, acb, ws, preds[1], enc1)
+    let acr = fdct_quant_420(cr_block, mut ws, c_quant, positions)
+    preds[2] = encode_block(mut stage, mut bs, acr, ws, preds[2], enc1)
+}
+
+priv fn encode_420_scan(source: view image.Image,
+    mut writer: BitWriter, y_quant: view Quantizer, c_quant: view Quantizer,
+    enc0: view HuffEnc, enc1: view HuffEnc) {
+    let mcu_x = ceil_div(source.w, 16)
+    let mcu_y = ceil_div(source.h, 16)
+    let preds = [0i32; 3]
+    let y0 = [0i16; 64]; let y1 = [0i16; 64]; let y2 = [0i16; 64]; let y3 = [0i16; 64]
+    let cb_block = [0i16; 64]; let cr_block = [0i16; 64]
+    let positions = [0u64; 2048]
+    init_ac_positions(mut positions)
+    let ws = [0i16; 256]
+    let pixels = source.pixels.view_of()
+    let stride = source.w.to_u64() * 4
+    let bs = BitState { buffer: writer.buffer, count: writer.count, pos: writer.pos }
+    for my in 0..mcu_y {
+        let by = my * 16
+        let full_y = by + 16 <= source.h
+        let row_base = by.to_u64() * stride
+        for mx in 0..mcu_x {
+            if bs.pos >= 13312 { writer.pos = bs.pos; flush_stage(mut writer); bs.pos = 0 }
+            let bx = mx * 16
+            if full_y && bx + 16 <= source.w {
+                tile_420_mcu_interior(pixels, stride, row_base + bx.to_u64() * 4, mut y0, mut y1, mut y2, mut y3, mut cb_block, mut cr_block)
+                let a0 = fdct_quant_420(y0, mut ws, y_quant, positions)
+                let p0 = encode_block(mut writer.stage, mut bs, a0, ws, preds[0], enc0)
+                let a1 = fdct_quant_420(y1, mut ws, y_quant, positions)
+                let p1 = encode_block(mut writer.stage, mut bs, a1, ws, p0, enc0)
+                let a2 = fdct_quant_420(y2, mut ws, y_quant, positions)
+                let p2 = encode_block(mut writer.stage, mut bs, a2, ws, p1, enc0)
+                let a3 = fdct_quant_420(y3, mut ws, y_quant, positions)
+                preds[0] = encode_block(mut writer.stage, mut bs, a3, ws, p2, enc0)
+                let acb = fdct_quant_420(cb_block, mut ws, c_quant, positions)
+                preds[1] = encode_block(mut writer.stage, mut bs, acb, ws, preds[1], enc1)
+                let acr = fdct_quant_420(cr_block, mut ws, c_quant, positions)
+                preds[2] = encode_block(mut writer.stage, mut bs, acr, ws, preds[2], enc1)
+            } else {
+                encode_420_edge_mcu(source, bx, by, mut writer.stage, mut bs, mut preds, y_quant, c_quant, positions, enc0, enc1)
+            }
+        }
+    }
+    writer.buffer = bs.buffer; writer.count = bs.count; writer.pos = bs.pos
+}
+
+priv fn encode_444_scan(source: view image.Image,
+    mut writer: BitWriter, y_quant: view Quantizer32, c_quant: view Quantizer32,
+    enc0: view HuffEnc, enc1: view HuffEnc) {
+    let positions = [0u64; 2048]
+    init_ac_positions(mut positions)
+    let mcu_x = ceil_div(source.w, 8)
+    let mcu_y = ceil_div(source.h, 8)
+    let preds = [0i32; 3]
+    let y_block = [0i32; 64]
+    let cb_block = [0i32; 64]
+    let cr_block = [0i32; 64]
+    let ws = [0i16; 256]
+    let pixels = source.pixels.view_of(); let stride = source.w.to_u64() * 4
+    let bs = BitState { buffer: writer.buffer, count: writer.count, pos: writer.pos }
+    for my in 0..mcu_y {
+        let by = my * 8; let full_y = by + 8 <= source.h; let row_base = by.to_u64() * stride
+        for mx in 0..mcu_x {
+            if bs.pos >= 14336 { writer.pos = bs.pos; flush_stage(mut writer); bs.pos = 0 }
+            let bx = mx * 8
+            if full_y && bx + 8 <= source.w { tile_444_interior(pixels, stride, row_base + bx.to_u64() * 4, mut y_block, mut cb_block, mut cr_block) }
+            else { tile_at(source, bx, by, mut y_block, mut cb_block, mut cr_block) }
+            let a0 = fdct_quant(y_block, mut ws, y_quant, positions)
+            preds[0] = encode_block(mut writer.stage, mut bs, a0, ws, preds[0], enc0)
+            let a1 = fdct_quant(cb_block, mut ws, c_quant, positions)
+            preds[1] = encode_block(mut writer.stage, mut bs, a1, ws, preds[1], enc1)
+            let a2 = fdct_quant(cr_block, mut ws, c_quant, positions)
+            preds[2] = encode_block(mut writer.stage, mut bs, a2, ws, preds[2], enc1)
+        }
+    }
+    writer.buffer = bs.buffer; writer.count = bs.count; writer.pos = bs.pos
+}
+
+priv fn encode_with(source: view image.Image, quality: u32, subsampling: Subsampling) -> Vec<u8> fails { image.Error } {
+    if quality == 0 || quality > 100 || source.w > 65535 || source.h > 65535 { fail image.Error.Unsupported }
+    let _ = image.source_bytes(source, image.MAX_RASTER_PIXELS)?
+    let luma = scaled_quant(LUMA_QUANT, quality)
+    let chroma = scaled_quant(CHROMA_QUANT, quality)
+    let out: Vec<u8> = Vec.with_capacity_u8(source.w.to_u64() * source.h.to_u64() / 2 + 4096)
+    let sampling: u8 = if subsampling is .Y420 { 0x22u8 } else { 0x11u8 }
+    emit_header(mut out, source.w, source.h, luma, chroma, sampling)
+    let writer = BitWriter { bytes: out, buffer: 0, count: 0, stage: [0u8; 16392], pos: 0 }
+    let dc0 = encode_table_raw(DEFAULT_DC_LUMA_COUNTS[0..17], DEFAULT_DC_SYMBOLS[0..12])
+    let ac0 = encode_table_raw(DEFAULT_AC_LUMA_COUNTS[0..17], DEFAULT_AC_LUMA_SYMBOLS[0..162])
+    let dc1 = encode_table_raw(DEFAULT_DC_CHROMA_COUNTS[0..17], DEFAULT_DC_SYMBOLS[0..12])
+    let ac1 = encode_table_raw(DEFAULT_AC_CHROMA_COUNTS[0..17], DEFAULT_AC_CHROMA_SYMBOLS[0..162])
+    let enc0 = HuffEnc { dc: dc0, ac: ac0, fast: ac_fast_table(ac0) }
+    let enc1 = HuffEnc { dc: dc1, ac: ac1, fast: ac_fast_table(ac1) }
+    if subsampling == .Y420 {
+        let y_quant = quantizer(luma)
+        let c_quant = quantizer(chroma)
+        encode_420_scan(source, mut writer, y_quant, c_quant, enc0, enc1)
+    } else {
+        let y_quant = quantizer32(luma)
+        let c_quant = quantizer32(chroma)
+        encode_444_scan(source, mut writer, y_quant, c_quant, enc0, enc1)
+    }
+    finish_bits(mut writer)
+    push16(mut writer.bytes, 0xffd9)
+    writer.bytes
+}

@@ -1,0 +1,550 @@
+/// Окошки, настройки и меню, которые описывает движок: строки JSON из bridge/sheet.rs → элементы.
+namespace trolllauncher_blood.view
+
+/// Открытый выпадающий список внутри окошка.
+pub struct Drop { pub w: str = "", pub id: str = "", pub x: f32 = 0.0, pub y: f32 = 0.0, pub wd: f32 = 0.0, pub names: Vec<str> = [], pub sel: u64 = 9999 }
+
+pub fn quoted(s: str) -> str { std.json.encode<str>(s) }
+/// Команда движку: строковые поля.
+pub fn cmd(what: str, a: Vec<(str, str)>) -> str { cmd_with(what, a, []) }
+/// То же с полями, которые уже готовый JSON.
+pub fn cmd_with(what: str, a: Vec<(str, str)>, raw: Vec<(str, str)>) -> str {
+    let out = "{\"do\":${quoted(what)}"
+    for x in a { out.push(",${quoted(x.0)}:${quoted(x.1)}") }
+    for x in raw { out.push(",${quoted(x.0)}:${x.1}") }
+    out.push("}")
+    out
+}
+pub fn tell(what: str, a: Vec<(str, str)>) -> Msg { .Do { line: cmd(what, a) } }
+
+priv fn js(v: std.json.Value, key: str) -> str { trolllauncher_blood.core.text(v, key) }
+priv fn jf(v: std.json.Value, key: str) -> f32 { std.num.parse_f32(js(v, key)) ?? 0.0 }
+priv fn ju(v: std.json.Value, key: str) -> u64 { std.f32.max(jf(v, key), 0.0).to_u64() }
+priv fn jb(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(x) => match x { .Bool { value } => value, _ => false }, .None => false } }
+priv fn size_of(v: std.json.Value) -> u64 { let n: u64 = 0; while v.at_view(n) is .Some(_) { n += 1 }; n }
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { match v.get_view(key) { .Some(x) => x.to_owned(), .None => .Null } }
+priv fn str_at(v: std.json.Value, i: u64) -> str { match v.at_view(i) { .Some(x) => match x { .Str { value } => value.clone(), .Number { value } => value.text.clone(), _ => "" }, .None => "" } }
+priv fn strs(v: std.json.Value, key: str) -> Vec<str> { trolllauncher_blood.host.words(v, key) }
+
+priv fn tone(t: trolllauncher_blood.themes.Pal, c: str) -> u32 {
+    match c { "dim" => t.dim, "faint" => t.faint, "red" => lighten(t.danger, 0.3), "green" => t.green, "yellow" => t.yellow, "blue" => t.blue, "accent" => mix(t.accent, t.text, 0.25), _ => t.text }
+}
+priv fn weight(w: str) -> u8 { match w { "b" => BOLD, "s" => SEMI, "m" => MEDIUM, "mono" => MONO, _ => REGULAR } }
+pub fn ic_named(n: str) -> Option<Ic> {
+    match n {
+        "plus" => .Some(.Plus), "close" => .Some(.Close), "folder" => .Some(.Folder), "download" => .Some(.Download), "refresh" => .Some(.Refresh), "globe" => .Some(.Globe)
+        "copy" => .Some(.Copy), "check" => .Some(.Check), "play" => .Some(.Play), "stop" => .Some(.Stop), "user" => .Some(.User), "image" => .Some(.Image), "search" => .Some(.Search)
+        _ => .None
+    }
+}
+
+/// Как назвать картинку строки: размер входит в имя, потому что движок отдаёт её уже нужного размера.
+pub fn pic_name(r: std.json.Value) -> str {
+    let src = js(r, "p")
+    if src == "" { return "" }
+    if src.starts_with("face:") { return "f/${src[5..src.len()]}" }
+    match js(r, "k") { "img" => "md/${src}", "top" => "x72/${src}", "per" => "x40/${src}", _ => "x${ju(r, "w")}/${src}" }
+}
+/// Собирает картинки окошка, которых ещё нет.
+pub fn pics_in(v: std.json.Value, mut out: Vec<(str, str, u64, bool)>) {
+    let i: u64 = 0
+    while v.at_view(i) is .Some(r) {
+        i += 1
+        if r.get_view("c") is .Some(c) { pics_in(c, mut out) }
+        if r.get_view("p") is .Some(_) {
+            let k = js(r, "k")
+            let size: u64 = match k { "img" => 0, "top" => 72, "per" => 40, _ => ju(r, "w") }
+            if js(r, "p") != "" { out.push((pic_name(r), js(r, "p"), size, k == "img")) }
+        }
+    }
+}
+
+/// Строка по её номеру — нужна, чтобы открыть список.
+pub fn row_by(v: std.json.Value, id: str) -> std.json.Value {
+    let i: u64 = 0
+    while v.at_view(i) is .Some(r) {
+        i += 1
+        if js(r, "id") == id { return r.to_owned() }
+        if r.get_view("c") is .Some(c) { let x = row_by(c, id); if !(x is .Null) { return x } }
+    }
+    .Null
+}
+
+priv fn row_key(r: std.json.Value, i: u64) -> str {
+    let id = js(r, "id")
+    if id != "" { return id }
+    if r.get_view("c") is .Some(c) { if c.at_view(0) is .Some(x) { if !(x is .List { .. }) { let k = row_key(x, 0); if k != "0" { return "c:${k}" } } } }
+    "$i"
+}
+
+/// Что показано в поле: набранное здесь, пока движок не прислал своё с новым номером.
+priv fn typed(s: State, r: std.json.Value) -> str {
+    let key = "${js(r, "id")}#${js(r, "r")}"
+    match s.typed.get_view_str(key) { .Some(x) => x.to_owned(), .None => js(r, "v") }
+}
+
+priv fn slide_label(x: f32, dec: u64, suf: str) -> str {
+    let n = if dec == 0 { std.f32.round(x) } else { std.f32.round(x * 10.0) }
+    let k = n.to_u64()
+    if dec == 0 { "$k$suf" } else { "${k / 10},${k % 10}$suf" }
+}
+priv fn slide_value(s: State, r: std.json.Value) -> f32 { if s.slide_id == js(r, "id") { s.slide_v } else { jf(r, "v") } }
+
+/// Ширина и высота элемента в ряду; `w` — сколько места всего.
+priv fn measure(s: State, mut v: ui.View<Msg>, r: std.json.Value, w: f32) -> (f32, f32) {
+    match js(r, "k") {
+        "btn" => (std.f32.min(button_w(mut v, js(r, "t"), ic_named(js(r, "i")), jf(r, "h")), w), jf(r, "h"))
+        "chip" => (std.f32.min(width(mut v, js(r, "t"), 12.0, MEDIUM) + 16.0, w), 22.0)
+        "tog" => (38.0, 22.0)
+        "chk" => (std.f32.min(28.0 + width(mut v, js(r, "t"), 13.5, REGULAR), w), 26.0)
+        "seg" => (std.f32.min(seg_w(mut v, strs(r, "n")), w), 32.0)
+        "combo" => (std.f32.min(jf(r, "w"), w), 34.0)
+        "sl" => { let a = slide_label(jf(r, "b"), ju(r, "dec"), js(r, "suf")); (160.0 + width(mut v, a, 14.0, REGULAR), 28.0) }
+        "fld" => (if jf(r, "w") > 0.0 { std.f32.min(jf(r, "w"), w) } else { w }, if js(r, "how").contains("multi") { 96.0 } else { 34.0 })
+        "sw" => (24.0, 24.0)
+        "pic" => (jf(r, "w"), jf(r, "h"))
+        "p" => { let f = weight(js(r, "w")); let z = jf(r, "s"); (std.f32.min(width(mut v, js(r, "t"), z, f) + 1.0, w), std.f32.round(z * 1.22) + 1.0) }
+        "spin" => (28.0 + width(mut v, js(r, "t"), 13.0, REGULAR), 22.0)
+        _ => (w, 34.0)
+    }
+}
+
+/// Элемент ряда, левый верхний угол в начале координат.
+priv fn cell(s: State, mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, who: str, r: std.json.Value, w: f32, h: f32) {
+    let id = js(r, "id")
+    let live = r.get_view("on") is .None || jb(r, "on")
+    let ev = Msg.Ev { w: who.clone(), id: id.clone(), v: "null" }
+    match js(r, "k") {
+        "btn" => {
+            let look = match js(r, "s") { "p" => Look.Primary, "d" => Look.Danger, "g" => Look.Ghost, _ => Look.Secondary }
+            veil(mut v, "b", 0.0, 0.0, if live { 1.0 } else { 0.45 }) { mut v => let _ = button_in(mut v, t, "b", 0.0, 0.0, w, h, js(r, "t"), ic_named(js(r, "i")), look, if live { ev.clone() } else { Msg.Nothing }) }
+        }
+        "chip" => {
+            let c = js(r, "c")
+            if id == "" { let q = tone(t, c); fill(mut v, "bg", 0.0, 0.0, w, 22.0, if c == "dim" || c == "text" { t.raised } else { mix(t.panel, q, 0.15) }, 6.0) }
+            else { let _ = hit(mut v, "h", 0.0, 0.0, w, 22.0, ui.Style { bg: col(mix(t.panel, t.raised, 0.9)), hover_bg: col(t.hover), radius: 6.0 }, ev.clone()) }
+            let cut = fit(mut v, js(r, "t"), 12.0, MEDIUM, w - 14.0)
+            mid(mut v, "t", 8.0, 11.5, cut, tone(t, c), 12.0, MEDIUM)
+        }
+        "tog" => veil(mut v, "g", 0.0, 0.0, if live { 1.0 } else { 0.45 }) { mut v => toggle(mut v, t, "t", 0.0, 11.0, jb(r, "v"), if live { ev.clone() } else { Msg.Nothing }) }
+        "chk" => check(mut v, t, w, js(r, "t"), js(r, "r"), jb(r, "v"), if live { ev.clone() } else { Msg.Nothing })
+        "seg" => { let _ = segmented(mut v, t, "s", 0.0, 0.0, strs(r, "n"), ju(r, "v"), w) { i => Msg.Ev { w: who.clone(), id: id.clone(), v: "$i" } } }
+        "combo" => {
+            veil(mut v, "g", 0.0, 0.0, if live { 1.0 } else { 0.45 }) { mut v =>
+                let _ = hit_with(mut v, "h", 0.0, 2.0, w, 30.0, ui.Style { bg: col(t.raised), hover_bg: col(t.hover), radius: 8.0 }, .Nothing) { mut v => if live { mouse(mut v, .Drop { w: who.clone(), id: id.clone(), x: 0.0, y: 0.0, wd: w }, .Nothing) } }
+                let cut = fit(mut v, js(r, "t"), 14.0, REGULAR, w - 46.0)
+                mid(mut v, "t", 12.0, 17.5, cut, t.text, 14.0, REGULAR)
+                icon_at(mut v, "d", .Down, w - 19.0, 16.5, 15.0, t.text)
+            }
+        }
+        "sl" => {
+            let (a, b) = (jf(r, "a"), jf(r, "b"))
+            let x = slide_value(s, r)
+            let k = std.num.clamp<f32>((x - a) / std.f32.max(b - a, 0.001), 0.0, 1.0)
+            let bw = w - 60.0
+            let lw = w - bw
+            fill(mut v, "b", 0.0, 10.0, bw - 8.0, 8.0, t.input, 4.0)
+            fill(mut v, "f", 0.0, 10.0, k * (bw - 24.0) + 8.0, 8.0, t.accent, 4.0)
+            fill(mut v, "k", k * (bw - 24.0), 6.0, 16.0, 16.0, mix(t.hover, 0xffffff, 0.75), 8.0)
+            mid(mut v, "t", bw, 14.0, slide_label(x, ju(r, "dec"), js(r, "suf")), t.text, 14.0, REGULAR)
+            let none = v.style(ui.Style {})
+            at(mut v, "z", 0.0, 0.0) { mut v => v.stack("g", ui.Box { w: .Fixed(bw), h: .Fixed(28.0), style: none }) { mut v => v.on_drag { ev =>
+                let q = std.num.clamp<f32>((ev.x - 8.0) / (bw - 24.0), 0.0, 1.0)
+                let st = std.f32.max(jf(r, "st"), 0.001)
+                let n = std.num.clamp<f32>(std.f32.round((a + q * (b - a)) / st) * st, a, b)
+                .Some(Msg.Slide { w: who.clone(), id: id.clone(), v: n, end: ev.kind is .End })
+            } } }
+            let _ = lw
+        }
+        "fld" => entry(s, mut v, t, who, r, w, h)
+        "sw" => {
+            if jb(r, "sel") { box(mut v, "o", 0.0, 0.0, 24.0, 24.0, ui.Style { border: col(t.text), border_w: 2.0, radius: 7.0 }) }
+            let _ = hit(mut v, "h", 2.5, 2.5, 19.0, 19.0, ui.Style { bg: col(ju(r, "v").to_u32()), border: tint(t.text, 0.18), border_w: 1.0, radius: 5.0 }, ev.clone())
+        }
+        "pic" => {
+            let rad = jf(r, "rad")
+            let k = hov(mut v, "h")
+            box(mut v, "bg", 0.0, 0.0, w, h, ui.Style { bg: col(mix(t.input, t.raised, 0.4 + 0.6 * k)), border: col(mix(t.border, t.accent, k)), border_w: 1.0, radius: rad })
+            match img(s, pic_name(r)) {
+                .Some(p) => { let q: f32 = if js(r, "p").starts_with("face:") { 4.0 } else { 0.0 }; at(mut v, "p", q, q) { mut v => v.image("i", ui.Size { w: w - q * 2.0, h: h - q * 2.0 }, p) } }
+                .None => icon_at(mut v, "e", .Image, w / 2.0, h / 2.0, std.f32.min(w * 0.4, 28.0), t.faint)
+            }
+            let _ = hit(mut v, "h", 0.0, 0.0, w, h, ui.Style {}, ev.clone())
+        }
+        "p" => { let f = weight(js(r, "w")); let cut = fit(mut v, js(r, "t"), jf(r, "s"), f, w); top(mut v, "t", 0.0, 0.0, cut, tone(t, js(r, "c")), jf(r, "s"), f) }
+        "spin" => { spinner(mut v, "s", 9.0, 11.0, 6.0, t.hover, t.accent, s.motion); mid(mut v, "t", 26.0, 11.0, js(r, "t"), t.dim, 13.0, REGULAR) }
+        _ => {}
+    }
+}
+
+priv fn check(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, w: f32, name: str, right: str, on: bool, move msg: Msg) {
+    let c = ease(mut v, "c~", on, HOV)
+    let o = hit(mut v, "h", 0.0, 0.0, w, 26.0, ui.Style {}, move msg)
+    box(mut v, "b", 0.0, 4.0, 18.0, 18.0, ui.Style { bg: col(mix(mix(t.raised, t.hover, o), t.accent, c)), border: col(mix(t.hover, t.accent, c)), border_w: 1.0, radius: 5.0 })
+    if c > 0.02 { veil(mut v, "k", 2.0, 6.0, c) { mut v => icon(mut v, "i", .Check, 14.0, on_color(t.accent)) } }
+    let rw = if right == "" { 0.0 } else { width(mut v, right, 12.5, REGULAR) + 10.0 }
+    let cut = fit(mut v, name, 13.5, REGULAR, w - 27.0 - rw)
+    mid(mut v, "t", 27.0, 13.0, cut, mix(t.dim, t.text, std.f32.max(c, o)), 13.5, REGULAR)
+    if right != "" { mid(mut v, "r", w - rw + 10.0, 13.0, right, t.faint, 12.5, REGULAR) }
+}
+
+priv fn entry(s: State, mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, who: str, r: std.json.Value, w: f32, h: f32) {
+    let how = js(r, "how")
+    let id = js(r, "id")
+    let rev = js(r, "r")
+    let value = typed(s, r)
+    let secret = how.contains("secret")
+    let face = if how.contains("mono") || secret { MONO } else { REGULAR }
+    let size: f32 = if face == MONO { 13.0 } else { 14.0 }
+    let up = (34.0 - size * lh(v, face)) / 2.0 - 0.5
+    let ink_now: Option<ui.Color> = if value == "" { col(t.faint) } else if secret { .Some(ui.Color.from_rgb(t.text, 0.0)) } else { col(t.text) }
+    let st = v.style(ui.Style { bg: col(t.input), border: col(t.border), border_w: 1.0, radius: rr(v, 8.0, w, h), color: ink_now, caret_ink: col(t.text), pad: ui.Insets { left: 11.0, top: up, right: 11.0, bottom: up }, font: ui.Font.sized(size, face) })
+    v.field("f", js(r, "hint"), value, ui.FieldSpec { w: .Fixed(w), h: .Fixed(h), style: st }, { move q => Msg.Type { w: who.clone(), id: id.clone(), rev: rev.clone(), text: move q } })
+    if secret && value != "" {
+        let dots = ""
+        let n: u64 = 0
+        let max = ((w - 24.0) / (size * 0.602)).to_u64()
+        for i in 0..value.len() { if value.is_char_boundary(i) && n < max { dots.push("•"); n += 1 } }
+        mid(mut v, "d", 11.0, h / 2.0, dots, t.text, size, MONO)
+    }
+}
+
+/// Ряд с переносом. `right` — прижать вправо. Возвращает высоту.
+priv fn flow(s: State, mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, who: str, list: std.json.Value, x0: f32, y0: f32, w: f32, right: bool) -> f32 {
+    let n = size_of(list)
+    let y = y0
+    let i: u64 = 0
+    while i < n {
+        let used: f32 = 0.0
+        let tall: f32 = 0.0
+        let j = i
+        let sizes: Vec<(f32, f32)> = []
+        while j < n && list.at_view(j) is .Some(r) {
+            let q = measure(s, mut v, r, w)
+            let add = q.0 + if j > i { 8.0 } else { 0.0 }
+            if j > i && used + add > w + 0.5 { break }
+            used += add
+            tall = std.f32.max(tall, q.1)
+            sizes.push(q)
+            j += 1
+        }
+        let x = if right { x0 + w - used } else { x0 }
+        for k in i..j {
+            if list.at_view(k) is .Some(r) {
+                let q = sizes[k - i]
+                at(mut v, "f:${row_key(r, k)}", x, y + (tall - q.1) / 2.0) { mut v => v.stack("c", ui.Box { w: .Fixed(q.0), h: .Fixed(q.1) }) { mut v => cell(s, mut v, t, who, r, q.0, q.1) } }
+                x += q.0 + 8.0
+            }
+        }
+        y += tall + 8.0
+        i = j
+    }
+    std.f32.max(y - y0 - 8.0, 0.0)
+}
+
+/// Абзац описания: отрезки разного вида, перенос по словам.
+priv fn rich(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, runs: std.json.Value, w: f32) {
+    let n = size_of(runs)
+    let plain = true
+    if runs.at_view(0) is .Some(a) {
+        for i in 1..n { if runs.at_view(i) is .Some(b) { if str_at(a, 1) != str_at(b, 1) || str_at(a, 2) != str_at(b, 2) || str_at(a, 3) != str_at(b, 3) { plain = false } } }
+        if plain {
+            let all = ""
+            for i in 0..n { if runs.at_view(i) is .Some(b) { all.push(str_at(b, 0)) } }
+            let st = v.style(ink((std.num.parse_u64(str_at(a, 3)) ?? 0).to_u32(), std.num.parse_f32(str_at(a, 1)) ?? 14.0, weight(str_at(a, 2))))
+            v.text_box("t", all.trim().clone(), .Fixed(w), .Hug, st)
+            return
+        }
+    }
+    // строки из кусков: (номер отрезка, текст)
+    let rows: Vec<Vec<(u64, str)>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..n {
+        let .Some(b) = runs.at_view(i) else { continue }
+        let text = str_at(b, 0)
+        let size = std.num.parse_f32(str_at(b, 1)) ?? 14.0
+        let face = weight(str_at(b, 2))
+        let from: u64 = 0
+        let k: u64 = 0
+        while k < text.len() {
+            // слово вместе с пробелами после него
+            let end = k
+            while end < text.len() && text.byte(end) != 32u8 && text.byte(end) != 10u8 { end += 1 }
+            let nl = end < text.len() && text.byte(end) == 10u8
+            let word = text[k..end].clone()
+            let ww = if word == "" { 0.0 } else { width(mut v, word, size, face) }
+            if used > 0.0 && used + ww > w {
+                if from < k { let l = rows.len() - 1; rows[l].push((i, text[from..k].clone())) }
+                rows.push([])
+                used = 0.0
+                from = k
+            }
+            used += ww
+            if end < text.len() { end += 1; used += size * 0.27 }
+            k = end
+            if nl {
+                let l = rows.len() - 1
+                rows[l].push((i, text[from..k - 1].clone()))
+                rows.push([])
+                used = 0.0
+                from = k
+            }
+        }
+        if from < text.len() { let l = rows.len() - 1; rows[l].push((i, text[from..text.len()].clone())) }
+    }
+    v.col("c", ui.Box { w: .Fixed(w), h: .Hug, gap: 3.0 }) { mut v =>
+        for l in 0..rows.len() {
+            if rows[l].len() == 0 { continue }
+            v.row_ix(l, ui.Box { w: .Fixed(w), h: .Hug, align: .Center }) { mut v =>
+                for k in 0..rows[l].len() {
+                    let q = rows[l][k]
+                    if runs.at_view(q.0) is .Some(b) {
+                        let st = v.style(ink((std.num.parse_u64(str_at(b, 3)) ?? 0).to_u32(), std.num.parse_f32(str_at(b, 1)) ?? 14.0, weight(str_at(b, 2))))
+                        v.text("t$k", q.1, st)
+                    }
+                }
+            }
+        }
+    }
+    let _ = t
+}
+
+/// Все строки столбиком шириной `w`. Высоты считает сам набор элементов.
+pub fn sheet(s: State, mut v: ui.View<Msg>, who: str, list: std.json.Value, w: f32, gap: f32) {
+    let t = pal(s, v)
+    v.col("sheet", ui.Box { w: .Fixed(w), h: .Hug, gap }) { mut v =>
+        let i: u64 = 0
+        while list.at_view(i) is .Some(r) {
+            v.stack("r:${row_key(r, i)}:$i", ui.Box { w: .Fixed(w), h: .Hug }) { mut v => line_of(s, mut v, t, who, r, w) }
+            i += 1
+        }
+    }
+}
+
+priv fn space(mut v: ui.View<Msg>, w: f32, h: f32) { v.rect("h", ui.Box { w: .Fixed(w), h: .Fixed(h), style: ui.StyleId.none() }) }
+
+priv fn line_of(s: State, mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, who: str, r: std.json.Value, w: f32) {
+    let c = part(r, "c")
+    match js(r, "k") {
+        "p" => { let st = v.style(ink(tone(t, js(r, "c")), jf(r, "s"), weight(js(r, "w")))); v.text_box("t", js(r, "t"), .Fixed(w), .Hug, st) }
+        "gap" => space(mut v, w, jf(r, "h"))
+        "line" => { space(mut v, w, 9.0); fill(mut v, "l", 0.0, 4.0, w, 1.0, t.border, 0.0) }
+        "row" => { let h = flow(s, mut v, t, who, c, 0.0, 0.0, w, false); space(mut v, w, h) }
+        "set" => {
+            let need: f32 = 0.0
+            let i: u64 = 0
+            let tall: f32 = 0.0
+            while c.at_view(i) is .Some(x) { let q = measure(s, mut v, x, w); need += q.0 + 8.0; tall = std.f32.max(tall, q.1); i += 1 }
+            let text = wrap(mut v, js(r, "d"), 13.0, REGULAR, if need < w * 0.45 { w * 0.55 } else { w }, 9)
+            let h = std.f32.max(19.5 + text.len().to_f32() * 16.0, 32.0)
+            top(mut v, "t", 0.0, 4.0, js(r, "t"), t.text, 14.5, SEMI)
+            lines(mut v, "d", 0.0, 23.5, text, t.dim, 13.0, REGULAR)
+            let end = h + 12.0
+            if need < w * 0.45 { let _ = flow(s, mut v, t, who, c, w * 0.55, 4.0 + (h - tall) / 2.0, w * 0.45, true); end = std.f32.max(end, tall + 12.0) }
+            else { end = h + 12.0 + flow(s, mut v, t, who, c, 0.0, h + 10.0, w, false) + 10.0 }
+            fill(mut v, "l", 0.0, end, w, 1.0, t.border, 0.0)
+            space(mut v, w, end + 4.0)
+        }
+        "box" => {
+            let bg = match js(r, "bg") { "input" => t.input, "raised" => mix(t.panel, t.raised, 0.7), "accent" => mix(t.panel, t.accent, 0.10), _ => t.panel }
+            let st = v.style(ui.Style { bg: col(bg), border: col(if js(r, "bg") == "accent" { mix(t.border, t.accent, 0.5) } else { t.border }), border_w: 1.0, radius: rr(v, 10.0, w, 60.0) })
+            v.stack("b", ui.Box { w: .Fixed(w), h: .Hug, style: st, pad: ui.Insets { left: 13.0, top: 11.0, right: 13.0, bottom: 11.0 } }) { mut v => sheet(s, mut v, who, c, w - 26.0, 8.0) }
+        }
+        "md" => rich(mut v, t, part(r, "r"), w)
+        "code" => {
+            let st = v.style(ui.Style { bg: col(t.input), border: col(t.border), border_w: 1.0, radius: rr(v, 8.0, w, 60.0) })
+            let tx = v.style(ink(t.text, 12.5, MONO))
+            v.stack("b", ui.Box { w: .Fixed(w), h: .Hug, style: st, pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0 } }) { mut v => v.text_box("t", js(r, "t").trim().clone(), .Fixed(w - 24.0), .Hug, tx) }
+        }
+        "img" => {
+            let name = pic_name(r)
+            if img(s, name) is .Some(p) {
+                let d = s.dims.lookup_str(name) ?? (w, 200.0)
+                let k = std.f32.min(1.0, w / std.f32.max(d.0, 1.0))
+                v.image("p", ui.Size { w: d.0 * k, h: d.1 * k }, p)
+            } else { fill(mut v, "p", 0.0, 0.0, w, 120.0, t.raised, 8.0); space(mut v, w, 120.0) }
+        }
+        "kv" => {
+            top(mut v, "k", 0.0, 2.0, js(r, "t"), t.faint, 13.0, REGULAR)
+            let st = v.style(ink(t.text, 13.5, REGULAR))
+            at(mut v, "v", 150.0, 2.0) { mut v => v.text_box("t", js(r, "v"), .Fixed(w - 150.0), .Hug, st) }
+        }
+        "bar" => { fill(mut v, "b", 0.0, 0.0, w, 6.0, t.input, 3.0); fill(mut v, "f", 0.0, 0.0, std.f32.max(w * std.num.clamp<f32>(jf(r, "v"), 0.0, 1.0), 6.0), 6.0, t.accent, 3.0); space(mut v, w, 6.0) }
+        "stat" => {
+            let n = size_of(c)
+            let cw = w / std.num.max(n, 1u64).to_f32()
+            for i in 0..n { if c.at_view(i) is .Some(q) { let z = std.num.clamp<f32>(16.0 * (cw - 12.0) / std.f32.max(width(mut v, str_at(q, 0), 16.0, SEMI), 1.0), 10.0, 16.0); top(mut v, "a$i", i.to_f32() * cw, (16.0 - z) * 0.9, str_at(q, 0), t.text, z, SEMI); top(mut v, "b$i", i.to_f32() * cw, 23.0, str_at(q, 1), t.faint, 12.0, REGULAR) } }
+            space(mut v, w, 40.0)
+        }
+        "tabs" => { fill(mut v, "l", 0.0, 36.0, w, 1.0, t.border, 0.0); tabs(mut v, t, "t", 0.0, 0.0, strs(r, "n"), ju(r, "v")) { i => Msg.Ev { w: who.clone(), id: js(r, "id"), v: "$i" } }; space(mut v, w, 38.0) }
+        "chk" => { let live = jb(r, "on"); check(mut v, t, w, js(r, "t"), js(r, "r"), jb(r, "v"), if live { .Ev { w: who.clone(), id: js(r, "id"), v: "null" } } else { .Nothing }); space(mut v, w, 26.0) }
+        "top" => {
+            pic(s, mut v, "p", pic_name(r), 0.0, 0.0, 72.0, 72.0, 14.0)
+            let name = fit(mut v, js(r, "t"), 22.0, BOLD, w - 140.0)
+            top(mut v, "t", 88.0, 0.0, name, t.text, 22.0, BOLD)
+            let sub = fit(mut v, js(r, "sub"), 13.0, REGULAR, w - 100.0)
+            top(mut v, "s", 88.0, 29.0, sub, t.dim, 13.0, REGULAR)
+            let x: f32 = 88.0
+            for i in 0..size_of(c) { if c.at_view(i) is .Some(q) { let co = str_at(q, 1); x += chip(mut v, "c$i", x, 50.0, str_at(q, 0), if co == "dim" { t.raised } else { mix(t.panel, tone(t, co), 0.16) }, tone(t, co)) + 6.0 } }
+            space(mut v, w, 74.0)
+        }
+        "per" => {
+            let sel = jb(r, "sel")
+            let k = hov(mut v, "h")
+            let _ = hit(mut v, "h", 0.0, 0.0, w, 64.0, ui.Style { bg: col(mix(t.panel, t.raised, k)), border: col(if sel { t.accent } else { t.border }), border_w: if sel { 1.5 } else { 1.0 }, radius: 12.0 }, .Ev { w: who.clone(), id: js(r, "id"), v: "null" })
+            match img(s, pic_name(r)) { .Some(p) => at(mut v, "p", 14.0, 13.0) { mut v => v.image("i", ui.Size { w: 38.0, h: 38.0 }, p) }, .None => { fill(mut v, "pb", 14.0, 13.0, 38.0, 38.0, t.raised, 8.0); icon_at(mut v, "pi", .User, 33.0, 32.0, 20.0, t.dim) } }
+            mid(mut v, "t", 66.0, 23.0, js(r, "t"), t.text, 15.0, SEMI)
+            let tw = width(mut v, js(r, "t"), 15.0, SEMI)
+            let q = tone(t, js(r, "tc"))
+            let _ = chip(mut v, "g", 76.0 + tw, 12.0, js(r, "tag"), mix(t.panel, q, 0.15), q)
+            mid(mut v, "s", 66.0, 43.0, js(r, "sub"), t.dim, 12.5, REGULAR)
+            icon_button(mut v, t, "x", w - 32.0, 32.0, 30.0, .Close, true, .Ev { w: who.clone(), id: js(r, "x"), v: "null" })
+            space(mut v, w, 64.0)
+        }
+        _ => {
+            // одиночный элемент: поле, кнопка, переключатель
+            let q = measure(s, mut v, r, w)
+            v.stack("c", ui.Box { w: .Fixed(q.0), h: .Fixed(q.1) }) { mut v => cell(s, mut v, t, who, r, q.0, q.1) }
+        }
+    }
+}
+
+// ───────── окошки поверх страницы ─────────
+
+/// Диалог посередине: шапка и низ на месте, середина прокручивается.
+priv fn dialog(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let open = js(s.dlg, "k") != ""
+    let a = ease(mut v, "dlg~", open, ui.motion.SNAP)
+    if a <= 0.01 { return }
+    let t = pal(s, v)
+    let d = if open { s.dlg.clone() } else { s.dlg_was.clone() }
+    veil(mut v, "shade", 0.0, 0.0, a * 0.55) { mut v => fill(mut v, "f", 0.0, 0.0, w, h, 0x000000, 0.0) }
+    if open { let _ = hit(mut v, "wall", 0.0, 0.0, w, h, ui.Style {}, .Esc) }
+    let full = std.f32.min(jf(d, "w"), w - 40.0)
+    let (head, mid_part, foot) = (part(d, "top"), part(d, "c"), part(d, "foot"))
+    let split = size_of(mid_part) > 0 || size_of(foot) > 0
+    let st = v.style(ui.Style { opacity: a, scale: 0.97 + 0.03 * a })
+    let card = v.style(ui.Style { bg: col(t.panel), border: col(t.border), border_w: 1.0, radius: rr(v, 14.0, full, 200.0), shadow_blur: 32.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
+    let none = v.style(ui.Style {})
+    v.col("dlg", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.stack("card:${js(d, "k")}", ui.Box { w: .Fixed(full), h: .Hug, style: card, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 20.0 } }) { mut v =>
+            // щелчок по самой карточке не закрывает окно
+            if open { v.on_click(.Nothing) }
+            v.col("in", ui.Box { w: .Fixed(full - 44.0), h: .Hug, gap: 14.0, style: none }) { mut v =>
+                v.stack("top", ui.Box { w: .Fixed(full - 44.0), h: .Hug }) { mut v => sheet(s, mut v, "dlg", head, full - 44.0, 10.0) }
+                if split {
+                    if size_of(mid_part) > 0 {
+                        v.scroll("mid", ui.Box { w: .Fixed(full - 44.0), h: .Hug, max_h: std.f32.max(h - 330.0, 160.0) }) { mut v => sheet(s, mut v, "dlg", mid_part, full - 56.0, 10.0) }
+                    }
+                    if size_of(foot) > 0 { v.stack("foot", ui.Box { w: .Fixed(full - 44.0), h: .Hug }) { mut v => sheet(s, mut v, "dlg", foot, full - 44.0, 10.0) } }
+                }
+            }
+        }
+    }
+}
+
+/// Меню движка: по правой кнопке и «⋯».
+priv fn popup(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let open = ju(s.mnu, "n") > 0
+    let a = ease(mut v, "mnu~", open, HOV)
+    if a <= 0.01 { return }
+    let t = pal(s, v)
+    let m = if open { s.mnu.clone() } else { s.mnu_was.clone() }
+    let c = part(m, "c")
+    let wd: f32 = 210.0
+    let tall: f32 = 10.0
+    for i in 0..size_of(c) { if c.at_view(i) is .Some(r) { tall += match js(r, "k") { "mi" => 32.0, "line" => 9.0, _ => 26.0 }; wd = std.f32.max(wd, width(mut v, js(r, "t"), 14.0, REGULAR) + 40.0) } }
+    wd = std.f32.min(wd, 320.0)
+    let x = std.num.clamp<f32>(jf(m, "x"), 6.0, std.f32.max(w - wd - 6.0, 6.0))
+    let y = std.num.clamp<f32>(jf(m, "y"), 6.0, std.f32.max(h - tall - 6.0, 6.0))
+    if open { away(mut v, w, h, .Shut { w: "menu" }) }
+    veil(mut v, "mnu", x, y - 6.0 * (1.0 - a), a) { mut v =>
+        box(mut v, "m", 0.0, 0.0, wd, tall, ui.Style { bg: col(t.raised), border: col(t.hover), border_w: 1.0, radius: 10.0, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.3 })
+        let q: f32 = 5.0
+        for i in 0..size_of(c) {
+            let .Some(r) = c.at_view(i) else { continue }
+            match js(r, "k") {
+                "mi" => {
+                    let live = jb(r, "on")
+                    let red = jb(r, "red")
+                    if live && open { let _ = hit(mut v, "h$i", 6.0, q + 1.0, wd - 12.0, 30.0, ui.Style { hover_bg: col(if red { mix(t.raised, t.danger, 0.25) } else { t.hover }), radius: 7.0 }, .Ev { w: "menu", id: js(r, "id"), v: "null" }) }
+                    let c = if !live { t.faint } else if red { lighten(t.danger, 0.25) } else { t.text }
+                    let cut = fit(mut v, js(r, "t"), 14.0, REGULAR, wd - 32.0)
+                    mid(mut v, "t$i", 16.0, q + 16.0, cut, c, 14.0, REGULAR)
+                    q += 32.0
+                }
+                "line" => { fill(mut v, "l$i", 10.0, q + 4.0, wd - 20.0, 1.0, t.hover, 0.0); q += 9.0 }
+                _ => { let cut = fit(mut v, js(r, "t"), 13.0, SEMI, wd - 32.0); mid(mut v, "c$i", 16.0, q + 13.0, cut, t.dim, 13.0, SEMI); q += 26.0 }
+            }
+        }
+    }
+}
+
+/// Невидимая стена: щелчок любой кнопкой мимо меню закрывает его.
+priv fn away(mut v: ui.View<Msg>, w: f32, h: f32, msg: Msg) {
+    let none = v.style(ui.Style {})
+    v.stack("away", ui.Box { w: .Fixed(w), h: .Fixed(h), style: none }) { mut v => () }
+    v.on_input { move ev => match ev.kind { .Down { .. } => .Send(msg.clone()), .Wheel { .. } => .Take, _ => .Pass } }
+}
+
+/// Открытый выпадающий список.
+priv fn droplist(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let n = s.drop.names.len()
+    let open = s.drop.id != "" && n > 0
+    if !open { return }
+    let t = pal(s, v)
+    away(mut v, w, h, .Shut { w: "drop" })
+    let wd = std.f32.max(s.drop.wd, 180.0)
+    let full = n.to_f32() * 32.0 + 10.0
+    let below = h - s.drop.y - 12.0
+    let above = s.drop.y - 46.0
+    let up = full > below && above > below
+    let tall = std.f32.min(full, std.f32.max(std.f32.min(if up { above } else { below }, 420.0), 90.0))
+    let y = if up { s.drop.y - 38.0 - tall } else { s.drop.y + 4.0 }
+    let x = std.num.clamp<f32>(s.drop.x, 6.0, std.f32.max(w - wd - 6.0, 6.0))
+    veil(mut v, "drop", x, y, 1.0) { mut v =>
+        box(mut v, "m", 0.0, 0.0, wd, tall, ui.Style { bg: col(t.raised), border: col(t.hover), border_w: 1.0, radius: 10.0, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.3 })
+        at(mut v, "s", 0.0, 5.0) { mut v =>
+            v.scroll("l", ui.Box { w: .Fixed(wd), h: .Fixed(tall - 10.0) }) { mut v =>
+                v.stack("in", ui.Box { w: .Fixed(wd), h: .Hug }) { mut v =>
+                    for i in 0..n {
+                        let q = i.to_f32() * 32.0
+                        let bg: Option<ui.Color> = if i == s.drop.sel { col(t.hover) } else { .None }
+                        let _ = hit(mut v, "h$i", 6.0, q + 1.0, wd - 12.0, 30.0, ui.Style { bg, hover_bg: col(t.hover), radius: 7.0 }, .Pick(i))
+                        let cut = fit(mut v, s.drop.names[i], 14.0, REGULAR, wd - 34.0)
+                        mid(mut v, "t$i", 16.0, q + 16.0, cut, t.text, 14.0, REGULAR)
+                    }
+                    box(mut v, "end", 0.0, 0.0, 1.0, n.to_f32() * 32.0, ui.Style {})
+                }
+            }
+        }
+    }
+}
+
+/// «Загрузки» — справа сверху.
+priv fn loads(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let open = jb(s.dl, "on")
+    let a = ease(mut v, "dl~", open, HOV)
+    if a <= 0.01 { return }
+    let t = pal(s, v)
+    if open { away(mut v, w, h, .Shut { w: "dl" }) }
+    let wd: f32 = 380.0
+    let st = v.style(ui.Style { bg: col(t.raised), border: col(t.hover), border_w: 1.0, radius: rr(v, 12.0, wd, 200.0), shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.3 })
+    veil(mut v, "dl", w - wd - 90.0, 50.0 - 6.0 * (1.0 - a), a) { mut v =>
+        v.stack("b", ui.Box { w: .Fixed(wd), h: .Hug, style: st, pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+            v.on_click(.Nothing)
+            v.scroll("s", ui.Box { w: .Fixed(wd - 28.0), h: .Hug, max_h: h - 130.0 }) { mut v => sheet(s, mut v, "dl", part(s.dl, "c"), wd - 32.0, 7.0) }
+        }
+    }
+}
+
+pub fn overlays(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let busy = covered(s) || size_of(s.cf) > 0
+    loads(s, mut v, w, h)
+    editor(s, mut v, w, h)
+    dialog(s, mut v, w, h)
+    popup(s, mut v, w, h)
+    droplist(s, mut v, w, h)
+    if busy { v.key(.Escape, ui.Mods {}, .Esc); v.key(.Enter, ui.Mods {}, .Enter) }
+    if s.ed_on { v.key(.Char { ch: 122u32 }, ui.Mods { ctrl: true }, .Undo); v.key(.Char { ch: 122u32 }, ui.Mods { ctrl: true, shift: true }, .Redo) }
+}

@@ -1,0 +1,110 @@
+namespace image.abi
+
+pub const OK: i32 = 0
+pub const UNSUPPORTED: i32 = 1
+pub const DECODE_ERROR: i32 = 2
+pub const SIZE_ERROR: i32 = 3
+pub const OUTPUT_TOO_SMALL: i32 = 4
+
+priv fn error_status(err: image.Error) -> i32 {
+    match err {
+        .Unsupported => UNSUPPORTED,
+        .Malformed => DECODE_ERROR,
+        .PixelLimit { .. } => SIZE_ERROR,
+    }
+}
+
+priv fn format_code(format: image.Format) -> u8 {
+    match format {
+        .Png => 1,
+        .Jpeg => 2,
+        .Gif => 3,
+        .Webp => 4,
+        .Bmp => 5,
+        .Qoi => 6,
+        .Ppm => 7,
+    }
+}
+
+priv fn write_header(mut out: [u8], header: image.Header) {
+    std.bytes.store_u32_le_slice(mut out, 0, header.w)
+    std.bytes.store_u32_le_slice(mut out, 4, header.h)
+    out[8] = format_code(header.format)
+    out[9] = header.channels
+    out[10] = if header.has_alpha { 1 } else { 0 }
+}
+
+priv fn commit_header(mut out: [u8], record: [u8]) {
+    for i in 0..image.ABI_HEADER_BYTES { out[i] = record[i] }
+}
+
+/// Writes width, height, format, source channels, and the alpha hint into a caller-owned
+/// 16-byte little-endian record. No allocation is proportional to image dimensions.
+pub fn c_probe(bytes: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
+    if out.len < image.ABI_HEADER_BYTES { return OUTPUT_TOO_SMALL }
+    {
+        let record: [u8; 16] = [0; 16]
+        let caps = image.Caps { max_pixels: max_pixels.to_u64() }
+        let result: Result<image.Header, image.Error> = try {
+            .Ok(image.inspect(bytes, caps)?)
+        } catch {
+            err => .Err(err),
+        }
+        let status = match result {
+            .Ok(header) => { write_header(mut record, header); OK },
+            .Err(err) => error_status(err),
+        }
+        commit_header(mut out, record)
+        status
+    }
+}
+
+/// Normalized content is returned in caller-owned storage: zero means unchanged, a positive
+/// value is the encoded byte count, and a negative value is the negated probe-style status.
+/// Size errors also leave width/height/input-base64-length in the 16-byte output record.
+pub fn c_normalize(
+    bytes: [u8],
+    max_width: u32,
+    max_height: u32,
+    max_base64_bytes: u64,
+    max_pixels: u32,
+    auto_resize: bool,
+    background: u32,
+    mut out: [u8],
+) -> i64 {
+    if out.len < image.ABI_HEADER_BYTES { return -OUTPUT_TOO_SMALL.to_i64() }
+    {
+        let record: [u8; 16] = [0; 16]
+        let limits = image.Limits {
+            max_width,
+            max_height,
+            max_base64_bytes,
+            max_pixels: max_pixels.to_u64(),
+            auto_resize,
+            background,
+        }
+        emit_normalized(image.normalize(bytes, limits), mut out, mut record)
+    }
+}
+
+priv fn emit_normalized(result: image.NormalizeResult, mut out: [u8], mut record: [u8]) -> i64 {
+    let status = match result {
+        .Unchanged => 0,
+        .Content { bytes: encoded, .. } => {
+            if encoded.len() == 0 { return -DECODE_ERROR.to_i64() }
+            if encoded.len() > out.len { return -OUTPUT_TOO_SMALL.to_i64() }
+            for i in 0..encoded.len() { out[i] = encoded[i] }
+            return encoded.len().to_i64()
+        },
+        .SizeError { w, h, input_base64_bytes } => {
+            std.bytes.store_u32_le_slice(mut record, 0, w)
+            std.bytes.store_u32_le_slice(mut record, 4, h)
+            std.bytes.store_u64_le_slice(mut record, 8, input_base64_bytes)
+            -SIZE_ERROR.to_i64()
+        },
+        .DecodeError => -DECODE_ERROR.to_i64(),
+        .Unsupported => -UNSUPPORTED.to_i64(),
+    }
+    commit_header(mut out, record)
+    status
+}

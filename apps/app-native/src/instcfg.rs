@@ -99,7 +99,7 @@ fn dir_size(p: &Path) -> u64 {
     total
 }
 
-fn human(b: u64) -> String {
+pub(crate) fn human(b: u64) -> String {
     match b {
         0..=1023 => format!("{b} Б"),
         1024..=1_048_575 => format!("{:.0} КБ", b as f64 / 1024.0),

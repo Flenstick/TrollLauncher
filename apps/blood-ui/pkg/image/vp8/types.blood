@@ -1,0 +1,154 @@
+namespace image
+
+@derive(Copy)
+priv struct Vp8Quant {
+    y1dc: u16,
+    y1ac: u16,
+    y2dc: u16,
+    y2ac: u16,
+    uvdc: u16,
+    uvac: u16,
+}
+
+@derive(Copy)
+priv struct Vp8SegmentHeader {
+    use_segment: bool,
+    update_map: bool,
+    relative_delta: bool,
+    quantizer: [i32; 4],
+    filter_strength: [i32; 4],
+    prob: [u32; 3],
+}
+
+@derive(Copy)
+priv struct Vp8FilterHeader {
+    simple: bool,
+    level: i32,
+    sharpness: u32,
+    use_lf_delta: bool,
+    ref_lf_delta: [i32; 4],
+    mode_lf_delta: [i32; 4],
+}
+
+@derive(Copy)
+priv struct Vp8FilterParam {
+    level: u8,
+    ilevel: u8,
+    hlevel: u8,
+    inner: bool,
+}
+
+@derive(Copy)
+priv struct Vp8Mb {
+    pred: [u8; 4],
+    nz_mask: u8,
+    nz_y16: u8,
+}
+
+priv struct Vp8Decoder {
+    width: u32,
+    height: u32,
+    mbw: u32,
+    mbh: u32,
+    first_partition_len: u32,
+    fp: Vp8Partition,
+    op: Vec<Vp8Partition>,
+    n_op: u32,
+    segment_header: Vp8SegmentHeader,
+    filter_header: Vp8FilterHeader,
+    quant: [Vp8Quant; 4],
+    token_prob: [u8; 1056],
+    probs64: [u64; 256],
+    use_skip_prob: bool,
+    skip_prob: u32,
+    segment: u32,
+    left_mb: Vp8Mb,
+    up_mb: Vec<Vp8Mb>,
+    coeff: [i16; 400],
+    ybr: [u8; 832],
+    use_pred_y16: bool,
+    pred_y16: u32,
+    pred_c8: u32,
+    pred_y4: [u8; 16],
+    nz_dc_mask: u32,
+    nz_ac_mask: u32,
+    y2_dirty: bool,
+    part_start: [u64; 8],
+    part_len: [u64; 8],
+    tok_pos: [u64; 8],
+    tok_code: [u64; 8],
+    tok_range: [u32; 8],
+    tok_nbits: [u32; 8],
+    tok_eof: [bool; 8],
+    tok_ready: [bool; 8],
+    y: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+    y_stride: u32,
+    c_stride: u32,
+    filter_params: [Vp8FilterParam; 8],
+    per_mb_filter: Vec<Vp8FilterParam>,
+}
+
+priv fn vp8_decoder(data: [u8], width: u32, height: u32, first_partition_len: u32) -> Vp8Decoder {
+    let dec = Vp8Decoder {
+        width,
+        height,
+        mbw: (width + 15) / 16,
+        mbh: (height + 15) / 16,
+        first_partition_len,
+        fp: vp8_partition([]),
+        op: [],
+        n_op: 1,
+        segment_header: Vp8SegmentHeader {
+            use_segment: false,
+            update_map: false,
+            relative_delta: false,
+            quantizer: [0; 4],
+            filter_strength: [0; 4],
+            prob: [255, 255, 255],
+        },
+        filter_header: Vp8FilterHeader {
+            simple: false,
+            level: 0,
+            sharpness: 0,
+            use_lf_delta: false,
+            ref_lf_delta: [0; 4],
+            mode_lf_delta: [0; 4],
+        },
+        quant: [Vp8Quant { y1dc: 0, y1ac: 0, y2dc: 0, y2ac: 0, uvdc: 0, uvac: 0 }; 4],
+        token_prob: VP8_DEFAULT_TOKEN_PROB,
+        probs64: [0u64; 256],
+        use_skip_prob: false,
+        skip_prob: 0,
+        segment: 0,
+        left_mb: Vp8Mb { pred: [0; 4], nz_mask: 0, nz_y16: 0 },
+        up_mb: [],
+        coeff: [0; 400],
+        ybr: [0; 832],
+        use_pred_y16: false,
+        pred_y16: 0,
+        pred_c8: 0,
+        pred_y4: [0; 16],
+        nz_dc_mask: 0,
+        nz_ac_mask: 0,
+        y2_dirty: false,
+        part_start: [0; 8],
+        part_len: [0; 8],
+        tok_pos: [0; 8],
+        tok_code: [0; 8],
+        tok_range: [0; 8],
+        tok_nbits: [0; 8],
+        tok_eof: [false; 8],
+        tok_ready: [false; 8],
+        y: [],
+        cb: [],
+        cr: [],
+        y_stride: 0,
+        c_stride: 0,
+        filter_params: [Vp8FilterParam { level: 0, ilevel: 0, hlevel: 0, inner: false }; 8],
+        per_mb_filter: [],
+    }
+    vp8_sync_probs64(mut dec)
+    dec
+}

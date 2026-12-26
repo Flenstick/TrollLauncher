@@ -1,0 +1,490 @@
+namespace image.png
+
+priv const REV4: [u32; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+
+priv const GEN_LIT_BITS: u64 = 11
+pub const GEN_LIT_SIZE: u64 = 2048
+priv const GEN_LIT_MASK: u64 = 2047
+priv const GEN_LIT_SUB_SIZE: u64 = 16
+pub const GEN_LIT_CAP: u64 = 4608
+
+priv const GEN_DIST_BITS: u64 = 10
+priv const GEN_DIST_SIZE: u64 = 1024
+priv const GEN_DIST_MASK: u64 = 1023
+priv const GEN_DIST_SUB_SIZE: u64 = 32
+priv const GEN_DIST_CAP: u64 = 2048
+
+priv const FAST_LIT_BITS: u32 = 12
+priv const FAST_LIT_SIZE: u64 = 4096
+priv const FAST_LIT_MASK: u64 = 4095
+priv const FAST_EOB_TAG: u8 = 0x80
+
+priv const SOA_LIT_BITS: u64 = 12
+priv const SOA_LIT_SIZE: u64 = 4096
+priv const SOA_LIT_MASK: u64 = 4095
+priv const SOA_LIT_SUB_SIZE: u64 = 8
+priv const SOA_SUB_CAP: u64 = 2048
+priv const SOA13_LIT_BITS: u64 = 13
+priv const SOA13_LIT_SIZE: u64 = 8192
+priv const SOA13_LIT_MASK: u64 = 8191
+priv const SOA13_LIT_SUB_SIZE: u64 = 4
+priv const SOA13_EV_CAP: u64 = 512
+
+/// General inflate packed entry layout (32 bits):
+///   bits  0..=5 : bit width (bits 4..=5 are always 0, so `shrx` consumes `e` directly)
+///   bits  6..=7 : literal count (1..=3 for literals; 0 marks non-literal)
+///   bits  8..=31: for literals, 1..=3 packed output bytes (`sym0 | sym1<<8 | sym2<<16`)
+///   bits  8..=9 : for non-literals, kind (`0`=EOB, `1`=LEN/DIST, `2`=SUB, `3`=BAD)
+///   bits 10..=13: for LEN/DIST, extra bit count
+///   bits 14..=31: for LEN/DIST, base; for SUB, subtable offset
+priv const GNL_CNT_MASK: u32 = 0x00c0
+priv const GNL_KIND_MASK: u32 = 0x0300
+priv const GNL_TAG_MASK: u32 = 0x03c0
+priv const GNL_EOB: u32 = 0x0000
+priv const GNL_SYM: u32 = 0x0100
+priv const GNL_SUB: u32 = 0x0200
+pub const GNL_BAD: u32 = 0x0300
+
+/// IEEE 802.3 CRC-32; delegates to [[std.hash.crc32_from]] (carry-less folding on native targets).
+@inline
+pub fn crc32_from(seed: u32, bytes: [u8]) -> u32 { std.hash.crc32_from(seed, bytes) }
+
+@derive(Copy)
+pub struct FastBits { at: u64, buf: u64, cnt: u64 }
+
+/// Reverses the low `width` bits of `v`; delegates to [[std.compress.deflate.reverse_bits]].
+@inline
+@overflow(wrap)
+priv fn rev_bits16(v: u32, width: u32) -> u32 { std.compress.deflate.reverse_bits(v, width.to_u64()) }
+
+@inline
+@overflow(wrap)
+priv fn fast_refill(input: [u8], mut b: FastBits) {
+    if b.at <= input.len() && input.len() - b.at >= 8 {
+        b.buf |= std.bytes.load_u64_le(input, b.at) << (b.cnt & 63)
+        b.at += (63 - b.cnt) >> 3
+        b.cnt |= 56
+    } else if b.at <= input.len() {
+        while b.cnt < 56 && b.at < input.len() {
+            b.buf |= input[b.at].to_u64() << (b.cnt & 63)
+            b.at += 1
+            b.cnt += 8
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fast_take(input: [u8], mut b: FastBits, width: u64) -> Option<u64> {
+    if b.cnt < width {
+        fast_refill(input, mut b)
+        if b.cnt < width { return .None }
+    }
+    let value = b.buf & ((1u64 << width) - 1)
+    b.buf >>= width
+    b.cnt -= width
+    .Some(value)
+}
+
+/// Build a 10-bit canonical base table and 12-bit SoA multi-symbol tables for
+/// our literal-only blocks. Splitting bit widths (`bits_tbl`, 4 KiB) from packed
+/// output bytes (`vals_tbl`, 16 KiB) keeps the critical-path `buf -> bits -> shrx`
+/// load chain inside a tiny L1d footprint.
+/// - `bits_tbl[i]`: total bit width `1..=12`, or `0x80` (`FAST_EOB_TAG`) when the
+///   first symbol is end-of-block (low 6 bits are 0 so `shrx` is a no-op on EOB).
+/// - `vals_tbl[i]`: `(sym0 << 8) | (sym1 << 16) | (sym2 << 24) | count` (`count` in `1..=3`).
+pub fn build_fast_tables_soa(mut base: [u16], mut bits_tbl: [u8], mut vals_tbl: [u32], lengths: [u8; 257]) -> bool {
+    if base.len() < 1024u64 || bits_tbl.len() < FAST_LIT_SIZE || vals_tbl.len() < FAST_LIT_SIZE { return false }
+    let counts = [0u32; 16]
+    let min_len: u32 = 15u32
+    for s in 0..257u64 {
+        let w = lengths[s].to_u32()
+        if w > 10u32 { return false }
+        let wi = (w & 15u32).to_u64()
+        counts[wi] = counts[wi].wrapping_add(1u32)
+        if w != 0u32 && w < min_len { min_len = w }
+    }
+    if min_len == 15u32 { return false }
+    let left: i32 = 1i32
+    for i in 1..11u64 {
+        left = left * 2i32 - counts[i].to_i32()
+        if left < 0i32 { return false }
+    }
+    if left != 0i32 { return false }
+    let starts = [0u32; 16]
+    let first: u32 = 0u32
+    for i in 1..11u64 {
+        starts[i] = first
+        first = (first.wrapping_add(counts[i])) << 1u32
+    }
+    let codes = [0u16; 257]
+    for s in 0..257u64 {
+        let w = lengths[s].to_u32()
+        if w == 0u32 { continue }
+        let wi = (w & 15u32).to_u64()
+        let code = rev_bits16(starts[wi], w).to_u64()
+        starts[wi] = starts[wi].wrapping_add(1u32)
+        codes[s] = code.to_u16()
+        let entry = ((s.to_u32() << 4u32) | w).to_u16()
+        let step = 1u64 << wi
+        let at = code
+        while at < 1024u64 {
+            base[at] = entry
+            at += step
+        }
+    }
+    if min_len >= 4u32 {
+        // Precompute 8-bit suffix table (256 entries, 0..=2 extra symbols fitting in <= 8 bits)
+        // when `min_len == 4` (only `w0 == 4` can fit 3 symbols in 12 bits).
+        let s2_b = [0u8; 256]
+        let s2_v = [0u32; 256]
+        if min_len == 4u32 {
+            for j in 0..256u64 {
+                let e1 = base[j]
+                let w1 = (e1 & 15u16).to_u32()
+                let s1 = (e1 >> 4u16).to_u32()
+                let ok1 = ((s1.wrapping_sub(256u32)) >> 31u32) & ((w1.wrapping_sub(9u32)) >> 31u32)
+                let m1 = 0u32.wrapping_sub(ok1)
+                let e2 = base[(j >> (w1 & 15u32).to_u64()) & 255u64]
+                let w2 = (e2 & 15u16).to_u32()
+                let s2 = (e2 >> 4u16).to_u32()
+                let w12 = w1.wrapping_add(w2)
+                let ok2 = ok1 & ((s2.wrapping_sub(256u32)) >> 31u32) & ((w12.wrapping_sub(9u32)) >> 31u32)
+                let m2 = 0u32.wrapping_sub(ok2)
+                let b1 = w1 & m1
+                let v1 = ((s1 << 16u32) | 1u32) & m1
+                s2_b[j] = ((w12 & m2) | (b1 & ~m2)).to_u8()
+                s2_v[j] = (((s1 << 16u32) | (s2 << 24u32) | 2u32) & m2) | (v1 & ~m2)
+            }
+        }
+        // Symbol-driven replication: writes every one of the 4096 slots exactly once
+        // with sequential reads from `base`/`s2` and zero per-slot random prefix reloads.
+        for s0 in 0..257u64 {
+            let w0 = lengths[s0].to_u32()
+            if w0 == 0u32 { continue }
+            let code0 = codes[s0].to_u64()
+            let wi = (w0 & 15u32).to_u64()
+            let step = 1u64 << wi
+            let v0 = (s0.to_u32() << 8u32) | 1u32
+            if s0 == 256u64 {
+                let at = code0
+                while at < FAST_LIT_SIZE {
+                    bits_tbl[at] = FAST_EOB_TAG
+                    vals_tbl[at] = 0u32
+                    at += step
+                }
+            } else if w0.wrapping_add(min_len) > FAST_LIT_BITS {
+                let w0b = w0.to_u8()
+                let at = code0
+                while at < FAST_LIT_SIZE {
+                    bits_tbl[at] = w0b
+                    vals_tbl[at] = v0
+                    at += step
+                }
+            } else if w0 == 4u32 {
+                let at = code0
+                for j in 0..256u64 {
+                    if at < FAST_LIT_SIZE {
+                        bits_tbl[at] = (4u32.wrapping_add(s2_b[j].to_u32())).to_u8()
+                        vals_tbl[at] = v0.wrapping_add(s2_v[j])
+                    }
+                    at += 16u64
+                }
+            } else {
+                let rem = FAST_LIT_BITS.wrapping_sub(w0)
+                let rem_plus1 = rem.wrapping_add(1u32)
+                let cnt = 1u64 << (rem & 15u32).to_u64()
+                let at = code0
+                let j: u64 = 0u64
+                while j < cnt && at < FAST_LIT_SIZE && j < 1024u64 {
+                    let e1 = base[j]
+                    let w1 = (e1 & 15u16).to_u32()
+                    let s1 = (e1 >> 4u16).to_u32()
+                    let ok1 = ((s1.wrapping_sub(256u32)) >> 31u32) & ((w1.wrapping_sub(rem_plus1)) >> 31u32)
+                    let m1 = 0u32.wrapping_sub(ok1)
+                    bits_tbl[at] = (w0.wrapping_add(w1 & m1)).to_u8()
+                    vals_tbl[at] = v0.wrapping_add(((s1 << 16u32) | 1u32) & m1)
+                    at += step
+                    j += 1u64
+                }
+            }
+        }
+        return true
+    }
+    for idx in 0..FAST_LIT_SIZE {
+        let e0 = base[idx & 1023u64]
+        let w0 = (e0 & 15u16).to_u32()
+        let s0 = (e0 >> 4u16).to_u32()
+        let ok1 = (s0.wrapping_sub(256u32)) >> 31u32
+        let e1 = base[(idx >> (w0 & 15u32).to_u64()) & 1023u64]
+        let w1 = (e1 & 15u16).to_u32()
+        let s1 = (e1 >> 4u16).to_u32()
+        let w01 = w0.wrapping_add(w1)
+        let ok2 = ok1 & ((s1.wrapping_sub(256u32)) >> 31u32) & ((w01.wrapping_sub(FAST_LIT_BITS + 1u32)) >> 31u32)
+        let m2 = 0u32.wrapping_sub(ok2)
+        let v1 = (s0 << 8u32) | 1u32
+        let v2 = (((s0 << 8u32) | (s1 << 16u32) | 2u32) & m2) | (v1 & ~m2)
+        let tw2 = (w01 & m2) | (w0 & ~m2)
+        let e2 = base[(idx >> (w01 & 31u32).to_u64()) & 1023u64]
+        let w2 = (e2 & 15u16).to_u32()
+        let s2 = (e2 >> 4u16).to_u32()
+        let w012 = w01.wrapping_add(w2)
+        let ok3 = ok2 & ((s2.wrapping_sub(256u32)) >> 31u32) & ((w012.wrapping_sub(FAST_LIT_BITS + 1u32)) >> 31u32)
+        let m3 = 0u32.wrapping_sub(ok3)
+        let v3 = (((s0 << 8u32) | (s1 << 16u32) | (s2 << 24u32) | 3u32) & m3) | (v2 & ~m3)
+        let tw3 = (w012 & m3) | (tw2 & ~m3)
+        let m1 = 0u32.wrapping_sub(ok1)
+        bits_tbl[idx] = ((tw3 & m1) | (0x80u32 & ~m1)).to_u8()
+        vals_tbl[idx] = v3 & m1
+    }
+    true
+}
+
+/// Read and validate our literal-only dynamic block header (257 literal
+/// lengths with the fixed four-bit code-length alphabet and a one-symbol
+/// distance tree), batched into two header reads and 32x 8-nibble reads.
+@overflow(wrap)
+priv fn read_literal_lengths(input: [u8], mut b: FastBits, mut lengths: [u8; 257]) -> bool {
+    let hdr = match fast_take(input, mut b, 23u64) { .Some(v) => v, .None => return false }
+    if hdr != (15u64 << 10u64) { return false }
+    let cl = match fast_take(input, mut b, 48u64) { .Some(v) => v, .None => return false }
+    if cl != 0x0000_9249_2492_4924u64 { return false }
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let p = match fast_take(input, mut b, 32u64) { .Some(v) => v, .None => return false }
+        lengths[i] = REV4[p & 15u64].to_u8()
+        lengths[i + 1u64] = REV4[(p >> 4u64) & 15u64].to_u8()
+        lengths[i + 2u64] = REV4[(p >> 8u64) & 15u64].to_u8()
+        lengths[i + 3u64] = REV4[(p >> 12u64) & 15u64].to_u8()
+        lengths[i + 4u64] = REV4[(p >> 16u64) & 15u64].to_u8()
+        lengths[i + 5u64] = REV4[(p >> 20u64) & 15u64].to_u8()
+        lengths[i + 6u64] = REV4[(p >> 24u64) & 15u64].to_u8()
+        lengths[i + 7u64] = REV4[(p >> 28u64) & 15u64].to_u8()
+        i += 8u64
+    }
+    let tail = match fast_take(input, mut b, 8u64) { .Some(v) => v, .None => return false }
+    lengths[256] = REV4[tail & 15u64].to_u8()
+    (tail >> 4u64) == 8u64
+}
+
+pub fn lengths_eq257(a: [u8; 257], b: [u8; 257]) -> bool {
+    let i: u64 = 0u64
+    while i < 256u64 {
+        if std.bytes.load_u64_le(a, i) != std.bytes.load_u64_le(b, i) { return false }
+        i += 8u64
+    }
+    a[256] == b[256]
+}
+
+@inline
+@overflow(trap)
+priv fn copy_bytes_slice(mut dst: [u8], dst_at: u64, src: [u8], src_at: u64, len: u64) {
+    if len > 0 { let _ = std.slice.copy_bytes(mut dst[dst_at..dst_at + len], src[src_at..src_at + len]) }
+}
+
+/// Non-wrapping 4-lookup 12-bit SoA literal-only DEFLATE block decoder.
+/// Software-pipelines `i0`/`w0` across the refill when `cnt >= 12` so the
+/// 64-bit input load+shift overlaps with the first `bits_tbl` lookup.
+pub fn decode_lit_block_soa(
+    body: [u8],
+    base: [u16],
+    bits_tbl: [u8],
+    vals_tbl: [u32],
+    mut out: [u8],
+    mut b: FastBits,
+    mut pos_io: u64,
+    block_end: u64,
+) -> bool {
+    if bits_tbl.len() < FAST_LIT_SIZE || vals_tbl.len() < FAST_LIT_SIZE || base.len() < 1024u64 || block_end > out.len() {
+        return false
+    }
+    let at = b.at
+    let buf = b.buf
+    let cnt = b.cnt
+    let pos = pos_io
+    if body.len() >= 8u64 && block_end >= 16u64 && out.len() - block_end >= 4u64 && cnt <= 63u64 {
+        let in_safe = body.len() - 8u64
+        let out_safe = block_end - 16u64
+        if at <= in_safe && pos <= out_safe {
+            if cnt < 12u64 {
+                let c0 = cnt & 63u64
+                buf |= std.bytes.load_u64_le(body, at) << c0
+                at = at.wrapping_add((63u64 ^ c0) >> 3u64)
+                cnt = c0 | 56u64
+            }
+            let i0 = buf & FAST_LIT_MASK
+            let w0 = bits_tbl[i0].to_u64()
+            while at <= in_safe && pos <= out_safe {
+                let c63 = cnt & 63u64
+                let word = buf | (std.bytes.load_u64_le(body, at) << c63)
+                at = at.wrapping_add((63u64 ^ c63) >> 3u64)
+                let cnow = c63 | 56u64
+                if c63 < 12u64 {
+                    i0 = word & FAST_LIT_MASK
+                    w0 = bits_tbl[i0].to_u64()
+                }
+                let b1 = word >> (w0 & 63u64)
+                let i1 = b1 & FAST_LIT_MASK
+                let w1 = bits_tbl[i1].to_u64()
+                let b2 = b1 >> (w1 & 63u64)
+                let i2 = b2 & FAST_LIT_MASK
+                let w2 = bits_tbl[i2].to_u64()
+                let b3 = b2 >> (w2 & 63u64)
+                let i3 = b3 & FAST_LIT_MASK
+                let w3 = bits_tbl[i3].to_u64()
+                let wsum: u64 = (w0 + w1) + (w2 + w3)
+                if wsum.wrapping_sub(1u64) > 47u64 {
+                    buf = word
+                    cnt = cnow
+                    break
+                }
+                buf = b3 >> (w3 & 63u64)
+                let ni0 = buf & FAST_LIT_MASK
+                let nw0 = bits_tbl[ni0].to_u64()
+                cnt = cnow.wrapping_sub(wsum)
+                let v0 = vals_tbl[i0]
+                let v1 = vals_tbl[i1]
+                let v2 = vals_tbl[i2]
+                let v3 = vals_tbl[i3]
+                let p0 = pos
+                std.bytes.store_u32_le_slice(mut out, p0, v0 >> 8u32)
+                let p1 = p0 + (v0 & 3u32).to_u64()
+                std.bytes.store_u32_le_slice(mut out, p1, v1 >> 8u32)
+                let p2 = p1 + (v1 & 3u32).to_u64()
+                std.bytes.store_u32_le_slice(mut out, p2, v2 >> 8u32)
+                let p3 = p2 + (v2 & 3u32).to_u64()
+                std.bytes.store_u32_le_slice(mut out, p3, v3 >> 8u32)
+                pos = p3 + (v3 & 3u32).to_u64()
+                i0 = ni0
+                w0 = nw0
+            }
+        }
+    }
+    b.at = at; b.buf = buf; b.cnt = cnt
+    while pos < block_end {
+        if b.cnt < 10u64 { fast_refill(body, mut b) }
+        let entry = base[b.buf & 1023u64]
+        let width = (entry & 15u16).to_u64()
+        let sym = (entry >> 4u16).to_u64()
+        if width == 0u64 || width > b.cnt || sym >= 256u64 { return false }
+        out[pos] = sym.to_u8()
+        pos += 1u64
+        b.buf >>= width
+        b.cnt -= width
+    }
+    if b.cnt < 10u64 { fast_refill(body, mut b) }
+    let eob = base[b.buf & 1023u64]
+    let ew = (eob & 15u16).to_u64()
+    if ew == 0u64 || ew > b.cnt || (eob >> 4u16) != 256u16 { return false }
+    b.buf >>= ew
+    b.cnt -= ew
+    pos_io = pos
+    true
+}
+
+/// Inflate the literal-only dynamic and stored stream our PNG encoder writes.
+/// Returns None for any other stream or damaged input so the general
+/// decoder handles it.
+pub fn try_fast_inflate(z: [u8], expected: u64, max_blocks: u64) -> Option<Vec<u8>> {
+    try_fast_inflate_cap(z, expected, max_blocks, expected)
+}
+
+priv fn fast_inflate_header_ok(z: [u8], expected: u64) -> bool {
+    if z.len() < 6u64 || z[0] != 0x78u8 || z[1] != 0x01u8 { return false }
+    if expected > std.u64.MAX - 16u64 || expected / (258u64 * 4u64) > z.len() - 2u64 { return false }
+    let body = z[2..z.len() - 4u64]
+    if body.len() == 0u64 { return false }
+    let first_kind = (body[0] >> 1u8) & 3u8
+    if first_kind == 1u8 || first_kind == 3u8 { return false }
+    if first_kind == 2u8 {
+        if body.len() < 4u64 { return false }
+        let peek = std.bytes.load_u32_le(body, 0u64)
+        if ((peek >> 3u32) & 0x3fffu32) != (15u32 << 10u32) { return false }
+    }
+    true
+}
+
+priv fn try_fast_inflate_slice(z: [u8], expected: u64, max_blocks: u64, mut out_slice: [u8]) -> bool {
+    let body = z[2..z.len() - 4u64]
+    let base: Vec<u16> = Vec.filled(1024u64, 0u16)
+    let bits_tbl: Vec<u8> = Vec.filled(FAST_LIT_SIZE, 0u8)
+    let vals_tbl: Vec<u32> = Vec.filled(FAST_LIT_SIZE, 0u32)
+    let prev_lengths = [0u8; 257]
+    let have_table = false
+    let b = FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+    let pos: u64 = 0u64
+    let blocks: u64 = 0u64
+    let adler_a: u32 = 1u32
+    let adler_b: u32 = 0u32
+    while true {
+        blocks += 1u64
+        if blocks > max_blocks { return false }
+        let head = match fast_take(body, mut b, 3u64) { .Some(v) => v, .None => return false }
+        let kind = head >> 1u64
+        let block_start = pos
+        if kind == 0u64 {
+            if !decode_stored_block(body, expected, mut b, mut pos, mut out_slice) { return false }
+        } else if kind == 2u64 {
+            let lengths = [0u8; 257]
+            if !read_literal_lengths(body, mut b, mut lengths) { return false }
+            if !have_table || !lengths_eq257(lengths, prev_lengths) {
+                let bs = base.view_of_mut()
+                let bt = bits_tbl.view_of_mut()
+                let vt = vals_tbl.view_of_mut()
+                if !build_fast_tables_soa(mut bs, mut bt, mut vt, lengths) { return false }
+                prev_lengths = lengths
+                have_table = true
+            }
+            let block_end = std.num.min<u64>(pos + 65535u64, expected)
+            if !decode_lit_block_soa(body, base.view_of(), bits_tbl.view_of(), vals_tbl.view_of(), mut out_slice, mut b, mut pos, block_end) {
+                return false
+            }
+        } else {
+            return false
+        }
+        if pos > block_start {
+            let (na, nb) = adler32_update(adler_a, adler_b, out_slice[block_start..pos])
+            adler_a = na
+            adler_b = nb
+        }
+        if (head & 1u64) != 0u64 {
+            if pos != expected { return false }
+            let pad = b.cnt & 7u64
+            b.buf >>= pad
+            b.cnt -= pad
+            if b.at - (b.cnt >> 3u64) != body.len() { return false }
+            let trailer = z.len() - 4u64
+            let want = std.bytes.load_u32_le(z, trailer).swap_bytes()
+            return ((adler_b << 16u32) | adler_a) == want
+        }
+    }
+    false
+}
+
+priv fn try_fast_inflate_cap(z: [u8], expected: u64, max_blocks: u64, min_cap: u64) -> Option<Vec<u8>> {
+    if !fast_inflate_header_ok(z, expected) { return .None }
+    let out: Vec<u8> = Vec.filled(std.num.max<u64>(expected + 16u64, min_cap), 0u8)
+    let ok = {
+        let out_slice = out.view_of_mut()
+        try_fast_inflate_slice(z, expected, max_blocks, mut out_slice)
+    }
+    if !ok { return .None }
+    out.truncate(expected)
+    .Some(out)
+}
+
+priv fn try_fast_inflate_into(z: [u8], expected: u64, max_blocks: u64, min_cap: u64, mut out: Vec<u8>) -> bool {
+    if !fast_inflate_header_ok(z, expected) { return false }
+    let need = expected + 16u64
+    if min_cap > need && min_cap <= image.MAX_RASTER_PIXELS * 4u64 { out.reserve_u8(min_cap) }
+    let ok = false
+    let _ = out.write_zeroed_u8(need, { mut dst =>
+        if try_fast_inflate_slice(z, expected, max_blocks, mut dst) {
+            ok = true
+            expected
+        } else {
+            0u64
+        }
+    })
+    ok
+}

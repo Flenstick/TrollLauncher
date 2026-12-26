@@ -1,0 +1,301 @@
+namespace image.png
+
+/// Signature, 13-byte IHDR, one IDAT and IEND, including chunk framing.
+priv const CONTAINER_BYTES: u64 = 8 + 13 + 3 * 12
+priv const ZLIB_BLOCK_SIZE: u64 = 65535
+
+priv fn push32(mut out: Vec<u8>, value: u64) {
+    out.push((value >> 24).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+priv fn chunk(mut out: Vec<u8>, name: [u8; 4], data: [u8]) {
+    push32(mut out, data.len())
+    let start = out.len()
+    out.push_bytes(name)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    push32(mut out, crc.to_u64())
+}
+
+/// Stratified preflight over up to 32 filtered rows using a prime-stepped
+/// per-stratum jitter so row-periodic images cannot alias onto the sample.
+priv fn sample_is_photo(pixels: [u8], row: u64, h: u64, stride: u64, rgb: bool, mut row_tmp: [u8]) -> bool {
+    if h == 0 || stride < 4 { return false }
+    let sample_rows = std.num.min<u64>(h, 32)
+    let per_row = std.num.max<u64>(1, (2048 + sample_rows - 1) / sample_rows)
+    let sampler = ResidualSampler.new()
+    for k in 0..sample_rows {
+        let lo = (k * h) / sample_rows
+        let hi = ((k + 1) * h) / sample_rows
+        let span = std.num.max<u64>(1, hi - lo)
+        let y = lo + ((k * 29 + 7) % span)
+        let start = y * row
+        let top = if y == 0 { 0 } else { start - row }
+        filter_row(pixels[start..start + row], pixels[top..start], rgb, mut row_tmp[0..stride])
+        sampler.feed(row_tmp[0..stride], per_row)
+    }
+    sampler.is_photo()
+}
+
+/// Incremental replay of `photo_residuals`'s exact 1D 2048-sample 3-byte word
+/// check across consecutive streamed 65,535-byte blocks (including reads
+/// straddling a block boundary via `prev3`). Guarantees streaming never diverges
+/// from the canonical LZ77-vs-literal-Huffman decision even on adversarial inputs.
+priv struct ExactPhotoGate {
+    seen: Vec<u32>,
+    prev3: [u8; 3],
+    step: u64,
+    total: u64,
+    next_i: u64,
+    next_at: u64,
+    matches: u32,
+}
+
+priv fn ExactPhotoGate.new(raw_size: u64) -> ExactPhotoGate {
+    let step = std.num.max<u64>(1, (raw_size - 4) / 2048)
+    let total = std.num.min<u64>(2048, (raw_size - 4) / step + 1)
+    ExactPhotoGate {
+        seen: Vec.filled(1024, 0xffff_ffffu32),
+        prev3: [0u8; 3],
+        step,
+        total,
+        next_i: 0,
+        next_at: 0,
+        matches: 0,
+    }
+}
+
+@overflow(wrap)
+priv fn ExactPhotoGate.feed_block(mut g: ExactPhotoGate, block: [u8], base: u64) -> bool {
+    let end = base + block.len()
+    let seen = g.seen.view_of_mut()
+    if seen.len() < 1024 { return false }
+    while g.next_i < g.total && g.next_at + 4 <= end {
+        let word: u32 = if g.next_at >= base {
+            std.bytes.load_u32_le(block, g.next_at - base) & 0x00ff_ffffu32
+        } else {
+            let pbase = base - 3
+            let b0 = g.prev3[g.next_at - pbase]
+            let b1 = if g.next_at + 1 < base { g.prev3[g.next_at + 1 - pbase] } else { block[g.next_at + 1 - base] }
+            let b2 = if g.next_at + 2 < base { g.prev3[g.next_at + 2 - pbase] } else { block[g.next_at + 2 - base] }
+            b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16)
+        }
+        let slot = (word.wrapping_mul(0x9e37_79b1u32) >> 22).to_u64()
+        if seen[slot] == word { g.matches += 1 }
+        seen[slot] = word
+        g.next_i += 1
+        g.next_at += g.step
+    }
+    if block.len() >= 3 {
+        let n = block.len()
+        g.prev3[0] = block[n - 3]
+        g.prev3[1] = block[n - 2]
+        g.prev3[2] = block[n - 1]
+    } else if block.len() == 2 {
+        g.prev3[0] = g.prev3[2]
+        g.prev3[1] = block[0]
+        g.prev3[2] = block[1]
+    } else if block.len() == 1 {
+        g.prev3[0] = g.prev3[1]
+        g.prev3[1] = g.prev3[2]
+        g.prev3[2] = block[0]
+    }
+    g.matches.to_u64() * 3 < g.total
+}
+
+/// Stream filtered rows through a single L2-resident 65,535-byte block buffer
+/// straight into the final PNG buffer, keeping histogramming, Huffman emission,
+/// Adler-32 and IDAT CRC-32 cache-hot with zero full-frame intermediate copies.
+@overflow(wrap)
+priv fn encode_photo_stream(pixels: [u8], w: u32, h: u32, row: u64, stride: u64, raw_size: u64, rgb: bool, mut row_tmp: [u8]) -> Option<Vec<u8>> {
+    let h64 = h.to_u64()
+    let blocks = (raw_size + ZLIB_BLOCK_SIZE - 1) / ZLIB_BLOCK_SIZE
+    // 8 sig + 25 IHDR + 8 IDAT hdr + 2 zlib hdr + body + 4 adler + 4 crc + 12 IEND + pad.
+    let cap = 43 + raw_size + blocks * 6 + 64
+    let out: Vec<u8> = Vec.filled(cap, 0)
+    let block_buf: Vec<u8> = Vec.filled(ZLIB_BLOCK_SIZE, 0)
+    let scratch = HuffScratch.new()
+    let gate = ExactPhotoGate.new(raw_size)
+    let aborted = false
+    let final_len: u64 = 0
+    {
+        let os = out.view_of_mut()
+        let bs = block_buf.view_of_mut()
+        // PNG signature (0..8)
+        let sig = b"\x89PNG\r\n\x1a\n"
+        for i in 0..8u64 { os[i] = sig[i] }
+        // IHDR length = 13 (8..12) + "IHDR" (12..16) + payload (16..29) + CRC (29..33)
+        os[11] = 13
+        os[12] = 73; os[13] = 72; os[14] = 68; os[15] = 82
+        std.bytes.store_u32_le_slice(mut os, 16, w.swap_bytes())
+        std.bytes.store_u32_le_slice(mut os, 20, h.swap_bytes())
+        os[24] = 8
+        os[25] = if rgb { 2 } else { 6 }
+        let ihdr_crc = std.hash.crc32(os[12..29])
+        std.bytes.store_u32_le_slice(mut os, 29, ihdr_crc.swap_bytes())
+        // IDAT tag (37..41); length at 33..37 is backfilled once compressed.
+        os[37] = 73; os[38] = 68; os[39] = 65; os[40] = 84
+        // zlib header (41..43)
+        os[41] = 0x78; os[42] = 0x01
+
+        let crc = crc32_from(0, os[37..43])
+        let crc_at: u64 = 43
+        let writer = FastWriter { pos: 43, acc: 0, used: 0 }
+        let adler_a: u32 = 1
+        let adler_b: u32 = 0
+        let fill: u64 = 0
+        let emitted: u64 = 0
+        let hint: u8 = 3u8
+
+        for y in 0..h64 {
+            let start = y * row
+            let top = if y == 0 { 0 } else { start - row }
+            let room = ZLIB_BLOCK_SIZE - fill
+            if stride <= room {
+                hint = filter_row_hint(pixels[start..start + row], pixels[top..start], rgb, hint, mut bs[fill..fill + stride])
+                fill += stride
+                if fill == ZLIB_BLOCK_SIZE {
+                    if !gate.feed_block(bs[0..ZLIB_BLOCK_SIZE], emitted) { aborted = true; break }
+                    emitted += ZLIB_BLOCK_SIZE
+                    let (na, nb) = adler32_update(adler_a, adler_b, bs[0..ZLIB_BLOCK_SIZE])
+                    adler_a = na; adler_b = nb
+                    emit_photo_block(bs[0..ZLIB_BLOCK_SIZE], emitted == raw_size, mut scratch, mut writer, mut os)
+                    crc = crc32_from(crc, os[crc_at..writer.pos])
+                    crc_at = writer.pos
+                    fill = 0
+                }
+            } else {
+                hint = filter_row_hint(pixels[start..start + row], pixels[top..start], rgb, hint, mut row_tmp[0..stride])
+                let rpos: u64 = 0
+                while rpos < stride {
+                    let take = std.num.min<u64>(stride - rpos, ZLIB_BLOCK_SIZE - fill)
+                    copy_bytes_slice(mut bs, fill, row_tmp, rpos, take)
+                    fill += take
+                    rpos += take
+                    if fill == ZLIB_BLOCK_SIZE {
+                        if !gate.feed_block(bs[0..ZLIB_BLOCK_SIZE], emitted) { aborted = true; break }
+                        emitted += ZLIB_BLOCK_SIZE
+                        let (na, nb) = adler32_update(adler_a, adler_b, bs[0..ZLIB_BLOCK_SIZE])
+                        adler_a = na; adler_b = nb
+                        emit_photo_block(bs[0..ZLIB_BLOCK_SIZE], emitted == raw_size, mut scratch, mut writer, mut os)
+                        crc = crc32_from(crc, os[crc_at..writer.pos])
+                        crc_at = writer.pos
+                        fill = 0
+                    }
+                }
+                if aborted { break }
+            }
+        }
+        if !aborted && fill > 0 {
+            if !gate.feed_block(bs[0..fill], emitted) { aborted = true }
+        }
+        if !aborted && fill > 0 {
+            let (na, nb) = adler32_update(adler_a, adler_b, bs[0..fill])
+            adler_a = na; adler_b = nb
+            emit_photo_block(bs[0..fill], true, mut scratch, mut writer, mut os)
+        }
+        if !aborted {
+        fast_align(mut writer, mut os)
+        let adler = (adler_b << 16) | adler_a
+        std.bytes.store_u32_le_slice(mut os, writer.pos, adler.swap_bytes())
+        let idat_end = writer.pos + 4
+        crc = crc32_from(crc, os[crc_at..idat_end])
+        let idat_len = (idat_end - 41).to_u32()
+        std.bytes.store_u32_le_slice(mut os, 33, idat_len.swap_bytes())
+        std.bytes.store_u32_le_slice(mut os, idat_end, crc.swap_bytes())
+        // IEND chunk (12 bytes; CRC-32 of "IEND" is 0xae426082).
+        let iend = idat_end + 4
+        os[iend] = 0; os[iend + 1] = 0; os[iend + 2] = 0; os[iend + 3] = 0
+        os[iend + 4] = 73; os[iend + 5] = 69; os[iend + 6] = 78; os[iend + 7] = 68
+        os[iend + 8] = 0xae; os[iend + 9] = 0x42; os[iend + 10] = 0x60; os[iend + 11] = 0x82
+        final_len = iend + 12
+        }
+    }
+    if aborted { return .None }
+    out.truncate(final_len)
+    .Some(out)
+}
+
+/// 4-way unrolled opacity check: every fourth byte is 255 iff all four lanes' alpha bytes are 255.
+priv fn pixels_opaque(pixels: [u8]) -> bool {
+    let n = pixels.len()
+    let at: u64 = 0
+    if n >= 128 {
+        let lim = n - 128
+        while at <= lim {
+            let a = (std.simd.u8x32.load(pixels, at) & std.simd.u8x32.load(pixels, at + 32))
+                & (std.simd.u8x32.load(pixels, at + 64) & std.simd.u8x32.load(pixels, at + 96))
+            if ((a == 255u8).bitmask() & 0x8888_8888u32) != 0x8888_8888u32 { return false }
+            at += 128
+        }
+    }
+    if n >= 32 {
+        let lim = n - 32
+        while at <= lim {
+            if ((std.simd.u8x32.load(pixels, at) == 255u8).bitmask() & 0x8888_8888u32) != 0x8888_8888u32 { return false }
+            at += 32
+        }
+    }
+    while at < n {
+        if pixels[at + 3] != 255 { return false }
+        at += 4
+    }
+    true
+}
+
+/// Encode RGBA8, storing RGB8 when every alpha sample is 255.
+pub fn encode(source: view image.Image) -> Vec<u8> fails { image.Error } {
+    let w = source.w
+    let h = source.h
+    let _ = image.source_bytes(source, image.MAX_RASTER_PIXELS)?
+    let rgb = pixels_opaque(source.pixels.view_of())
+    let row = w.to_u64() * 4
+    let stride = 1 + w.to_u64() * (if rgb { 3 } else { 4 })
+    let raw_size = stride * h.to_u64()
+    if raw_size > 268_435_456 { fail image.Error.PixelLimit { w, h } }
+    if raw_size >= ZLIB_BLOCK_SIZE {
+        let row_tmp: Vec<u8> = Vec.filled(stride, 0)
+        let rt = row_tmp.view_of_mut()
+        if sample_is_photo(source.pixels.view_of(), row, h.to_u64(), stride, rgb, mut rt) {
+            if encode_photo_stream(source.pixels.view_of(), w, h, row, stride, raw_size, rgb, mut rt) is .Some(png) {
+                return png
+            }
+        }
+    }
+    let raw: Vec<u8> = Vec.filled(raw_size, 0)
+    let hint: u8 = 2u8
+    let px = source.pixels.view_of()
+    for y in 0..h.to_u64() {
+        let start = y * row
+        let cur = px[start..start + row]
+        if y > 0u64 {
+            let up = px[start - row..start]
+            let tag = try_same_row_tag(cur, up, rgb)
+            if tag != 255u8 {
+                raw[y * stride] = tag
+                hint = tag
+                continue
+            }
+            let dst = raw.slice_mut(y * stride, (y + 1) * stride)
+            hint = filter_row_hint(cur, up, rgb, hint, mut dst)
+        } else {
+            let dst = raw.slice_mut(0u64, stride)
+            hint = filter_row_hint(cur, px[0..0], rgb, hint, mut dst)
+        }
+    }
+    let compressed = compress_rows(move raw)
+    let out: Vec<u8> = Vec.with_capacity_u8(compressed.len() + CONTAINER_BYTES)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = [0u8; 13]
+    std.bytes.store_u32_le_slice(mut ihdr, 0, w.swap_bytes())
+    std.bytes.store_u32_le_slice(mut ihdr, 4, h.swap_bytes())
+    ihdr[8] = 8
+    ihdr[9] = if rgb { 2 } else { 6 }
+    chunk(mut out, b"IHDR", ihdr)
+    chunk(mut out, b"IDAT", compressed)
+    chunk(mut out, b"IEND", [])
+    out
+}

@@ -52,6 +52,8 @@ pub struct Prefs {
 	pub prism_cat_button: bool,
 	/// Скорость прокрутки колесом (множитель к 40 px за щелчок)
 	pub scroll_speed: f32,
+	/// Окно на Blood (Linux); выключено — прежнее окно на egui
+	pub blood: bool,
 }
 
 impl Default for Prefs {
@@ -84,6 +86,7 @@ impl Default for Prefs {
 			prism_status: true,
 			prism_cat_button: true,
 			scroll_speed: 2.5,
+			blood: true,
 		}
 	}
 }

@@ -1,0 +1,530 @@
+namespace image.jpeg
+
+@inline
+@overflow(wrap)
+priv fn transpose8_fast(v: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] { image.transpose8(v) }
+
+@inline
+@overflow(wrap)
+priv fn deq(coeffs: [i16], base: u64, quant: [i32], index: u32) -> i64 {
+    coeffs[base + index.to_u64()].to_i64() * quant[index].to_i64()
+}
+
+@inline
+@overflow(wrap)
+priv fn descale(value: i64, bits: i64) -> i64 {
+    (value + (1i64 << (bits - 1))) >> bits
+}
+
+@inline
+@overflow(wrap)
+priv fn wrap32(value: i64) -> i64 {
+    let wrapped = value & 0xffffffff
+    if wrapped >= 0x80000000 { wrapped - 0x100000000 } else { wrapped }
+}
+
+@inline
+@overflow(wrap)
+priv fn sample(value: i64) -> u8 {
+    let index = value & 1023
+    if index < 128 { (index + 128).to_u8() } else if index < 512 { 255 } else if index < 896 { 0 } else { (index - 896).to_u8() }
+}
+
+/// The native 8x8 and 4x4 DC shortcuts shift in signed 16-bit lanes.
+/// The scalar decoder instead retains a word until the range-table lookup.
+@inline
+@overflow(wrap)
+priv fn dc_column(value: i64, conversion: image.JpegConversion) -> i64 {
+    let scaled = value << 2
+    if conversion is .Pillow { scaled.to_i16().to_i64() } else { wrap32(scaled) }
+}
+
+/// The packed path rounds in 32 bits before saturating to a byte. This
+/// matters even for a flat block if the quantizer drives DC out of range.
+@inline
+@overflow(wrap)
+priv fn output_sample(value: i64, bits: i64, conversion: image.JpegConversion) -> u8 {
+    if conversion is .Scalar { return sample(descale(value, bits)) }
+    let biased = wrap32(value + (1i64 << (bits - 1)))
+    clamp((biased >> bits).to_i32() + 128)
+}
+
+/// Eight-column IJG integer butterfly across 256-bit `i32x8` lanes. Both
+/// passes use the same constants and a single rounding bias. Valid 8-bit
+/// blocks fit signed 32-bit lanes; corrupt coefficients wrap cleanly.
+@inline
+@overflow(wrap)
+priv fn butterfly8(v: [simd<i32, 8>; 8], shift: i32) -> [simd<i32, 8>; 8] {
+    let z1 = (v[2] + v[6]) * lanes8(4433)
+    let t2 = z1 - v[6] * lanes8(15137)
+    let t3 = z1 + v[2] * lanes8(6270)
+    let bias = lanes8(1 << (shift - 1))
+    let t0 = ((v[0] + v[4]) << lanes8(13)) + bias
+    let t1 = ((v[0] - v[4]) << lanes8(13)) + bias
+    let even0 = t0 + t3
+    let even1 = t1 + t2
+    let even2 = t1 - t2
+    let even3 = t0 - t3
+    let s0 = v[7] + v[1]
+    let s1 = v[5] + v[3]
+    let s2 = v[7] + v[3]
+    let s3 = v[5] + v[1]
+    let common = (s2 + s3) * lanes8(9633)
+    let odd0 = v[7] * lanes8(2446) - s0 * lanes8(7373) - s2 * lanes8(16069) + common
+    let odd1 = v[5] * lanes8(16819) - s1 * lanes8(20995) - s3 * lanes8(3196) + common
+    let odd2 = v[3] * lanes8(25172) - s1 * lanes8(20995) - s2 * lanes8(16069) + common
+    let odd3 = v[1] * lanes8(12299) - s0 * lanes8(7373) - s3 * lanes8(3196) + common
+    let n = lanes8(shift)
+    [
+        (even0 + odd3) >> n, (even1 + odd2) >> n,
+        (even2 + odd1) >> n, (even3 + odd0) >> n,
+        (even3 - odd0) >> n, (even2 - odd1) >> n,
+        (even1 - odd2) >> n, (even0 - odd3) >> n,
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn dequant_pair8(coeffs: [i16], base: u64, q_slice: [i32], pair: u64) -> (simd<i32, 8>, simd<i32, 8>) {
+    let off = pair * 16
+    let c0 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + off))
+    let c1 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + off + 8))
+    (
+        c0 * std.simd.i32x8.load_slice(q_slice, off),
+        c1 * std.simd.i32x8.load_slice(q_slice, off + 8),
+    )
+}
+
+/// Half-input butterfly when rows 4..7 are all zero.
+/// Algebraically identical modulo 2^32 to `butterfly8` with `v[4..8] == 0`.
+@inline
+@overflow(wrap)
+priv fn butterfly8_top4_shift(v0: simd<i32, 8>, v1: simd<i32, 8>, v2: simd<i32, 8>, v3: simd<i32, 8>, shift: i32) -> [simd<i32, 8>; 8] {
+    let t0 = (v0 << lanes8(13)) + lanes8(1 << (shift - 1))
+    let t2 = v2 * lanes8(4433)
+    let t3 = v2 * lanes8(10703)
+    let even0 = t0 + t3
+    let even1 = t0 + t2
+    let even2 = t0 - t2
+    let even3 = t0 - t3
+    let odd0 = v1 * lanes8(2260) - v3 * lanes8(6436)
+    let odd1 = v1 * lanes8(6437) - v3 * lanes8(11362)
+    let odd2 = v1 * lanes8(9633) - v3 * lanes8(2259)
+    let odd3 = v1 * lanes8(11363) + v3 * lanes8(9633)
+    let n = lanes8(shift)
+    [
+        (even0 + odd3) >> n, (even1 + odd2) >> n,
+        (even2 + odd1) >> n, (even3 + odd0) >> n,
+        (even3 - odd0) >> n, (even2 - odd1) >> n,
+        (even1 - odd2) >> n, (even0 - odd3) >> n,
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn butterfly8_top4(v0: simd<i32, 8>, v1: simd<i32, 8>, v2: simd<i32, 8>, v3: simd<i32, 8>) -> [simd<i32, 8>; 8] {
+    butterfly8_top4_shift(v0, v1, v2, v3, 11)
+}
+
+/// Quarter-input butterfly when rows 2..7 are all zero.
+/// Algebraically identical modulo 2^32 to `butterfly8` with `v[2..8] == 0`.
+@inline
+@overflow(wrap)
+priv fn butterfly8_top2_shift(v0: simd<i32, 8>, v1: simd<i32, 8>, shift: i32) -> [simd<i32, 8>; 8] {
+    let t0 = (v0 << lanes8(13)) + lanes8(1 << (shift - 1))
+    let s0 = v1 * lanes8(2260)
+    let s1 = v1 * lanes8(6437)
+    let s2 = v1 * lanes8(9633)
+    let s3 = v1 * lanes8(11363)
+    let n = lanes8(shift)
+    [
+        (t0 + s3) >> n, (t0 + s2) >> n, (t0 + s1) >> n, (t0 + s0) >> n,
+        (t0 - s0) >> n, (t0 - s1) >> n, (t0 - s2) >> n, (t0 - s3) >> n,
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn butterfly8_top2(v0: simd<i32, 8>, v1: simd<i32, 8>) -> [simd<i32, 8>; 8] {
+    butterfly8_top2_shift(v0, v1, 11)
+}
+
+/// Saturate and pack 4 adjacent columns across all 8 rows in one `i32x8`.
+@inline
+@overflow(wrap)
+priv fn pack_samples8(v: [simd<i32, 8>; 8], x: u64) -> [i32; 8] {
+    let a = image.clip8(v[x] + lanes8(128))
+    let b = image.clip8(v[x + 1] + lanes8(128))
+    let c = image.clip8(v[x + 2] + lanes8(128))
+    let d = image.clip8(v[x + 3] + lanes8(128))
+    std.simd.i32x8.to_array(a | (b << lanes8(8)) | (c << lanes8(16)) | (d << lanes8(24)))
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn pack_rows8_vecs(rows: [simd<i32, 8>; 8], conversion: image.JpegConversion) -> (simd<i32, 8>, simd<i32, 8>) {
+    let adj = rows
+    if conversion is .Scalar {
+        for col in 0..8u32 { adj[col] = (adj[col] << lanes8(22)) >> lanes8(22) }
+    }
+    let lo = image.clip8(adj[0] + lanes8(128))
+        | (image.clip8(adj[1] + lanes8(128)) << lanes8(8))
+        | (image.clip8(adj[2] + lanes8(128)) << lanes8(16))
+        | (image.clip8(adj[3] + lanes8(128)) << lanes8(24))
+    let hi = image.clip8(adj[4] + lanes8(128))
+        | (image.clip8(adj[5] + lanes8(128)) << lanes8(8))
+        | (image.clip8(adj[6] + lanes8(128)) << lanes8(16))
+        | (image.clip8(adj[7] + lanes8(128)) << lanes8(24))
+    let a = lo.to_array(); let b = hi.to_array()
+    (
+        std.simd.i32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]]),
+        std.simd.i32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]]),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_packed_vecs(p0145: simd<i32, 8>, p2367: simd<i32, 8>, mut dst: [u8], origin: u64, stride: u64) {
+    if stride > 1_000_000_000u64 { return }
+    let span = stride * 7u64 + 8u64
+    if span > dst.len() || origin > dst.len() - span { return }
+    let tmp = [0u8; 64]
+    p0145.store(mut tmp, 0)
+    p2367.store(mut tmp, 32)
+    let p = origin
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(tmp, 0)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(tmp, 8)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(tmp, 32)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(tmp, 40)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(tmp, 16)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(tmp, 24)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(tmp, 48)); p += stride
+    std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(tmp, 56))
+}
+
+@inline
+@overflow(wrap)
+pub fn pack_rows8(rows: [simd<i32, 8>; 8], conversion: image.JpegConversion) -> [u64; 8] {
+    let adj = rows
+    if conversion is .Scalar {
+        for col in 0..8u32 { adj[col] = (adj[col] << lanes8(22)) >> lanes8(22) }
+    }
+    let lo = pack_samples8(adj, 0)
+    let hi = pack_samples8(adj, 4)
+    let out = [0u64; 8]
+    for y in 0..8u64 {
+        out[y] = lo[y].to_u32().to_u64() | (hi[y].to_u32().to_u64() << 32)
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn idct8_full(coeffs: [i16], base: u64, quant: [i32], conversion: image.JpegConversion,
+    mut plane: Vec<u8>, stride: u64, bx: u32, by: u32)
+    requires coeffs.len() >= 64 && base <= coeffs.len() - 64 && quant.len() >= 64 {
+    let origin = by.to_u64() * stride + bx.to_u64()
+    let dst = plane.slice_mut(origin, origin + stride * 7 + 8)
+    let (v0, v1) = dequant_pair8(coeffs, base, quant, 0)
+    let (v2, v3) = dequant_pair8(coeffs, base, quant, 1)
+    let (v4, v5) = dequant_pair8(coeffs, base, quant, 2)
+    let (v6, v7) = dequant_pair8(coeffs, base, quant, 3)
+    let cols = butterfly8([v0, v1, v2, v3, v4, v5, v6, v7], 11)
+    let packed = pack_rows8(butterfly8(transpose8_fast(cols), 18), conversion)
+    for y in 0..8u64 { std.bytes.store_u64_le_slice(mut dst, y * stride, packed[y]) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn fill_dc8(dc_raw: i16, q0: i32, conversion: image.JpegConversion, mut dst: [u8], origin: u64, stride: u64) {
+    if stride > 1_000_000_000u64 { return }
+    let row = output_sample(dc_column(dc_raw.to_i64() * q0.to_i64(), conversion), 5, conversion).to_u64() * 0x0101010101010101u64
+    let span = stride * 7u64 + 8u64
+    if span <= dst.len() && origin <= dst.len() - span {
+        for y in 0..8u64 { std.bytes.store_u64_le_slice(mut dst, origin + y * stride, row) }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn idct8_slice_checked(coeffs: [i16], base: u64, quant: [i32], conversion: image.JpegConversion, mut dst: [u8], origin: u64, stride: u64)
+    requires coeffs.len() >= 64 && base <= coeffs.len() - 64 && quant.len() >= 64 {
+    idct8_slice(coeffs, base, quant, conversion, mut dst, origin, stride)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn butterfly4_top4_shift11(v0: simd<i32, 4>, v1: simd<i32, 4>, v2: simd<i32, 4>, v3: simd<i32, 4>) -> [simd<i32, 4>; 8] {
+    let t0 = (v0 << lanes(13)) + lanes(1024)
+    let t2 = v2 * lanes(4433)
+    let t3 = v2 * lanes(10703)
+    let even0 = t0 + t3
+    let even1 = t0 + t2
+    let even2 = t0 - t2
+    let even3 = t0 - t3
+    let odd0 = v1 * lanes(2260) - v3 * lanes(6436)
+    let odd1 = v1 * lanes(6437) - v3 * lanes(11362)
+    let odd2 = v1 * lanes(9633) - v3 * lanes(2259)
+    let odd3 = v1 * lanes(11363) + v3 * lanes(9633)
+    let n = lanes(11)
+    [
+        (even0 + odd3) >> n, (even1 + odd2) >> n,
+        (even2 + odd1) >> n, (even3 + odd0) >> n,
+        (even3 - odd0) >> n, (even2 - odd1) >> n,
+        (even1 - odd2) >> n, (even0 - odd3) >> n,
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn load_dequant4(cs: [i16], qs: [i32], at: u64) -> simd<i32, 4> {
+    if cs.len() < 4u64 || qs.len() < 4u64 || at > cs.len() - 4u64 || at > qs.len() - 4u64 { return lanes(0) }
+    std.simd.i32x4.from_array([
+        cs[at].to_i32(), cs[at + 1u64].to_i32(), cs[at + 2u64].to_i32(), cs[at + 3u64].to_i32(),
+    ]) * std.simd.i32x4.load_slice(qs, at)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn transpose_4x8(cols: [simd<i32, 4>; 8]) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let a0 = cols[0].to_array(); let a1 = cols[1].to_array()
+    let a2 = cols[2].to_array(); let a3 = cols[3].to_array()
+    let a4 = cols[4].to_array(); let a5 = cols[5].to_array()
+    let a6 = cols[6].to_array(); let a7 = cols[7].to_array()
+    (
+        std.simd.i32x8.from_array([a0[0], a1[0], a2[0], a3[0], a4[0], a5[0], a6[0], a7[0]]),
+        std.simd.i32x8.from_array([a0[1], a1[1], a2[1], a3[1], a4[1], a5[1], a6[1], a7[1]]),
+        std.simd.i32x8.from_array([a0[2], a1[2], a2[2], a3[2], a4[2], a5[2], a6[2], a7[2]]),
+        std.simd.i32x8.from_array([a0[3], a1[3], a2[3], a3[3], a4[3], a5[3], a6[3], a7[3]]),
+    )
+}
+
+@overflow(wrap)
+pub fn idct8_slice_top(coeffs: view [i16; 256], quant: view [i32; 64], conversion: image.JpegConversion, mut dst: [u8], origin: u64, stride: u64, k_after: u32) {
+    if stride > 1_000_000_000u64 { return }
+    let span = stride * 7u64 + 8u64
+    if span > dst.len() || origin > dst.len() - span { return }
+    let cs: [i16] = coeffs[0..64]
+    let qs: [i32] = quant[0..64]
+    if k_after <= 2u32 {
+        let d0 = (((cs[0].to_i32() * qs[0]) << 13) + 1024) >> 11
+        let d1 = (((cs[1].to_i32() * qs[1]) << 13) + 1024) >> 11
+        let t0 = (d0 << 13) + 131072
+        let w = std.simd.i32x8.from_array([11363, 9633, 6437, 2260, -2260, -6437, -9633, -11363])
+        let row = (lanes8(t0) + lanes8(d1) * w) >> lanes8(18)
+        let adj = if conversion is .Scalar { (row << lanes8(22)) >> lanes8(22) } else { row }
+        let c = image.clip8(adj + lanes8(128)).to_array()
+        let word = c[0].to_u8().to_u64()
+            | (c[1].to_u8().to_u64() << 8u64)
+            | (c[2].to_u8().to_u64() << 16u64)
+            | (c[3].to_u8().to_u64() << 24u64)
+            | (c[4].to_u8().to_u64() << 32u64)
+            | (c[5].to_u8().to_u64() << 40u64)
+            | (c[6].to_u8().to_u64() << 48u64)
+            | (c[7].to_u8().to_u64() << 56u64)
+        let p = origin
+        for _ in 0..8u64 { std.bytes.store_u64_le_slice(mut dst, p, word); p += stride }
+        return
+    }
+    if k_after <= 3u32 {
+        let d0 = cs[0].to_i32() * qs[0]
+        let d1 = cs[1].to_i32() * qs[1]
+        let d8 = cs[8].to_i32() * qs[8]
+        let c1 = ((d1 << 13) + 1024) >> 11
+        let t0 = (d0 << 13) + 1024
+        let s0 = d8 * 2260; let s1 = d8 * 6437; let s2 = d8 * 9633; let s3 = d8 * 11363
+        let col0 = std.simd.i32x8.from_array([
+            (t0 + s3) >> 11, (t0 + s2) >> 11, (t0 + s1) >> 11, (t0 + s0) >> 11,
+            (t0 - s0) >> 11, (t0 - s1) >> 11, (t0 - s2) >> 11, (t0 - s3) >> 11,
+        ])
+        let (p0145, p2367) = pack_rows8_vecs(butterfly8_top2_shift(col0, lanes8(c1), 18), conversion)
+        store_packed_vecs(p0145, p2367, mut dst, origin, stride)
+        return
+    }
+    let v0 = load_dequant4(cs, qs, 0u64)
+    let v1 = load_dequant4(cs, qs, 8u64)
+    let v2 = load_dequant4(cs, qs, 16u64)
+    let v3 = load_dequant4(cs, qs, 24u64)
+    let cols = butterfly4_top4_shift11(v0, v1, v2, v3)
+    let (t0, t1, t2, t3) = transpose_4x8(cols)
+    let (p0145, p2367) = pack_rows8_vecs(butterfly8_top4_shift(t0, t1, t2, t3, 18), conversion)
+    store_packed_vecs(p0145, p2367, mut dst, origin, stride)
+}
+
+@overflow(wrap)
+priv fn idct8_slice_full(coeffs: view [i16; 256], quant: view [i32; 64], conversion: image.JpegConversion, mut dst: [u8], origin: u64, stride: u64) {
+    let cs: [i16] = coeffs[0..64]
+    let qs: [i32] = quant[0..64]
+    let v0 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, 0)) * std.simd.i32x8.load_slice(qs, 0)
+    let v1 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, 8)) * std.simd.i32x8.load_slice(qs, 8)
+    let v2 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, 16)) * std.simd.i32x8.load_slice(qs, 16)
+    let v3 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, 24)) * std.simd.i32x8.load_slice(qs, 24)
+    let v4 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, 32)) * std.simd.i32x8.load_slice(qs, 32)
+    let v5 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, 40)) * std.simd.i32x8.load_slice(qs, 40)
+    let v6 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, 48)) * std.simd.i32x8.load_slice(qs, 48)
+    let v7 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, 56)) * std.simd.i32x8.load_slice(qs, 56)
+    let cols = butterfly8([v0, v1, v2, v3, v4, v5, v6, v7], 11)
+    let (p0145, p2367) = pack_rows8_vecs(butterfly8(transpose8_fast(cols), 18), conversion)
+    store_packed_vecs(p0145, p2367, mut dst, origin, stride)
+}
+
+@inline
+@overflow(wrap)
+pub fn idct8_slice(coeffs: [i16], base: u64, quant: [i32], conversion: image.JpegConversion, mut dst: [u8], origin: u64, stride: u64)
+    requires coeffs.len() >= 64 && base <= coeffs.len() - 64 && quant.len() >= 64 {
+    if stride > 1_000_000_000u64 { return }
+    let span = stride * 7 + 8
+    if span > dst.len || origin > dst.len - span { return }
+    let z16 = std.simd.i16x16.splat(0)
+    let raw_row0 = std.simd.i16x8.load_slice(coeffs, base)
+    let raw_row1 = std.simd.i16x8.load_slice(coeffs, base + 8)
+    let raw_bot = std.simd.i16x16.load_slice(coeffs, base + 32) | std.simd.i16x16.load_slice(coeffs, base + 48)
+    let v0 = std.simd.i32x8.widen_i16(raw_row0) * std.simd.i32x8.load_slice(quant, 0)
+    let v1 = std.simd.i32x8.widen_i16(raw_row1) * std.simd.i32x8.load_slice(quant, 8)
+    let cols = if std.simd.boolx16.any(raw_bot != z16) {
+        let v2 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + 16)) * std.simd.i32x8.load_slice(quant, 16)
+        let v3 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + 24)) * std.simd.i32x8.load_slice(quant, 24)
+        let v4 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + 32)) * std.simd.i32x8.load_slice(quant, 32)
+        let v5 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + 40)) * std.simd.i32x8.load_slice(quant, 40)
+        let v6 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + 48)) * std.simd.i32x8.load_slice(quant, 48)
+        let v7 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + 56)) * std.simd.i32x8.load_slice(quant, 56)
+        butterfly8([v0, v1, v2, v3, v4, v5, v6, v7], 11)
+    } else if std.simd.boolx16.any(std.simd.i16x16.load_slice(coeffs, base + 16) != z16) {
+        let v2 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + 16)) * std.simd.i32x8.load_slice(quant, 16)
+        let v3 = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coeffs, base + 24)) * std.simd.i32x8.load_slice(quant, 24)
+        butterfly8_top4(v0, v1, v2, v3)
+    } else if std.simd.boolx8.any(raw_row1 != std.simd.i16x8.splat(0)) {
+        butterfly8_top2(v0, v1)
+    } else {
+        if !std.simd.boolx8.any((v0 & std.simd.i32x8.from_array([0, -1, -1, -1, -1, -1, -1, -1])) != lanes8(0)) {
+            fill_dc8(coeffs[base], quant[0], conversion, mut dst, origin, stride); return
+        }
+        let c = (((v0 << lanes8(13)) + lanes8(1024)) >> lanes8(11)).to_array()
+        let packed = pack_rows8(butterfly8([lanes8(c[0]), lanes8(c[1]), lanes8(c[2]), lanes8(c[3]), lanes8(c[4]), lanes8(c[5]), lanes8(c[6]), lanes8(c[7])], 18), conversion)
+        for y in 0..8u64 { std.bytes.store_u64_le_slice(mut dst, origin + y * stride, packed[0]) }; return
+    }
+    let (p0145, p2367) = pack_rows8_vecs(butterfly8(transpose8_fast(cols), 18), conversion)
+    store_packed_vecs(p0145, p2367, mut dst, origin, stride)
+}
+
+@inline
+@overflow(wrap)
+priv fn idct8(coeffs: [i16], base: u64, quant: [i32], conversion: image.JpegConversion, mut plane: Vec<u8>, stride: u64, bx: u32, by: u32)
+    requires coeffs.len() >= 64 && base <= coeffs.len() - 64 && quant.len() >= 64
+    requires plane.len() >= 8u64 && bx.to_u64() <= plane.len() - 8u64
+        && stride <= (plane.len() - 8u64 - bx.to_u64()) / (by.to_u64() + 7u64) {
+    let origin = by.to_u64() * stride + bx.to_u64()
+    let dst = plane.slice_mut(origin, origin + stride * 7 + 8)
+    idct8_slice(coeffs, base, quant, conversion, mut dst, 0, stride)
+}
+
+priv fn idct4(coeffs: [i16], base: u64, quant: [i32], conversion: image.JpegConversion,
+    mut plane: Vec<u8>, stride: u64, bx: u32, by: u32) {
+    let workspace = [0i64; 32]
+    for col in 0..8u32 {
+        if col == 4 { continue }
+        let zero = true
+        for row in [1u32, 2, 3, 5, 6, 7] { if deq(coeffs, base, quant, row * 8 + col) != 0 { zero = false } }
+        if zero {
+            let dc = dc_column(deq(coeffs, base, quant, col), conversion)
+            for row in 0..4u32 { workspace[col + row * 8] = dc }
+            continue
+        }
+        let tmp0 = deq(coeffs, base, quant, col) << 14
+        let tmp2 = deq(coeffs, base, quant, 2 * 8 + col) * 15137 - deq(coeffs, base, quant, 6 * 8 + col) * 6270
+        let tmp10 = tmp0 + tmp2
+        let tmp12 = tmp0 - tmp2
+        let z1 = deq(coeffs, base, quant, 7 * 8 + col)
+        let z2 = deq(coeffs, base, quant, 5 * 8 + col)
+        let z3 = deq(coeffs, base, quant, 3 * 8 + col)
+        let z4 = deq(coeffs, base, quant, 1 * 8 + col)
+        let odd0 = z1 * -1730 + z2 * 11893 + z3 * -17799 + z4 * 8697
+        let odd2 = z1 * -4176 + z2 * -4926 + z3 * 7373 + z4 * 20995
+        workspace[col] = wrap32(descale(tmp10 + odd2, 12))
+        workspace[24 + col] = wrap32(descale(tmp10 - odd2, 12))
+        workspace[8 + col] = wrap32(descale(tmp12 + odd0, 12))
+        workspace[16 + col] = wrap32(descale(tmp12 - odd0, 12))
+    }
+    for row in 0..4u32 {
+        let zero = true
+        for col in [1u32, 2, 3, 5, 6, 7] { if workspace[row * 8 + col] != 0 { zero = false } }
+        let row_base = (by.to_u64() + row.to_u64()) * stride + bx.to_u64()
+        if zero {
+            let value = output_sample(workspace[row * 8], 5, conversion)
+            for col in 0..4u32 { plane[row_base + col.to_u64()] = value }
+            continue
+        }
+        let tmp0 = workspace[row * 8] << 14
+        let tmp2 = workspace[row * 8 + 2] * 15137 - workspace[row * 8 + 6] * 6270
+        let tmp10 = tmp0 + tmp2
+        let tmp12 = tmp0 - tmp2
+        let z1 = workspace[row * 8 + 7]
+        let z2 = workspace[row * 8 + 5]
+        let z3 = workspace[row * 8 + 3]
+        let z4 = workspace[row * 8 + 1]
+        let odd0 = z1 * -1730 + z2 * 11893 + z3 * -17799 + z4 * 8697
+        let odd2 = z1 * -4176 + z2 * -4926 + z3 * 7373 + z4 * 20995
+        plane[row_base] = output_sample(tmp10 + odd2, 19, conversion)
+        plane[row_base + 3] = output_sample(tmp10 - odd2, 19, conversion)
+        plane[row_base + 1] = output_sample(tmp12 + odd0, 19, conversion)
+        plane[row_base + 2] = output_sample(tmp12 - odd0, 19, conversion)
+    }
+}
+
+priv fn idct2(coeffs: [i16], base: u64, quant: [i32], conversion: image.JpegConversion,
+    mut plane: Vec<u8>, stride: u64, bx: u32, by: u32) {
+    let workspace = [0i64; 16]
+    for col in [0u32, 1, 3, 5, 7] {
+        let zero = true
+        for row in [1u32, 3, 5, 7] { if deq(coeffs, base, quant, row * 8 + col) != 0 { zero = false } }
+        if zero {
+            let dc = wrap32(deq(coeffs, base, quant, col) << 2)
+            for row in 0..2u32 { workspace[col + row * 8] = dc }
+            continue
+        }
+        let tmp10 = deq(coeffs, base, quant, col) << 15
+        let odd = deq(coeffs, base, quant, 7 * 8 + col) * -5906
+            + deq(coeffs, base, quant, 5 * 8 + col) * 6967
+            + deq(coeffs, base, quant, 3 * 8 + col) * -10426
+            + deq(coeffs, base, quant, 1 * 8 + col) * 29692
+        workspace[col] = wrap32(descale(tmp10 + odd, 13))
+        workspace[8 + col] = wrap32(descale(tmp10 - odd, 13))
+    }
+    for row in 0..2u32 {
+        let zero = true
+        for col in [1u32, 3, 5, 7] { if workspace[row * 8 + col] != 0 { zero = false } }
+        let row_base = (by.to_u64() + row.to_u64()) * stride + bx.to_u64()
+        if zero {
+            // At 2x2 libjpeg keeps the first column in 32-bit lanes.
+            let value = output_sample(workspace[row * 8] << 15, 20, conversion)
+            for col in 0..2u32 { plane[row_base + col.to_u64()] = value }
+            continue
+        }
+        let tmp10 = workspace[row * 8] << 15
+        let odd = workspace[row * 8 + 7] * -5906 + workspace[row * 8 + 5] * 6967
+            + workspace[row * 8 + 3] * -10426 + workspace[row * 8 + 1] * 29692
+        plane[row_base] = output_sample(tmp10 + odd, 20, conversion)
+        plane[row_base + 1] = output_sample(tmp10 - odd, 20, conversion)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn idct_block_q32(coeffs: [i16], base: u64, quant: [i32], scale: u32, conversion: image.JpegConversion,
+    mut plane: Vec<u8>, stride: u64, bx: u32, by: u32)
+    requires coeffs.len() >= 64 && base <= coeffs.len() - 64 && quant.len() >= 64
+    requires (scale == 8 && plane.len() >= 8u64 && bx.to_u64() <= plane.len() - 8u64 && stride <= (plane.len() - 8u64 - bx.to_u64()) / (by.to_u64() + 7u64))
+        || (scale == 4 && plane.len() >= 4u64 && bx.to_u64() <= plane.len() - 4u64 && stride <= (plane.len() - 4u64 - bx.to_u64()) / (by.to_u64() + 3u64))
+        || (scale == 2 && plane.len() >= 2u64 && bx.to_u64() <= plane.len() - 2u64 && stride <= (plane.len() - 2u64 - bx.to_u64()) / (by.to_u64() + 1u64))
+        || (scale == 1 && plane.len() >= 1u64 && bx.to_u64() <= plane.len() - 1u64 && (by == 0u32 || stride <= (plane.len() - 1u64 - bx.to_u64()) / by.to_u64())) {
+    if scale == 8 { idct8(coeffs, base, quant, conversion, mut plane, stride, bx, by); return }
+    if scale == 4 { idct4(coeffs, base, quant, conversion, mut plane, stride, bx, by); return }
+    if scale == 2 { idct2(coeffs, base, quant, conversion, mut plane, stride, bx, by); return }
+    let value = sample(descale(deq(coeffs, base, quant, 0), 3))
+    plane[by.to_u64() * stride + bx.to_u64()] = value
+}
+
+pub fn widen_quant(quant: [u16; 64]) -> [i32; 64] {
+    let out = [0i32; 64]
+    for i in 0..64u32 { out[i] = quant[i].to_i32() }
+    out
+}

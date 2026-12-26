@@ -1,0 +1,543 @@
+namespace image
+
+priv struct WebpHuffInfo {
+    xsize: u32,
+    bits: u32,
+    cache_bits: u32,
+    groups_count: u32,
+    cache: Vec<u32>,
+    entropy: Vec<u32>,
+    roots: Vec<u32>,
+    sub_pool: Vec<u32>,
+    simple: Vec<u32>,
+    fast_roots: Vec<u16>,
+    sub_bases: Vec<u32>,
+    fast_ok: Vec<u8>,
+    combos: Vec<WebpCombo>,
+    wide_pair: Vec<u32> = [],
+    wide_ok: Vec<u8> = [],
+}
+
+@overflow(wrap)
+@inline
+priv fn webp_prefix(data: [u8], mut bits: WebpBits, code: u32) -> u32 fails { Error } {
+    if code < 4 { return code + 1 }
+    let extra = (code - 2) >> 1
+    let offset = (2 + (code & 1)) << extra
+    offset + webp_bits(data, mut bits, extra)? + 1
+}
+
+priv const WEBP_DISTANCE_BIAS: u32 = 120
+
+priv const WEBP_DIST_X: [i32; 120] = [
+    0, 1, 1, -1, 0, 2, 1, -1, 2, -2, 2, -2, 0, 3, 1, -1,
+    3, -3, 2, -2, 3, -3, 0, 4, 1, -1, 4, -4, 3, -3, 2, -2,
+    4, -4, 0, 3, -3, 4, -4, 5, 1, -1, 5, -5, 2, -2, 5, -5,
+    4, -4, 3, -3, 5, -5, 0, 6, 1, -1, 6, -6, 2, -2, 6, -6,
+    4, -4, 5, -5, 3, -3, 6, -6, 0, 7, 1, -1, 5, -5, 7, -7,
+    4, -4, 6, -6, 2, -2, 7, -7, 3, -3, 7, -7, 5, -5, 6, -6,
+    8, 4, -4, 7, -7, 8, 8, 6, -6, 8, 5, -5, 7, -7, 8, 6,
+    -6, 7, -7, 8, 7, -7, 8, 8,
+]
+
+priv const WEBP_DIST_Y: [i32; 120] = [
+    1, 0, 1, 1, 2, 0, 2, 2, 1, 1, 2, 2, 3, 0, 3, 3,
+    1, 1, 3, 3, 2, 2, 4, 0, 4, 4, 1, 1, 3, 3, 4, 4,
+    2, 2, 5, 4, 4, 3, 3, 0, 5, 5, 1, 1, 5, 5, 2, 2,
+    4, 4, 5, 5, 3, 3, 6, 0, 6, 6, 1, 1, 6, 6, 2, 2,
+    5, 5, 4, 4, 6, 6, 3, 3, 7, 0, 7, 7, 5, 5, 1, 1,
+    6, 6, 4, 4, 7, 7, 2, 2, 7, 7, 3, 3, 6, 6, 5, 5,
+    0, 7, 7, 4, 4, 1, 2, 6, 6, 3, 7, 7, 5, 5, 4, 7,
+    7, 6, 6, 5, 7, 7, 6, 7,
+]
+
+@overflow(wrap)
+@inline
+priv fn webp_distance(width: u32, plane_code: u32) -> u32 {
+    if plane_code > WEBP_DISTANCE_BIAS { return plane_code - WEBP_DISTANCE_BIAS }
+    let distance = WEBP_DIST_X[plane_code - 1] + WEBP_DIST_Y[plane_code - 1] * width.to_i32()
+    if distance < 1 { return 1 }
+    distance.to_u32()
+}
+
+@overflow(wrap)
+priv fn webp_fill_cache(pixels: [u32], from: u64, to: u64, mut cache: [u32], shift: u32) {
+    if cache.len == 0 || from >= to || to > pixels.len { return }
+    let mask = cache.len - 1
+    let src = pixels[from..to]
+    for p in src {
+        cache[((p * 0x1e35a7bd) >> shift).to_u64() & mask] = p
+    }
+}
+
+@inline @overflow(wrap)
+priv fn webp_lookup_safe(root: [u32], sub_pool: [u32], acc: u64) -> u32 {
+    if root.len() < 256 { return 0 }
+    let entry = root[acc & 255u64]
+    if entry & 0x80 == 0 { return entry }
+    let bits = entry & 0x7f
+    if bits == 0 || bits > 15 { return 0 }
+    let mask = (1u64 << bits) - 1
+    let idx = (entry >> 8).to_u64() + ((acc >> 8) & mask)
+    if idx >= sub_pool.len() { return 0 }
+    sub_pool[idx]
+}
+
+/// Build 12-bit G+R (constant alpha) or paired 11-bit G+R / B+A (varying alpha)
+/// combo lookup tables when a stream has at most 4 Huffman groups (fits in L1D/L2).
+@overflow(wrap)
+priv fn webp_build_wide_pairs(
+    gc: u64,
+    rview: [u32],
+    sview: [u32],
+    simple: [u32],
+    combos: [WebpCombo],
+) -> (Vec<u32>, Vec<u8>) {
+    if gc == 0 || gc > 4 || combos.len() < gc || simple.len() < gc * 5 || rview.len() < gc * 1280 {
+        return ([], [])
+    }
+    let want_wide = false
+    for g in 0..gc {
+        if combos[g].mode == 3 || (simple[g * 5 + 3] == 0 && combos[g].mode == 1) {
+            want_wide = true
+        }
+    }
+    if !want_wide { return ([], []) }
+    let wide_pair: Vec<u32> = Vec.filled(gc * 4096, 0u32)
+    let wide_ok: Vec<u8> = Vec.filled(gc, 0u8)
+    let wv = wide_pair.view_of_mut()
+    for g in 0..gc {
+        let base = g * 5
+        let a_simp = simple[base + 3]
+        let dst_base = g * 4096
+        if a_simp != 0 && combos[g].mode == 3 {
+            let green = rview[base * 256..(base + 1) * 256]
+            let red = rview[(base + 1) * 256..(base + 2) * 256]
+            let g_simp = simple[base] != 0
+            let r_simp = simple[base + 1] != 0
+            let alpha_hi = (a_simp - 1) << 24
+            let p: u64 = 0
+            while p < 4096 {
+                let ge = webp_lookup_safe(green, sview, p)
+                let gsym = ge >> 8
+                let glen = ge & 15
+                if gsym < 256 && glen <= 12 && (glen != 0 || g_simp) {
+                    let re = webp_lookup_safe(red, sview, p >> glen)
+                    let rsym = re >> 8
+                    let rlen = re & 15
+                    let grlen = glen + rlen
+                    if rsym < 256 && grlen <= 12 && grlen != 0 && (rlen != 0 || r_simp) {
+                        wv[dst_base + p] = alpha_hi | (gsym << 8) | (rsym << 16) | grlen
+                    } else {
+                        wv[dst_base + p] = alpha_hi | 0x10 | (gsym << 8) | glen
+                    }
+                }
+                p += 1
+            }
+            wide_ok[g] = 1
+        } else if a_simp == 0 && combos[g].mode == 1 {
+            let green = rview[base * 256..(base + 1) * 256]
+            let red = rview[(base + 1) * 256..(base + 2) * 256]
+            let blue = rview[(base + 2) * 256..(base + 3) * 256]
+            let alpha = rview[(base + 3) * 256..(base + 4) * 256]
+            let g_simp = simple[base] != 0
+            let r_simp = simple[base + 1] != 0
+            let b_simp = simple[base + 2] != 0
+            let p: u64 = 0
+            while p < 2048 {
+                let ge = webp_lookup_safe(green, sview, p)
+                let gsym = ge >> 8
+                let glen = ge & 15
+                if gsym < 256 && glen <= 11 && (glen != 0 || g_simp) {
+                    let re = webp_lookup_safe(red, sview, p >> glen)
+                    let rsym = re >> 8
+                    let rlen = re & 15
+                    let grlen = glen + rlen
+                    if rsym < 256 && grlen <= 11 && grlen != 0 && (rlen != 0 || r_simp) {
+                        wv[dst_base + p] = (gsym << 8) | (rsym << 16) | grlen
+                    } else {
+                        wv[dst_base + p] = 0x40 | (gsym << 8) | glen
+                    }
+                }
+                let be = webp_lookup_safe(blue, sview, p)
+                let blen = be & 15
+                if blen <= 11 && (blen != 0 || b_simp) {
+                    let ae = webp_lookup_safe(alpha, sview, p >> blen)
+                    let balen = blen + (ae & 15)
+                    if balen <= 11 && balen != 0 {
+                        wv[dst_base + 2048 + p] = ((ae >> 8) << 24) | ((be >> 8) << 8) | balen
+                    } else {
+                        wv[dst_base + 2048 + p] = 0x40 | ((be >> 8) << 8) | blen
+                    }
+                }
+                p += 1
+            }
+            wide_ok[g] = 2
+        }
+    }
+    (move wide_pair, move wide_ok)
+}
+
+@overflow(wrap)
+priv fn webp_read_info(data: [u8], mut bits: WebpBits, read_meta: bool, xsize: u32, ysize: u32, cache_bits: u32) -> WebpHuffInfo fails { Error } {
+    let groups_count: u32 = 1
+    let group_map: Vec<i32> = [0]
+    let huffman_bits: u32 = 0
+    let huffman_xsize: u32 = 1
+    let entropy: Vec<u32> = []
+    if read_meta && webp_bits(data, mut bits, 1)? == 1 {
+        huffman_bits = webp_bits(data, mut bits, 3)? + 2
+        huffman_xsize = webp_subsample(xsize, huffman_bits)
+        let huffman_ysize = webp_subsample(ysize, huffman_bits)
+        entropy = webp_stream(data, mut bits, huffman_xsize, huffman_ysize, false)?
+        for item in mut entropy {
+            let code = (item >> 8) & 0xffff
+            let code_idx = code.to_u64()
+            if group_map.len() <= code_idx { group_map.reserve(code_idx - group_map.len() + 1) }
+            while group_map.len() <= code_idx { group_map.push(-1) }
+            if group_map[code] < 0 {
+                group_map[code] = groups_count.to_i32()
+                groups_count += 1
+            }
+            item = group_map[code].to_u32()
+        }
+    }
+    let gc = groups_count.to_u64()
+    if gc * (5 * 1024 + 8192) > PLAN_BYTES { fail Error.Malformed }
+    let roots: Vec<u32> = Vec.filled(gc * 5 * 256, 0u32)
+    let sub_pool: Vec<u32> = Vec.with_capacity<u32>(gc * 64)
+    let simple: Vec<u32> = Vec.filled(gc * 5, 0u32)
+    let fast_roots: Vec<u16> = Vec.filled(gc * 1024, 0u16)
+    let sub_bases: Vec<u32> = Vec.filled(gc * 4, 0u32)
+    let fast_ok: Vec<u8> = Vec.filled(gc, 1u8)
+    let table_bytes: u64 = 0
+    let scratch = WebpHuffScratch {}
+    let rv = roots.view_of_mut()
+    let fv = fast_roots.view_of_mut()
+    for group_id in 0..group_map.len().to_u32() {
+        let mapped = group_map[group_id]
+        for channel in 0..5u32 {
+            let alphabet = (if channel == 0 { 280 } else if channel == 4 { 40 } else { 256 }) + if channel == 0 && cache_bits > 0 { 1u32 << cache_bits } else { 0 }
+            if mapped >= 0 {
+                let mg = mapped.to_u64()
+                let ch = channel.to_u64()
+                let slot = mg * 5 + ch
+                let sub_start = sub_pool.len().to_u32()
+                let (simp, added) = webp_read_huffman_flat(data, mut bits, alphabet, mut rv[slot * 256..(slot + 1) * 256], mut sub_pool, mut scratch)?
+                simple[slot] = simp
+                if channel < 4 {
+                    sub_bases[mg * 4 + ch] = sub_start
+                    let ok = webp_pack_fast_root(rv[slot * 256..(slot + 1) * 256], sub_start, channel == 0, mut fv[(mg * 4 + ch) * 256..(mg * 4 + ch + 1) * 256])
+                    if !ok { fast_ok[mg] = 0 }
+                }
+                // Limit all retained prefix tables together, including a
+                // malicious entropy map with thousands of distinct groups.
+                table_bytes += 1024 + added * 4
+                if table_bytes > PLAN_BYTES { fail Error.Malformed }
+            } else {
+                webp_skip_huffman(data, mut bits, alphabet, mut scratch)?
+            }
+        }
+    }
+    if table_bytes + gc * 8192 > PLAN_BYTES { fail Error.Malformed }
+    let combos: Vec<WebpCombo> = []
+    if groups_count <= 32 {
+        combos = Vec.filled(gc, WebpCombo {})
+        let rview = roots.view_of()
+        let sview = sub_pool.view_of()
+        for g in 0..gc {
+            let base = g * 5
+            let green = rview[base * 256..(base + 1) * 256]
+            let red = rview[(base + 1) * 256..(base + 2) * 256]
+            let blue = rview[(base + 2) * 256..(base + 3) * 256]
+            let alpha = rview[(base + 3) * 256..(base + 4) * 256]
+            let g_simp = simple[base] != 0
+            let r_simp = simple[base + 1] != 0
+            let b_simp = simple[base + 2] != 0
+            let a_simp = simple[base + 3]
+            let has_simple = a_simp != 0
+            let alpha_hi: u32 = if has_simple { (a_simp - 1) << 24 } else { 0 }
+            let triple_hits: u32 = 0
+            let pair_hits: u32 = 0
+            let ba_hits: u32 = 0
+            let p: u64 = 0
+            while p < 1024 {
+                let ge = webp_lookup_flat(green, sview, p)
+                let gsym = ge >> 8
+                let glen = ge & 15
+                if gsym < 256 && glen <= 10 && (glen != 0 || g_simp) {
+                    let re = webp_lookup_flat(red, sview, p >> glen)
+                    let rsym = re >> 8
+                    let rlen = re & 15
+                    let grlen = glen + rlen
+                    if rsym < 256 && grlen <= 10 && grlen != 0 && (rlen != 0 || r_simp) {
+                        combos[g].pair[p] = alpha_hi | (gsym << 8) | (rsym << 16) | grlen
+                        pair_hits += 1
+                        if has_simple {
+                            let be = webp_lookup_flat(blue, sview, p >> grlen)
+                            let blen = be & 15
+                            if (be >> 8) < 256 && grlen + blen <= 10 && (blen != 0 || b_simp) && grlen + blen != 0 {
+                                combos[g].triple[p] = (((rsym << 16) | (gsym << 8) | (be >> 8)) << 4) | (grlen + blen)
+                                triple_hits += 1
+                            }
+                        }
+                    } else {
+                        combos[g].pair[p] = alpha_hi | (if has_simple { 0x10 } else { 0x40 }) | (gsym << 8) | glen
+                    }
+                }
+                if !has_simple {
+                    let be = webp_lookup_flat(blue, sview, p)
+                    let blen = be & 15
+                    if blen <= 10 && (blen != 0 || b_simp) {
+                        let ae = webp_lookup_flat(alpha, sview, p >> blen)
+                        let balen = blen + (ae & 15)
+                        if balen <= 10 && balen != 0 {
+                            combos[g].triple[p] = ((ae >> 8) << 24) | ((be >> 8) << 8) | balen
+                            ba_hits += 1
+                        } else {
+                            combos[g].triple[p] = 0x40 | ((be >> 8) << 8) | blen
+                        }
+                    }
+                }
+                p += 1
+            }
+            if has_simple && !g_simp && r_simp && b_simp && triple_hits < 880 {
+                combos[g].mode = 4
+                let gp: u64 = 0
+                while gp < 1024 {
+                    let re = green[gp & 255]
+                    if (re & 0x80) == 0 {
+                        combos[g].triple[gp] = re
+                    } else {
+                        let mask = (1u64 << (re & 0x7f)) - 1
+                        let se = sview[(re >> 8).to_u64() + ((gp >> 8) & mask)]
+                        if (se & 15) <= 10 {
+                            combos[g].triple[gp] = se
+                        } else {
+                            combos[g].triple[gp] = re
+                        }
+                    }
+                    gp += 1
+                }
+            } else if has_simple {
+                if triple_hits * 3 > pair_hits * 2 {
+                    combos[g].mode = 2
+                } else if pair_hits >= 700 && groups_count <= 4 {
+                    combos[g].mode = 3
+                    let bp: u64 = 0
+                    while bp < 1024 {
+                        let re = blue[bp & 255]
+                        if (re & 0x80) == 0 {
+                            combos[g].triple[bp] = re
+                        } else {
+                            let mask = (1u64 << (re & 0x7f)) - 1
+                            let se = sview[(re >> 8).to_u64() + ((bp >> 8) & mask)]
+                            if (se & 15) <= 10 {
+                                combos[g].triple[bp] = se
+                            } else {
+                                combos[g].triple[bp] = re
+                            }
+                        }
+                        bp += 1
+                    }
+                } else if pair_hits >= 700 {
+                    combos[g].mode = 1
+                } else {
+                    combos[g].mode = 0
+                }
+            } else if pair_hits >= 700 && ba_hits >= 700 {
+                combos[g].mode = 1
+            } else {
+                combos[g].mode = 0
+            }
+        }
+    }
+    let empty_wp: Vec<u32> = []
+    let empty_wo: Vec<u8> = []
+    let (wide_pair, wide_ok) = if groups_count <= 4 && combos.len() == gc && table_bytes + gc * 24576 <= PLAN_BYTES {
+        webp_build_wide_pairs(gc, roots.view_of(), sub_pool.view_of(), simple.view_of(), combos.view_of())
+    } else {
+        (move empty_wp, move empty_wo)
+    }
+    let cache: Vec<u32> = Vec.filled(if cache_bits > 0 { 1u64 << cache_bits } else { 0 }, 0)
+    WebpHuffInfo {
+        xsize: huffman_xsize,
+        bits: huffman_bits,
+        cache_bits,
+        groups_count,
+        cache: move cache,
+        entropy: move entropy,
+        roots: move roots,
+        sub_pool: move sub_pool,
+        simple: move simple,
+        fast_roots: move fast_roots,
+        sub_bases: move sub_bases,
+        fast_ok: move fast_ok,
+        combos: move combos,
+        wide_pair: move wide_pair,
+        wide_ok: move wide_ok,
+    }
+}
+
+@overflow(wrap)
+priv fn webp_read_transforms(data: [u8], mut bits: WebpBits, width: u32, height: u32, mut transforms: Vec<WebpTransform>) -> u32 fails { Error } {
+    let xsize = width
+    while webp_bits(data, mut bits, 1)? == 1 {
+        let kind = webp_bits(data, mut bits, 2)?
+        for i in 0..transforms.len() { if transforms[i].kind == kind { fail Error.Malformed } }
+        if kind == 2 {
+            transforms.push(WebpTransform { kind, bits: 0, width: xsize, table: [] })
+            continue
+        }
+        if kind == 3 {
+            let table_size = webp_bits(data, mut bits, 8)? + 1
+            let table = webp_stream(data, mut bits, table_size, 1, false)?
+            for i in 1..table.len() { table[i] = add_bytes(table[i], table[i - 1]) }
+            let width_bits = if table_size <= 2 { 3 } else if table_size <= 4 { 2 } else if table_size <= 16 { 1 } else { 0 }
+            transforms.push(WebpTransform { kind, bits: 0, width: xsize, table: move table })
+            xsize = webp_subsample(xsize, width_bits)
+            continue
+        }
+        let size_bits = webp_bits(data, mut bits, 3)? + 2
+        let block_w = webp_subsample(xsize, size_bits)
+        let block_h = webp_subsample(height, size_bits)
+        let stream = webp_stream(data, mut bits, block_w, block_h, false)?
+        transforms.push(WebpTransform { kind, bits: size_bits, width: xsize, table: stream })
+    }
+    xsize
+}
+
+@overflow(wrap)
+priv fn webp_stream_raw(data: [u8], mut bits: WebpBits, width: u32, height: u32, is_argb: bool, mut transforms: Vec<WebpTransform>) -> Vec<u32> fails { Error } {
+    let xsize = if is_argb { webp_read_transforms(data, mut bits, width, height, mut transforms)? } else { width }
+    let cache_bits = if webp_bits(data, mut bits, 1)? == 1 {
+        let value = webp_bits(data, mut bits, 4)?
+        if value == 0 || value > 11 { fail Error.Malformed }
+        value
+    } else { 0 }
+    let info = webp_read_info(data, mut bits, is_argb, xsize, height, cache_bits)?
+    webp_decode_data(data, mut bits, xsize, height, mut info)?
+}
+
+priv fn webp_stream(data: [u8], mut bits: WebpBits, width: u32, height: u32, is_argb: bool) -> Vec<u32> fails { Error } {
+    let transforms: Vec<WebpTransform> = []
+    let pixels = webp_stream_raw(data, mut bits, width, height, is_argb, mut transforms)?
+    while transforms.len() > 0 {
+        let transform = try { transforms.pop()? } catch { NotFound { .. } => fail Error.Malformed }
+        pixels = webp_apply_transform(move transform, move pixels, height)?
+    }
+    pixels
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_ll_u32x8_to_u8x32(v: simd<u32, 8>) -> simd<u8, 32> {
+    let t = [0u8; 32]; std.simd.u32x8.store(v, mut t, 0); std.simd.u8x32.load(t, 0)
+}
+@inline(always) @overflow(wrap)
+priv fn webp_swizzle4(word: simd<u32, 4>) -> simd<u32, 4> {
+    let sh = std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let t = [0u8; 16]; std.simd.u32x4.store(word, mut t, 0)
+    let r = std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 0), sh)
+    let o = [0u8; 16]; std.simd.u8x16.store(r, mut o, 0); std.simd.u32x4.load(o, 0)
+}
+@overflow(wrap)
+priv fn webp_swizzle_row(av: [u32], mut pv: [u8]) {
+    let count = av.len()
+    let i: u64 = 0
+    if count >= 4 && count <= 0x3fff_ffff_ffff_ffffu64 && pv.len() >= count * 4 {
+        if count >= 16 {
+            let sh8 = std.simd.u8x32.from_array([
+                2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+                2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+            ])
+            let lim16 = count - 16
+            while i <= lim16 {
+                let o = i * 4
+                let a = webp_ll_u32x8_to_u8x32(std.simd.u32x8.load_slice(av, i))
+                let b = webp_ll_u32x8_to_u8x32(std.simd.u32x8.load_slice(av, i + 8))
+                std.simd.u8x32.store(std.simd.u8x32.swizzle(a, sh8), mut pv, o)
+                std.simd.u8x32.store(std.simd.u8x32.swizzle(b, sh8), mut pv, o + 32)
+                i += 16
+            }
+        }
+        let lim4 = count - 4
+        while i <= lim4 {
+            std.simd.u32x4.store(webp_swizzle4(std.simd.u32x4.load_slice(av, i)), mut pv, i * 4)
+            i += 4
+        }
+    }
+    while i < count { std.bytes.store_u32_le_slice(mut pv, i * 4, webp_argb_to_rgba(av[i])); i += 1 }
+}
+
+priv fn webp_lossless_into(data: [u8], header: Header, found: WebpFrame, mut out: Vec<u8>) fails { Error } {
+    let canvas_bytes = pixel_bytes(header.w, header.h, MAX_RASTER_PIXELS)?
+    if header.w == 0 || header.h == 0 || found.w == 0 || found.h == 0 { fail Error.Malformed }
+    if found.left > header.w || found.w > header.w - found.left
+        || found.top > header.h || found.h > header.h - found.top
+    {
+        fail Error.Malformed
+    }
+    require(data, found.at, found.len)?
+    let probed = webp_vp8l_header(data, found.at, found.len, Caps { max_pixels: MAX_RASTER_PIXELS })?
+    if probed.w != found.w || probed.h != found.h { fail Error.Malformed }
+    // The container reader consumed the VP8L signature and size word.
+    let payload = data[found.at..found.at + found.len]
+    let bits = WebpBits { byte: 5 }
+    let w = found.w
+    let h = found.h
+    let transforms: Vec<WebpTransform> = []
+    let argb = webp_stream_raw(payload, mut bits, w, h, true, mut transforms)?
+    let has_pal = false
+    for i in 0..transforms.len() { if transforms[i].kind == 3 { has_pal = true } }
+    let full_frame = w == header.w && found.left == 0 && found.top == 0
+    let fuse_rows = !has_pal && full_frame && transforms.len() > 0 && transforms.len() <= 3
+    let keep_pal = !fuse_rows && transforms.len() > 0 && transforms[0].kind == 3
+    if !fuse_rows {
+        let stop_len: u64 = if keep_pal { 1 } else { 0 }
+        while transforms.len() > stop_len {
+            let transform = try { transforms.pop()? } catch { NotFound { .. } => fail Error.Malformed }
+            argb = webp_apply_transform(move transform, move argb, h)?
+        }
+    }
+    let pal_width: u32 = 0
+    let pal_table: Vec<u32> = []
+    if keep_pal {
+        let pal_tf = try { transforms.pop()? } catch { NotFound { .. } => fail Error.Malformed }
+        pal_width = pal_tf.width
+        pal_table = move pal_tf.table
+    }
+    let stride = header.w.to_u64() * 4
+    let tf_view = transforms.view_of()
+    let argb_view = argb.view_of()
+    let pal_view = pal_table.view_of()
+    let left = found.left
+    let top = found.top
+    let blend = found.blend
+    image_try_write_out_u8(canvas_bytes, mut out, { mut pv: [u8] =>
+        try {
+            if fuse_rows {
+                webp_apply_transforms_to_rgba(w, h, tf_view, argb_view, mut pv)?
+            } else if keep_pal {
+                webp_color_index_to_rgba(pal_width, h, pal_view, argb_view, left, top, stride, mut pv)?
+            } else if full_frame {
+                let count = w.to_u64() * h.to_u64()
+                webp_swizzle_row(argb_view[0..count], mut pv[0..count * 4])
+            } else {
+                let wu = w.to_u64()
+                for y in 0..h {
+                    let source = y.to_u64() * wu
+                    let row = (top + y).to_u64() * stride + left.to_u64() * 4
+                    webp_swizzle_row(argb_view[source..source + wu], mut pv[row..row + wu * 4])
+                }
+            }
+            webp_apply_blend_slice(blend, mut pv)
+            .Ok(())
+        } catch { e => .Err(e) }
+    })?
+}
+
+priv fn webp_lossless(data: [u8], header: Header, found: WebpFrame) -> Image fails { Error } {
+    let pixels: Vec<u8> = []
+    webp_lossless_into(data, header, found, mut pixels)?
+    Image { w: header.w, h: header.h, pixels: move pixels }
+}

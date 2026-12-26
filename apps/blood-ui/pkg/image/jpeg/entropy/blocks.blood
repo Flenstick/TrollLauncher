@@ -1,0 +1,354 @@
+/// Decode baseline blocks and progressive coefficient updates.
+namespace image.jpeg
+
+@cold
+priv fn refill_left_tail(data: [u8], at_in: u64, buffer_in: u64, count_in: u64, need: u64) -> (u64, u64, u64) fails { image.Error } {
+    let at = at_in
+    let buffer = buffer_in
+    let count = count_in
+    while count < 56 && at < data.len {
+        let byte = data[at]
+        at += 1
+        if byte == 0xff {
+            if at >= data.len || data[at] != 0 { fail image.Error.Malformed }
+            at += 1
+        }
+        buffer = buffer | (byte.to_u64() << (56 - count))
+        count += 8
+    }
+    (at, buffer, count)
+}
+
+@inline
+@overflow(wrap)
+priv fn refill_left(data: [u8], at_in: u64, buffer_in: u64, count_in: u64, need: u64) -> (u64, u64, u64) fails { image.Error } {
+    if count_in <= 16 && data.len >= 8 && at_in <= data.len - 8 {
+        let word = std.bytes.load_u64_le(data, at_in)
+        let inverted = ~word
+        if (inverted.wrapping_sub(0x0101010101010101) & word & 0x0000_8080_8080_8080) == 0 {
+            let chunk = (word.swap_bytes() & 0xffff_ffff_ffff_0000) >> count_in
+            return (at_in + 6, buffer_in | chunk, count_in + 48)
+        }
+    }
+    refill_left_tail(data, at_in, buffer_in, count_in, need)?
+}
+
+@overflow(wrap)
+priv fn left_long_code(data: [u8], at_in: u64, buffer_in: u64, count_in: u64,
+    table: view Huffman, recover_invalid: bool, start_len: u32) -> (u32, u64, u64, u64) fails { image.Error } {
+    let at = at_in
+    let buffer = buffer_in
+    let count = count_in
+    if count < 16 {
+        let (a, b, c) = refill_left(data, at, buffer, count, 16)?
+        at = a; buffer = b; count = c
+    }
+    if !table.built {
+        let first: u32 = 0
+        let index: u32 = 0
+        for len in 1..17u32 {
+            let entries = table.counts[len].to_u32()
+            if len >= start_len {
+                let need = len.to_u64()
+                if count < need { fail image.Error.Malformed }
+                let code = (buffer >> (64 - need)).to_u32()
+                if entries != 0 && code >= first && code < first + entries {
+                    let symbol_at = (index + code - first).to_u64()
+                    if symbol_at < table.symbols.len() {
+                        let symbol = table.symbols[symbol_at]
+                        return (((symbol.to_u32() << 16) | HUFF_UNPACKED), at, buffer << need, count - need)
+                    }
+                }
+            }
+            index += entries
+            first = (first + entries) << 1
+        }
+    } else {
+        for len in start_len..17u32 {
+            let need = len.to_u64()
+            if count < need { fail image.Error.Malformed }
+            let code = (buffer >> (64 - need)).to_i32()
+            if code <= table.maxcode[len] {
+                let symbol = table.symbols[(code + table.valoffset[len]).to_u64()]
+                return (((symbol.to_u32() << 16) | HUFF_UNPACKED), at, buffer << need, count - need)
+            }
+        }
+    }
+    if !recover_invalid { fail image.Error.Malformed }
+    buffer = buffer << 16
+    count -= 16
+    if count < 1 {
+        let (a, b, c) = refill_left(data, at, buffer, count, 16)?
+        at = a; buffer = b; count = c
+        if count < 1 { fail image.Error.Malformed }
+    }
+    buffer = buffer << 1
+    count -= 1
+    (HUFF_UNPACKED, at, buffer, count)
+}
+
+@cold
+@overflow(wrap)
+priv fn left_symbol(data: [u8], at_in: u64, buffer_in: u64, count_in: u64,
+    table: view Huffman, recover_invalid: bool) -> (u32, u64, u64, u64) fails { image.Error } {
+    let at = at_in
+    let buffer = buffer_in
+    let count = count_in
+    if !table.built {
+        let (entry, a, b, c) = left_long_code(data, at, buffer, count, table, recover_invalid, 1)?
+        return (entry, a, b, c)
+    }
+    if count < 10 {
+        let (a, b, c) = refill_left(data, at, buffer, count, 16)?
+        at = a; buffer = b; count = c
+    }
+    if count >= 10 {
+        let primary = table.prefix[(buffer >> 54)]
+        if (primary & HUFF_SLOW) == 0 {
+            let consumed = entry_consumed(primary)
+            return (primary, at, buffer << consumed, count - consumed)
+        }
+        if (primary & HUFF_SUBTABLE) != 0 {
+            if count < 16 {
+                let (a, b, c) = refill_left(data, at, buffer, count, 16)?
+                at = a; buffer = b; count = c
+            }
+            if count >= 16 {
+                let offset = (primary & 0x1ffu32).to_u64()
+                let ext = (buffer >> 48) & 63
+                let entry = table.secondary[(offset + ext) & 511]
+                if entry != 0 {
+                    let consumed = entry_consumed(entry)
+                    return (entry, at, buffer << consumed, count - consumed)
+                }
+            }
+        }
+        let (entry, a, b, c) = left_long_code(data, at, buffer, count, table, recover_invalid, 11)?
+        return (entry, a, b, c)
+    }
+    let (entry, a, b, c) = left_long_code(data, at, buffer, count, table, recover_invalid, 1)?
+    (entry, a, b, c)
+}
+
+@inline
+@overflow(wrap)
+priv fn receive_extend_left(data: [u8], at_in: u64, buffer_in: u64, count_in: u64,
+    size: u32) -> (i32, u64, u64, u64) fails { image.Error } {
+    let at = at_in
+    let buffer = buffer_in
+    let count = count_in
+    if size == 0 { return (0, at, buffer, count) }
+    if size > 16 { fail image.Error.Malformed }
+    if count < size.to_u64() {
+        let (a, b, c) = refill_left(data, at, buffer, count, 16)?
+        at = a; buffer = b; count = c
+        if count < size.to_u64() { fail image.Error.Malformed }
+    }
+    let raw = (buffer >> (64 - size.to_u64())).to_i32()
+    buffer = buffer << size.to_u64()
+    count -= size.to_u64()
+    (extend(raw, size), at, buffer, count)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn apply_ac_entry(data: [u8], entry: u32, mut s: Bits, mut coeffs: [i16; 256], mut k: u32) -> bool fails { image.Error } {
+    let run = (entry >> 20) & 15u32
+    let size = (entry >> 16) & 15u32
+    if size == 0 {
+        if run == 15 { k += 16; return k <= 63 }
+        return false
+    }
+    let at_k = k + run
+    if (entry & HUFF_UNPACKED) == 0 {
+        coeffs[natural_order_wide(at_k)] = entry_packed(entry).to_i16()
+    } else {
+        let (d, a3, b3, c3) = receive_extend_left(data, s.at, s.buffer, s.count, size)?
+        s.at = a3; s.buffer = b3; s.count = c3
+        coeffs[natural_order_wide(at_k)] = d.to_i16()
+    }
+    k = at_k + 1
+    at_k < 63
+}
+
+@inline
+@overflow(wrap)
+priv fn baseline_block(data: [u8], mut bits: Bits, mut coeffs: [i16; 256], dc: view Huffman, ac: view Huffman, pred: i32) -> i32 fails { image.Error } {
+    for i in 0..64u32 { coeffs[i] = 0 }
+    let s = bits
+    let (dc_entry, a0, b0, c0) = left_symbol(data, s.at, s.buffer, s.count, dc, true)?
+    s.at = a0; s.buffer = b0; s.count = c0
+    let dc_size = entry_symbol(dc_entry).to_u32()
+    let diff: i32 = 0
+    if (dc_entry & HUFF_UNPACKED) == 0 {
+        diff = entry_packed(dc_entry)
+    } else if dc_size != 0 {
+        let (d, a1, b1, c1) = receive_extend_left(data, s.at, s.buffer, s.count, dc_size)?
+        diff = d; s.at = a1; s.buffer = b1; s.count = c1
+    }
+    let next = pred.wrapping_add(diff)
+    coeffs[0] = next.to_i16()
+    let k: u32 = 1
+    loop {
+        if s.count < 10 {
+            let (a, b, c) = refill_left(data, s.at, s.buffer, s.count, 16)?
+            s.at = a; s.buffer = b; s.count = c
+        }
+        if ac.built && s.count >= 10 {
+            let primary = ac.prefix[(s.buffer >> 54)]
+            if (primary & HUFF_SLOW) == 0 {
+                let consumed = ((primary >> 24) & 15).to_u64()
+                s.buffer = s.buffer << consumed
+                s.count -= consumed
+                if !apply_ac_entry(data, primary, mut s, mut coeffs, mut k)? { break }
+                continue
+            }
+            if (primary & HUFF_SUBTABLE) != 0 {
+                if s.count < 16 {
+                    let (a, b, c) = refill_left(data, s.at, s.buffer, s.count, 16)?
+                    s.at = a; s.buffer = b; s.count = c
+                }
+                if s.count >= 16 {
+                    let offset = (primary & 0x1ffu32).to_u64()
+                    let ext = (s.buffer >> 48) & 63
+                    let secondary = ac.secondary[(offset + ext) & 511]
+                    if secondary != 0 {
+                        let consumed = entry_consumed(secondary)
+                        s.buffer = s.buffer << consumed
+                        s.count -= consumed
+                        if !apply_ac_entry(data, secondary, mut s, mut coeffs, mut k)? { break }
+                        continue
+                    }
+                }
+            }
+        }
+        let (entry, a2, b2, c2) = left_symbol(data, s.at, s.buffer, s.count, ac, true)?
+        s.at = a2; s.buffer = b2; s.count = c2
+        if !apply_ac_entry(data, entry, mut s, mut coeffs, mut k)? { break }
+    }
+    bits.at = s.at
+    bits.buffer = s.buffer
+    bits.count = s.count
+    next
+}
+priv fn dc_first(data: [u8], mut bits: Bits, end: u64, mut coeffs: Vec<i16>, base: u64, table: view Huffman, al: u32, pred: i32) -> i32 fails { image.Error } {
+    let entry = short_symbol(data, mut bits, end, table, false)?
+    let size = entry_symbol(entry).to_u32()
+    let diff: i32 = if (entry & HUFF_UNPACKED) == 0 {
+        entry_packed(entry)
+    } else {
+        receive_extend(data, mut bits, end, size)?
+    }
+    let next = try { pred.checked_add(diff)? } catch { std.Overflow { .. } => fail image.Error.Malformed }
+    coeffs[base] = (next << al.to_i32()).to_i16()
+    next
+}
+
+priv fn dc_refine(data: [u8], mut bits: Bits, end: u64, mut coeffs: Vec<i16>, base: u64, al: u32) fails { image.Error } {
+    if read_bits(data, mut bits, end, 1)? != 0 {
+        coeffs[base] = (coeffs[base].to_i32() | (1i32 << al.to_i32())).to_i16()
+    }
+}
+
+priv fn ac_first(data: [u8], mut bits: Bits, end: u64, mut coeffs: Vec<i16>, base: u64, table: view Huffman, ss: u32, se: u32, al: u32, mut eobrun: u32) fails { image.Error } {
+    if se > 63 { fail image.Error.Malformed }
+    if eobrun > 0 { eobrun -= 1; return }
+    let k = ss
+    while k <= se {
+        let entry = short_symbol(data, mut bits, end, table, false)?
+        let symbol = entry_symbol(entry)
+        let run = (symbol >> 4).to_u32()
+        let size = (symbol & 15).to_u32()
+        if size != 0 {
+            k += run
+            if k > se { fail image.Error.Malformed }
+            let raw: i32 = if (entry & HUFF_UNPACKED) == 0 {
+                entry_packed(entry)
+            } else {
+                receive_extend(data, mut bits, end, size)?
+            }
+            let value = raw << al.to_i32()
+            coeffs[base + natural_order(k).to_u64()] = value.to_i16()
+            k += 1
+            continue
+        }
+        if run == 15 { k += 16; continue }
+        eobrun = 1u32 << run
+        if run > 0 { eobrun += read_bits(data, mut bits, end, run)? }
+        eobrun -= 1
+        break
+    }
+}
+
+@inline
+priv fn correction_bit(data: [u8], mut bits: Bits, end: u64, mut coeffs: Vec<i16>, at: u64, p1: i32, m1: i32) fails { image.Error } {
+    if coeffs[at] != 0 && read_bits(data, mut bits, end, 1)? != 0 {
+        let current = coeffs[at].to_i32()
+        if current & p1 == 0 { coeffs[at] = (current + (if current >= 0 { p1 } else { m1 })).to_i16() }
+    }
+}
+
+priv fn ac_refine(data: [u8], mut bits: Bits, end: u64, mut coeffs: Vec<i16>, base: u64, table: view Huffman, ss: u32, se: u32, al: u32, mut eobrun: u32) fails { image.Error } {
+    if se > 63 { fail image.Error.Malformed }
+    let p1 = 1i32 << al.to_i32()
+    let m1 = -p1
+    let k = ss
+    if eobrun == 0 {
+        while k <= se {
+            let entry = short_symbol(data, mut bits, end, table, false)?
+            let symbol = entry_symbol(entry)
+            let run = (symbol >> 4).to_u32()
+            let size = (symbol & 15).to_u32()
+            let new_value: i32 = 0
+            if size != 0 {
+                if size != 1 { fail image.Error.Malformed }
+                if (entry & HUFF_UNPACKED) == 0 {
+                    new_value = if entry_packed(entry) > 0 { p1 } else { m1 }
+                } else {
+                    new_value = if read_bits(data, mut bits, end, 1)? != 0 { p1 } else { m1 }
+                }
+            } else if run != 15 {
+                eobrun = 1u32 << run
+                if run > 0 { eobrun += read_bits(data, mut bits, end, run)? }
+                break
+            }
+            if new_value != 0 {
+                let avail: u32 = 0
+                let scan_k = k
+                while scan_k <= se && avail <= run {
+                    if coeffs[base + natural_order(scan_k).to_u64()] == 0 { avail += 1 }
+                    scan_k += 1
+                }
+                if avail <= run { fail image.Error.Malformed }
+            }
+            let zeros = run
+            while k <= se {
+                let at = base + natural_order(k).to_u64()
+                if coeffs[at] != 0 {
+                    correction_bit(data, mut bits, end, mut coeffs, at, p1, m1)?
+                } else {
+                    if zeros == 0 { break }
+                    zeros -= 1
+                }
+                k += 1
+            }
+            if new_value != 0 {
+                if k > se { fail image.Error.Malformed }
+                coeffs[base + natural_order(k).to_u64()] = new_value.to_i16()
+            }
+            k += 1
+        }
+    }
+    if eobrun > 0 {
+        while k <= se {
+            correction_bit(data, mut bits, end, mut coeffs, base + natural_order(k).to_u64(), p1, m1)?
+            k += 1
+        }
+        eobrun -= 1
+    }
+}
+
+priv fn advance_scan_work(work: u64, amount: u64, max_work: u64) -> u64 fails { image.Error } {
+    if work > max_work || amount > max_work - work { fail image.Error.Malformed }
+    work + amount
+}

@@ -1,0 +1,458 @@
+namespace image
+
+@inline
+priv fn be16(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u16_be(data, at).to_u32()
+}
+
+@inline
+priv fn be32(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(data, at)
+}
+
+@inline
+priv fn le16(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u16_le(data, at).to_u32()
+}
+
+@inline
+priv fn le24(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u24_le(data, at)
+}
+
+@inline
+priv fn le32(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(data, at)
+}
+
+pub fn new_header(format: Format, w: u32, h: u32, channels: u8, has_alpha: bool, caps: Caps) -> Header fails { Error } {
+    if w == 0 || h == 0 { fail Error.Malformed }
+    if h.to_u64() > caps.max_pixels / w.to_u64() { fail Error.PixelLimit { w, h } }
+    Header { format, w, h, channels, has_alpha }
+}
+
+priv fn require(data: [u8], at: u64, count: u64) fails { Error } {
+    if at > data.len || count > data.len - at { fail Error.Malformed }
+}
+
+priv fn png_chunk_type_valid(data: [u8], at: u64) -> bool {
+    for i in 0..4 {
+        let c = data[at + i]
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return false }
+    }
+    data[at + 2] & 0x20 == 0
+}
+
+pub fn probe(bytes: [u8], caps: Caps) -> Option<Header> {
+    (try inspect(bytes, caps)).ok()
+}
+
+/// Keep the offsets learned while validating a container. Decode and
+/// normalize consume the same descriptor that inspect projects to Header.
+@derive(Copy, Eq)
+pub struct WebpFrame {
+    priv at: u64,
+    priv len: u64,
+    priv alpha_at: u64,
+    priv alpha_len: u64,
+    priv left: u32,
+    priv top: u32,
+    priv w: u32,
+    priv h: u32,
+    priv blend: bool,
+}
+
+pub enum Raster {
+    Png(PngFrame),
+    Jpeg(jpeg.Frame),
+    Bmp,
+    Qoi,
+    Gif,
+    Vp8(WebpFrame),
+    Vp8L(WebpFrame),
+    Ppm { maxval: u32, cursor: PpmCursor },
+}
+
+pub struct Source {
+    priv header: Header,
+    priv raster: Raster,
+    priv byte_len: u64,
+    priv ppm_plain: bool = false,
+}
+
+priv fn is_jpeg(bytes: [u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8
+}
+
+priv fn is_webp(bytes: [u8]) -> bool {
+    bytes.len() >= 12 && std.bytes.eq(bytes[0..4], b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
+}
+
+pub fn inspect(bytes: [u8], caps: Caps) -> Header fails { Error } {
+    if is_jpeg(bytes) { return jpeg.inspect_header(bytes, caps)? }
+    image_source(bytes, caps)?.header
+}
+
+/// Checks `bytes` and returns a `Source` for [[decode_source]], which needs the same `bytes`.
+pub fn image_source(bytes: [u8], caps: Caps) -> Source fails { Error } {
+    if bytes.len >= 4 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        return png_source(bytes, caps)?
+    }
+    if is_jpeg(bytes) {
+        let (header, frame) = jpeg.read_frame(bytes, caps)?
+        return Source { header, raster: .Jpeg(move frame), byte_len: bytes.len }
+    }
+    if bytes.len >= 3 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' {
+        return Source { header: gif_header(bytes, caps)?, raster: .Gif, byte_len: bytes.len }
+    }
+    if bytes.len >= 4 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' {
+        return webp_source(bytes, caps)?
+    }
+    if bytes.len >= 2 && bytes[0] == 'B' && bytes[1] == 'M' {
+        return Source { header: bmp_header(bytes, caps)?, raster: .Bmp, byte_len: bytes.len }
+    }
+    if bytes.len >= 4 && bytes[0..4].eq(b"qoif") { return Source { header: qoi_header(bytes, caps)?, raster: .Qoi, byte_len: bytes.len } }
+    if bytes.len() >= 2 && bytes[0] == 'P' && (bytes[1] == '3' || bytes[1] == '6') {
+        let (header, maxval, cursor) = ppm_layout(bytes, caps)?
+        return Source { header, raster: .Ppm { maxval, cursor }, byte_len: bytes.len, ppm_plain: bytes[1] == '3' }
+    }
+    fail Error.Unsupported
+}
+
+/// The probe validates the pre-IDAT chunks. Keep their byte ranges rather
+/// than copying a palette or asking decode to rediscover it.
+@derive(Copy)
+pub struct PngChunk { priv payload: u64, priv len: u64 }
+
+@derive(Copy)
+pub struct PngFrame {
+    priv depth: u8,
+    priv color: u8,
+    priv interlace: u8,
+    priv palette: Option<PngChunk>,
+    priv transparency: Option<PngChunk>,
+    priv idat: PngChunk,
+    priv chunks: u64,
+}
+
+priv fn png_chunk_in_bounds(chunk: PngChunk, data: [u8]) -> bool {
+    chunk.payload >= 4 && chunk.payload <= data.len && chunk.len <= data.len - chunk.payload
+        && data.len - chunk.payload - chunk.len >= 4
+}
+
+pub fn png_chunk(data: [u8], at: u64) -> PngChunk fails { Error } {
+    require(data, at, 8)?
+    let len = be32(data, at).to_u64()
+    if len >= 0x80000000 || !png_chunk_type_valid(data, at + 4) { fail Error.Malformed }
+    let payload = at + 8
+    require(data, payload, len + 4)?
+    PngChunk { payload, len }
+}
+
+pub fn PngChunk.check_crc(chunk: PngChunk, data: [u8]) fails { Error } {
+    if !png_chunk_in_bounds(chunk, data) { fail Error.Malformed }
+    let end = chunk.payload + chunk.len
+    if be32(data, end) != std.hash.crc32(data[chunk.payload - 4..end]) { fail Error.Malformed }
+}
+
+priv fn png_ihdr(data: [u8], caps: Caps) -> (Header, u8, u8, u8) fails { Error } {
+    require(data, 0, 33)?
+    if !std.bytes.eq(data[0..8], b"\x89PNG\x0d\x0a\x1a\x0a") { fail Error.Malformed }
+    if be32(data, 8) != 13 || !std.bytes.eq(data[12..16], b"IHDR") { fail Error.Malformed }
+    if be32(data, 29) != std.hash.crc32(data[12..29]) { fail Error.Malformed }
+    let w = be32(data, 16)
+    let h = be32(data, 20)
+    if w > 0x7fffffff || h > 0x7fffffff { fail Error.Malformed }
+    let depth = data[24]
+    let color = data[25]
+    let interlace = data[28]
+    if data[26] != 0 || data[27] != 0 || interlace > 1 { fail Error.Malformed }
+    let valid_depth = match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        _ => false,
+    }
+    if !valid_depth { fail Error.Unsupported }
+    let channels: u8 = match color { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 }
+    (new_header(.Png, w, h, channels, color == 4 || color == 6, caps)?, depth, color, interlace)
+}
+
+priv fn png_source(data: [u8], caps: Caps) -> Source fails { Error } {
+    let (initial, depth, color, interlace) = png_ihdr(data, caps)?
+    let at: u64 = 33
+    let chunks: u64 = 0
+    let palette: Option<PngChunk> = .None
+    let transparency: Option<PngChunk> = .None
+    let palette_entries: Option<u32> = .None
+    while true {
+        chunks += 1
+        if chunks > caps.max_chunks { fail Error.Malformed }
+        let chunk = png_chunk(data, at)?
+        let name = data[at + 4..chunk.payload]
+        if name.eq(b"IHDR") || name.eq(b"IEND") { fail Error.Malformed }
+        if name.eq(b"PLTE") {
+            if palette is .Some(_) || transparency is .Some(_) { fail Error.Malformed }
+            let .Some(entries) = png_plte_entries(color, depth, chunk.len) else { fail Error.Malformed }
+            chunk.check_crc(data)?
+            palette = .Some(chunk)
+            palette_entries = .Some(entries)
+        } else if name.eq(b"tRNS") {
+            if transparency is .Some(_) || !png_trns_len_ok(color, chunk.len, palette_entries) { fail Error.Malformed }
+            chunk.check_crc(data)?
+            transparency = .Some(chunk)
+        } else if name.eq(b"IDAT") {
+            if color == 3 && palette is .None { fail Error.Malformed }
+            let header = Header { has_alpha: initial.has_alpha || transparency is .Some(_), ..initial }
+            let frame = PngFrame { depth, color, interlace, palette, transparency, idat: chunk, chunks }
+            return Source { header, raster: .Png(frame), byte_len: data.len }
+        } else if name[0] & 0x20 == 0 {
+            fail Error.Unsupported
+        }
+        at = chunk.payload + chunk.len + 4
+    }
+    fail Error.Malformed
+}
+
+priv fn gif_header(data: [u8], caps: Caps) -> Header fails { Error } {
+    require(data, 0, 13)?
+    if !std.bytes.eq(data[0..6], b"GIF87a") && !std.bytes.eq(data[0..6], b"GIF89a") { fail Error.Malformed }
+    let w = le16(data, 6)
+    let h = le16(data, 8)
+    let initial = new_header(.Gif, w, h, 1, false, caps)?
+    let packed = data[10]
+    let at: u64 = 13
+    if packed & 0x80 != 0 {
+        let table_len: u64 = 3 * (1u64 << ((packed & 7) + 1))
+        require(data, at, table_len)?
+        at += table_len
+    }
+    let alpha = false
+    let blocks: u64 = 0
+    while true {
+        blocks += 1
+        if blocks > caps.max_chunks { fail Error.Malformed }
+        require(data, at, 1)?
+        let introducer = data[at]
+        at += 1
+        if introducer == 0x2c {
+            require(data, at, 9)?
+            let left = le16(data, at)
+            let top = le16(data, at + 2)
+            let frame_w = le16(data, at + 4)
+            let frame_h = le16(data, at + 6)
+            if frame_w == 0 || frame_h == 0 || left > w || top > h
+                || frame_w > w - left || frame_h > h - top { fail Error.Malformed }
+            let image_packed = data[at + 8]
+            at += 9
+            if image_packed & 0x80 != 0 {
+                let table_len: u64 = 3 * (1u64 << ((image_packed & 7) + 1))
+                require(data, at, table_len)?
+                at += table_len
+            }
+            return Header { has_alpha: alpha, ..initial }
+        }
+        if introducer == 0x21 {
+            require(data, at, 1)?
+            let label = data[at]
+            at += 1
+            if label == 0xf9 {
+                require(data, at, 6)?
+                if data[at] != 4 || data[at + 5] != 0 { fail Error.Malformed }
+                alpha = data[at + 1] & 1 != 0
+                at += 6
+                continue
+            }
+            gif_skip_subblocks(data, mut at, caps, mut blocks)?
+            if label == 0x01 { alpha = false }
+            continue
+        }
+        fail Error.Malformed
+    }
+    fail Error.Malformed
+}
+
+priv fn gif_skip_subblocks(data: [u8], mut at: u64, caps: Caps, mut blocks: u64) fails { Error } {
+    while true {
+        blocks += 1
+        if blocks > caps.max_chunks { fail Error.Malformed }
+        require(data, at, 1)?
+        let len = data[at].to_u64()
+        at += 1
+        if len == 0 { return }
+        require(data, at, len)?
+        at += len
+    }
+}
+
+priv fn bmp_header(data: [u8], caps: Caps) -> Header fails { Error } {
+    require(data, 0, 26)?
+    let dib = le32(data, 14)
+    let pixel_offset = le32(data, 10)
+    if dib == 12 {
+        if pixel_offset < 26 || pixel_offset.to_u64() > data.len { fail Error.Malformed }
+        let w = le16(data, 18)
+        let h = le16(data, 20)
+        if le16(data, 22) != 1 { fail Error.Malformed }
+        let bits = le16(data, 24)
+        if bits != 1 && bits != 4 && bits != 8 && bits != 24 { fail Error.Unsupported }
+        return new_header(.Bmp, w, h, if bits == 24 { 3 } else { 1 }, false, caps)?
+    }
+    if dib != 40 && dib != 52 && dib != 56 && dib != 108 && dib != 124 {
+        fail Error.Unsupported
+    }
+    require(data, 0, 14 + dib.to_u64())?
+    let compression = le32(data, 30)
+    let header_bytes = if dib == 40 && compression == 3 { 66 } else { 14 + dib }
+    require(data, 0, header_bytes.to_u64())?
+    if pixel_offset < header_bytes || pixel_offset.to_u64() > data.len { fail Error.Malformed }
+    let raw_w = le32(data, 18)
+    let raw_h = le32(data, 22)
+    if raw_w == 0 || raw_w > 0x7fffffff || raw_h == 0 || raw_h == 0x80000000 { fail Error.Malformed }
+    let w = raw_w
+    let h = if raw_h > 0x7fffffff { (~raw_h) + 1 } else { raw_h }
+    if le16(data, 26) != 1 { fail Error.Malformed }
+    let bits = le16(data, 28)
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 && bits != 24 && bits != 32 {
+        fail Error.Unsupported
+    }
+    if compression > 3 { fail Error.Unsupported }
+    if (compression == 1 && bits != 8) || (compression == 2 && bits != 4) { fail Error.Unsupported }
+    if compression == 3 && bits != 16 && bits != 32 { fail Error.Unsupported }
+    if raw_h > 0x7fffffff && compression != 0 && compression != 3 { fail Error.Malformed }
+    let alpha = compression == 3 && dib >= 56 && (bits == 16 || bits == 32) && le32(data, 66) != 0
+    let channels: u8 = if bits >= 16 { if alpha { 4 } else { 3 } } else { 1 }
+    new_header(.Bmp, w, h, channels, alpha, caps)?
+}
+
+priv fn webp_source(data: [u8], caps: Caps) -> Source fails { Error } {
+    require(data, 0, 12)?
+    if !std.bytes.eq(data[8..12], b"WEBP") { fail Error.Unsupported }
+    require(data, 0, 20)?
+    let riff_size = le32(data, 4).to_u64()
+    if riff_size < 12 || riff_size > data.len - 8 { fail Error.Malformed }
+    let riff_end = 8 + riff_size
+    let at: u64 = 12
+    let chunks: u64 = 0
+    let extended: Option<Header> = .None
+    let animation = false
+    let saw_anim = false
+    let alpha_at: u64 = 0
+    let alpha_len: u64 = 0
+    while at < riff_end {
+        chunks += 1
+        if chunks > caps.max_chunks { fail Error.Malformed }
+        if riff_end - at < 8 { fail Error.Malformed }
+        let len = le32(data, at + 4).to_u64()
+        let payload = at + 8
+        let padded = len + (len & 1)
+        if padded > riff_end - payload { fail Error.Malformed }
+        let is_vp8 = std.bytes.eq(data[at..at + 4], b"VP8 ")
+        let is_vp8l = std.bytes.eq(data[at..at + 4], b"VP8L")
+        let is_vp8x = std.bytes.eq(data[at..at + 4], b"VP8X")
+        if at == 12 && !is_vp8 && !is_vp8l && !is_vp8x { fail Error.Malformed }
+        if is_vp8x {
+            if at != 12 || len != 10 || extended is .Some(_) { fail Error.Malformed }
+            if data[payload] & 0xc1 != 0 || data[payload + 1] != 0
+                || data[payload + 2] != 0 || data[payload + 3] != 0 { fail Error.Malformed }
+            let w = le24(data, payload + 4) + 1
+            let h = le24(data, payload + 7) + 1
+            if h.to_u64() > 0xffffffff / w.to_u64() { fail Error.Malformed }
+            let alpha = data[payload] & 0x10 != 0
+            animation = data[payload] & 0x02 != 0
+            extended = .Some(new_header(.Webp, w, h, if alpha { 4 } else { 3 }, alpha, caps)?)
+        } else if is_vp8 || is_vp8l {
+            let decoded = if is_vp8 { webp_vp8_header(data, payload, len, caps)? }
+                else { webp_vp8l_header(data, payload, len, caps)? }
+            let header = decoded
+            if extended is .Some(canvas) {
+                if animation || decoded.w != canvas.w || decoded.h != canvas.h { fail Error.Malformed }
+                if is_vp8l && alpha_at != 0 { fail Error.Malformed }
+                let alpha = if is_vp8 { alpha_at != 0 } else { decoded.has_alpha }
+                if alpha != canvas.has_alpha { fail Error.Malformed }
+                header = canvas
+            }
+            let frame = WebpFrame { at: payload, len, alpha_at, alpha_len,
+                left: 0, top: 0, w: header.w, h: header.h, blend: false }
+            let raster: Raster = if is_vp8 { .Vp8(frame) } else { .Vp8L(frame) }
+            return Source { header, raster, byte_len: data.len }
+        } else if std.bytes.eq(data[at..at + 4], b"ALPH") {
+            if extended is .None || animation || alpha_at != 0 || len == 0 { fail Error.Malformed }
+            alpha_at = payload
+            alpha_len = len
+        } else if std.bytes.eq(data[at..at + 4], b"ANIM") {
+            if extended is .None || !animation || saw_anim || alpha_at != 0 || len != 6 { fail Error.Malformed }
+            saw_anim = true
+        } else if std.bytes.eq(data[at..at + 4], b"ANMF") {
+            let .Some(canvas) = extended else { fail Error.Malformed }
+            if !animation || !saw_anim || alpha_at != 0 || len <= 16 || data[payload + 15] & 0xfc != 0 { fail Error.Malformed }
+            let x = le24(data, payload) * 2
+            let y = le24(data, payload + 3) * 2
+            let w = le24(data, payload + 6) + 1
+            let h = le24(data, payload + 9) + 1
+            if x > canvas.w || y > canvas.h || w > canvas.w - x || h > canvas.h - y { fail Error.Malformed }
+            let frame_end = payload + len
+            let frame_at = payload + 16
+            let raster: Option<Raster> = .None
+            while frame_at < frame_end {
+                chunks += 1
+                if chunks > caps.max_chunks { fail Error.Malformed }
+                if frame_end - frame_at < 8 { fail Error.Malformed }
+                let child_len = le32(data, frame_at + 4).to_u64()
+                let child = frame_at + 8
+                let padded = child_len + (child_len & 1)
+                if padded > frame_end - child { fail Error.Malformed }
+                let is_vp8 = std.bytes.eq(data[frame_at..frame_at + 4], b"VP8 ")
+                let is_vp8l = std.bytes.eq(data[frame_at..frame_at + 4], b"VP8L")
+                let is_alph = std.bytes.eq(data[frame_at..frame_at + 4], b"ALPH")
+                let found = raster is .Some(_)
+                if found && (is_vp8 || is_vp8l || is_alph || std.bytes.eq(data[frame_at..frame_at + 4], b"VP8X")
+                    || std.bytes.eq(data[frame_at..frame_at + 4], b"ANIM") || std.bytes.eq(data[frame_at..frame_at + 4], b"ANMF")) { fail Error.Malformed }
+                if !found && is_alph {
+                    if child_len == 0 || alpha_at != 0 || !canvas.has_alpha { fail Error.Malformed }
+                    alpha_at = child
+                    alpha_len = child_len
+                } else if !found && (is_vp8 || is_vp8l) {
+                    if is_vp8l && alpha_at != 0 { fail Error.Malformed }
+                    let decoded = if is_vp8 { webp_vp8_header(data, child, child_len, caps)? }
+                        else { webp_vp8l_header(data, child, child_len, caps)? }
+                    if decoded.w != w || decoded.h != h { fail Error.Malformed }
+                    if is_vp8l && decoded.has_alpha && !canvas.has_alpha { fail Error.Malformed }
+                    let frame = WebpFrame { at: child, len: child_len, alpha_at, alpha_len,
+                        left: x, top: y, w, h, blend: data[payload + 15] & 2 == 0 }
+                    raster = if is_vp8 { .Some(.Vp8(frame)) } else { .Some(.Vp8L(frame)) }
+                } else if !found {
+                    fail Error.Unsupported
+                }
+                frame_at = child + padded
+            }
+            let .Some(body) = move raster else { fail Error.Malformed }
+            return Source { header: canvas, raster: body, byte_len: data.len }
+        }
+        at = payload + padded
+    }
+    fail Error.Malformed
+}
+
+priv fn webp_vp8_header(data: [u8], at: u64, len: u64, caps: Caps) -> Header fails { Error } {
+    if len < 10 { fail Error.Malformed }
+    let tag = le24(data, at)
+    if tag & 1 != 0 || (tag >> 1) & 7 > 3 || tag & 0x10 == 0
+        || 10 + (tag >> 5).to_u64() > len
+        || data[at + 3] != 0x9d || data[at + 4] != 0x01 || data[at + 5] != 0x2a {
+        fail Error.Malformed
+    }
+    let w = le16(data, at + 6) & 0x3fff
+    let h = le16(data, at + 8) & 0x3fff
+    new_header(.Webp, w, h, 3, false, caps)?
+}
+
+priv fn webp_vp8l_header(data: [u8], at: u64, len: u64, caps: Caps) -> Header fails { Error } {
+    if len < 5 || data[at] != 0x2f { fail Error.Malformed }
+    let bits = le32(data, at + 1)
+    if bits >> 29 != 0 { fail Error.Unsupported }
+    let w = (bits & 0x3fff) + 1
+    let h = ((bits >> 14) & 0x3fff) + 1
+    let alpha = bits & 0x10000000 != 0
+    new_header(.Webp, w, h, if alpha { 4 } else { 3 }, alpha, caps)?
+}

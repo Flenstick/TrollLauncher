@@ -1,0 +1,494 @@
+/// Dispatch JPEG scans and decode baseline and progressive scan segments.
+namespace image.jpeg
+
+@inline(always)
+@overflow(wrap)
+priv fn refine_nz(buf: u64, v: i32, p1: i32) -> i16 {
+    let sign = v >> 31
+    if (v & p1) == 0 { (v + (((p1 ^ sign) - sign) & (buf.to_i64() >> 63).to_i32())).to_i16() } else { v.to_i16() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_eob(seg: [u8], at: u64, buf: u64, cnt: u64, run: u32) -> (u32, u64, u64, u64) fails { image.Error } {
+    if run == 0 { return (1, at, buf, cnt) }
+    let r = run.to_u64(); let (a, b, c) = ensure_bits(seg, at, buf, cnt, r)?
+    ((1u32 << run) + (b >> (64 - r)).to_u32(), a, b << r, c - r)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn fast_refill_16(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64) -> (u64, u64, u64) fails { image.Error } {
+    if seg.len() >= 8 && at_in <= seg.len() - 8 {
+        let word = std.bytes.load_u64_le(seg, at_in)
+        if ((~word).wrapping_sub(0x0101010101010101) & word & 0x0000_8080_8080_8080) == 0 {
+            let chunk = (word.swap_bytes() & 0xffff_ffff_ffff_0000) >> cnt_in
+            return (at_in + 6, buf_in | chunk, cnt_in + 48)
+        }
+    }
+    refill_left_tail(seg, at_in, buf_in, cnt_in, 16)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_huff_prog(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64, tbl: view Huffman) -> (u32, u64, u64, u64) fails { image.Error } {
+    let at = at_in; let buf = buf_in; let cnt = cnt_in
+    if cnt < 16 { let (a, b, c) = fast_refill_16(seg, at, buf, cnt)?; at = a; buf = b; cnt = c }
+    if cnt >= 16 {
+        let e = tbl.prefix[buf >> 54]
+        if (e & HUFF_SLOW) == 0 { let n = ((e >> 24) & 15).to_u64(); return (e, at, buf << n, cnt - n) }
+    }
+    huff_built(seg, at, buf, cnt, tbl, false)?
+}
+
+/// In-lane AVX2 32-lane zero bitmask over arbitrary signed `i16` (including `-32768`).
+/// Returns bytes in `[lo[0..8], hi[0..8], lo[8..16], hi[8..16]]` order so `vpackuswb`
+/// packs directly without cross-lane `vpermq`.
+@inline(always)
+@overflow(wrap)
+priv fn signed_zero_mask32_inlane(lo: simd<i16, 16>, hi: simd<i16, 16>) -> u64 {
+    let z = std.simd.i16x16.splat(0i16)
+    let one = std.simd.i16x16.splat(1i16)
+    let a = std.simd.i16x16.select(lo == z, z, one).to_array()
+    let b = std.simd.i16x16.select(hi == z, z, one).to_array()
+    let packed = std.simd.u8x32.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(),
+        a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        b[0].to_u8(), b[1].to_u8(), b[2].to_u8(), b[3].to_u8(),
+        b[4].to_u8(), b[5].to_u8(), b[6].to_u8(), b[7].to_u8(),
+        a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(),
+        a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+        b[8].to_u8(), b[9].to_u8(), b[10].to_u8(), b[11].to_u8(),
+        b[12].to_u8(), b[13].to_u8(), b[14].to_u8(), b[15].to_u8(),
+    ])
+    std.simd.boolx32.bitmask(packed == std.simd.u8x32.splat(0u8)).to_u64()
+}
+
+/// Zigzag-ordered bitmask of nonzero AC coefficients in `coeffs[base..base + 64]`.
+@inline(always)
+@overflow(wrap)
+pub fn block_ac_nz_mask(coeffs: [i16], base: u64, positions: view [u64; 2048]) -> u64 {
+    if coeffs.len() < 64u64 || base > coeffs.len() - 64u64 { return 0u64 }
+    let blk: [i16] = coeffs[base..base + 64u64]
+    block_ac_nz_mask_banded(blk, positions, 63u32)
+}
+
+/// Zigzag-ordered bitmask of nonzero AC coefficients in `blk[0..64]`, skipping rows 4..7
+/// when `se <= 9` (since `max(ZIGZAG[1..=9]) = 24 < 32`).
+@inline(always)
+@overflow(wrap)
+pub fn block_ac_nz_mask_banded(blk: [i16], positions: view [u64; 2048], se: u32) -> u64 {
+    if blk.len() < 64u64 { return 0u64 }
+    let m0 = signed_zero_mask32_inlane(std.simd.i16x16.load_slice(blk, 0u64), std.simd.i16x16.load_slice(blk, 16u64))
+    if se <= 9u32 {
+        if (m0 | 1u64) == 0xffff_ffffu64 { return 0u64 }
+        return positions[m0 & 255u64]
+            | positions[512u64 + ((m0 >> 8u64) & 255u64)]
+            | positions[256u64 + ((m0 >> 16u64) & 255u64)]
+            | positions[768u64 + ((m0 >> 24u64) & 255u64)]
+    }
+    let m1 = signed_zero_mask32_inlane(std.simd.i16x16.load_slice(blk, 32u64), std.simd.i16x16.load_slice(blk, 48u64))
+    if (m0 | 1u64) == 0xffff_ffffu64 && m1 == 0xffff_ffffu64 { return 0u64 }
+    positions[m0 & 255u64]
+        | positions[512u64 + ((m0 >> 8u64) & 255u64)]
+        | positions[256u64 + ((m0 >> 16u64) & 255u64)]
+        | positions[768u64 + ((m0 >> 24u64) & 255u64)]
+        | positions[1024u64 + (m1 & 255u64)]
+        | positions[1536u64 + ((m1 >> 8u64) & 255u64)]
+        | positions[1280u64 + ((m1 >> 16u64) & 255u64)]
+        | positions[1792u64 + ((m1 >> 24u64) & 255u64)]
+}
+
+@cold
+@overflow(wrap)
+pub fn refine_mask_bits_slow(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64,
+    mut coeffs: [i16], base: u64, mask_in: u64, p1: i32) -> (u64, u64, u64) fails { image.Error } {
+    if coeffs.len() < 64u64 || base > coeffs.len() - 64u64 { fail image.Error.Malformed }
+    let at = at_in; let buf = buf_in; let cnt = cnt_in; let m = mask_in
+    while m != 0u64 {
+        let j = m.trailing_zeros().to_u32()
+        m = m & m.wrapping_sub(1u64)
+        let idx = base + natural_order(j).to_u64()
+        if cnt == 0u64 {
+            let (a, b, c) = fast_refill_16(seg, at, buf, cnt)?
+            at = a; buf = b; cnt = c
+            if cnt == 0u64 { fail image.Error.Malformed }
+        }
+        coeffs[idx] = refine_nz(buf, coeffs[idx].to_i32(), p1)
+        buf = buf << 1u64; cnt -= 1u64
+    }
+    (at, buf, cnt)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn refine_mask_bits(seg: [u8], at_in: u64, buf_in: u64, cnt_in: u64,
+    mut coeffs: [i16], base: u64, mask_in: u64, p1: i32) -> (u64, u64, u64) fails { image.Error } {
+    if coeffs.len() < 64u64 || base > coeffs.len() - 64u64 { fail image.Error.Malformed }
+    if cnt_in > 64u64 { fail image.Error.Malformed }
+    let at = at_in; let buf = buf_in; let cnt = cnt_in; let m = mask_in
+    let need = m.popcount()
+    if cnt < need {
+        if cnt <= 56u64 && seg.len() >= 8u64 && at <= seg.len() - 8u64 {
+            let word = std.bytes.load_u64_le(seg, at)
+            if ((~word).wrapping_sub(0x0101010101010101u64) & word & 0x8080808080808080u64) == 0u64 {
+                let nbits = (64u64 - cnt) & 56u64
+                if nbits == 0u64 {
+                    at += 8u64; buf = word.swap_bytes(); cnt = 64u64
+                } else {
+                    let mask = 0xffff_ffff_ffff_ffffu64 << (64u64 - nbits)
+                    buf |= (word.swap_bytes() & mask) >> cnt
+                    at += nbits >> 3u64
+                    cnt += nbits
+                }
+            } else if cnt <= 16u64 {
+                let (a, b, c) = fast_refill_16(seg, at, buf, cnt)?
+                at = a; buf = b; cnt = c
+            }
+        } else if cnt <= 16u64 {
+            let (a, b, c) = fast_refill_16(seg, at, buf, cnt)?
+            at = a; buf = b; cnt = c
+        }
+        if cnt < need {
+            return refine_mask_bits_slow(seg, at, buf, cnt, mut coeffs, base, m, p1)?
+        }
+    }
+    while m != 0u64 {
+        let j = m.trailing_zeros().to_u32()
+        m = m & m.wrapping_sub(1u64)
+        let idx = base + (natural_order(j) & 63u32).to_u64()
+        coeffs[idx] = refine_nz(buf, coeffs[idx].to_i32(), p1)
+        buf = buf << 1u64
+    }
+    (at, buf, cnt - need)
+}
+
+@overflow(wrap)
+priv fn prog_ac_refine_scan(seg: [u8], at_in: u64, nblk: u64, sx: u32, sy: u32, cols: u32, ax: u64,
+    mut coeffs: [i16], tbl: view Huffman, positions: view [u64; 2048], ss: u32, se: u32, al: u32) -> (u32, u32) fails { image.Error } {
+    if ss == 0u32 || se > 63u32 || ss > se { fail image.Error.Malformed }
+    let p1 = 1i32 << al.to_i32(); let m1 = -p1
+    let at = at_in; let buf: u64 = 0u64; let cnt: u64 = 0u64; let eobrun: u32 = 0u32; let mx = sx; let my = sy
+    let band_mask: u64 = (0xffff_ffff_ffff_ffffu64 << ss.to_u64()) & (0xffff_ffff_ffff_ffffu64 >> (63u32 - se).to_u64())
+    let row_stride = ax * 64u64
+    let row_start = my.to_u64() * row_stride
+    let base = row_start + mx.to_u64() * 64u64
+    for _ in 0..nblk {
+        if coeffs.len() < 64u64 || base > coeffs.len() - 64u64 { fail image.Error.Malformed }
+        let nz = block_ac_nz_mask_banded(coeffs[base..base + 64u64], positions, se) & band_mask
+        if eobrun > 0u32 {
+            if nz != 0u64 {
+                let (ar, br, cr) = refine_mask_bits(seg, at, buf, cnt, mut coeffs, base, nz, p1)?
+                at = ar; buf = br; cnt = cr
+            }
+            eobrun -= 1u32
+            mx += 1u32
+            if mx == cols { mx = 0u32; my += 1u32; row_start += row_stride; base = row_start } else { base += 64u64 }
+            continue
+        }
+        let k = ss
+        if eobrun == 0u32 {
+            let zeros_all = (~nz) & band_mask
+            while k <= se {
+                let (e, ae, be, ce) = fast_huff_prog(seg, at, buf, cnt, tbl)?
+                at = ae; buf = be; cnt = ce
+                let run = (e >> 20u32) & 15u32; let sz = (e >> 16u32) & 15u32; let nv: i32 = 0
+                if sz != 0u32 {
+                    if sz != 1u32 { fail image.Error.Malformed }
+                    if (e & HUFF_UNPACKED) == 0u32 { nv = if entry_packed(e) > 0 { p1 } else { m1 } }
+                    else {
+                        if cnt == 0u64 { let (a, b, c) = fast_refill_16(seg, at, buf, cnt)?; at = a; buf = b; cnt = c; if cnt == 0u64 { fail image.Error.Malformed } }
+                        nv = if (buf >> 63u64) != 0u64 { p1 } else { m1 }; buf = buf << 1u64; cnt -= 1u64
+                    }
+                } else if run != 15u32 {
+                    let (er, a, b, c) = read_eob(seg, at, buf, cnt, run)?; eobrun = er; at = a; buf = b; cnt = c; break
+                }
+                let from_k = 0xffff_ffff_ffff_ffffu64 << k.to_u64()
+                let zm = zeros_all & from_k
+                if run != 0u32 {
+                    let r = run
+                    while r > 0u32 && zm != 0u64 { zm = zm & zm.wrapping_sub(1u64); r -= 1u32 }
+                }
+                let target: u32 = if zm != 0u64 { zm.trailing_zeros().to_u32() } else { se + 1u32 }
+                if nv != 0 && target > se { fail image.Error.Malformed }
+                if nz != 0u64 {
+                    let before_target = if target < 64u32 { (1u64 << target.to_u64()) - 1u64 } else { 0xffff_ffff_ffff_ffffu64 }
+                    let ref_mask = nz & from_k & before_target
+                    if ref_mask != 0u64 {
+                        let (ar, br, cr) = refine_mask_bits(seg, at, buf, cnt, mut coeffs, base, ref_mask, p1)?
+                        at = ar; buf = br; cnt = cr
+                    }
+                }
+                k = target
+                if nv != 0 { coeffs[base + natural_order(k).to_u64()] = nv.to_i16() }
+                k += 1u32
+            }
+        }
+        if eobrun > 0u32 {
+            if k <= se && nz != 0u64 {
+                let rem = nz & (0xffff_ffff_ffff_ffffu64 << k.to_u64())
+                if rem != 0u64 {
+                    let (ar, br, cr) = refine_mask_bits(seg, at, buf, cnt, mut coeffs, base, rem, p1)?
+                    at = ar; buf = br; cnt = cr
+                }
+            }
+            eobrun -= 1u32
+        }
+        mx += 1u32
+        if mx == cols { mx = 0u32; my += 1u32; row_start += row_stride; base = row_start } else { base += 64u64 }
+    }
+    (mx, my)
+}
+
+@overflow(wrap)
+priv fn prog_ac_first_scan(seg: [u8], at_in: u64, nblk: u64, sx: u32, sy: u32, cols: u32, ax: u64,
+    mut coeffs: [i16], tbl: view Huffman, ss: u32, se: u32, al: u32) -> (u32, u32) fails { image.Error } {
+    let at = at_in; let buf: u64 = 0; let cnt: u64 = 0; let eobrun: u32 = 0; let mx = sx; let my = sy; let shift = al.to_i32()
+    for _ in 0..nblk {
+        if eobrun > 0 { eobrun -= 1 } else {
+            let base = (my.to_u64() * ax + mx.to_u64()) * 64; let k = ss
+            while k <= se {
+                let (e, ae, be, ce) = fast_huff_prog(seg, at, buf, cnt, tbl)?; at = ae; buf = be; cnt = ce
+                let run = (e >> 20) & 15u32; let sz = (e >> 16) & 15u32
+                if sz != 0 {
+                    k += run
+                    if k > se { fail image.Error.Malformed }
+                    let raw: i32 = if (e & HUFF_UNPACKED) == 0 { entry_packed(e) }
+                        else { let s = sz.to_u64(); let (a, b, c) = ensure_bits(seg, at, buf, cnt, s)?; at = a; buf = b << s; cnt = c - s; extend((b >> (64 - s)).to_i32(), sz) }
+                    coeffs[base + natural_order(k).to_u64()] = (raw << shift).to_i16(); k += 1
+                } else if run == 15 { k += 16 }
+                else { let (er, a, b, c) = read_eob(seg, at, buf, cnt, run)?; eobrun = er - 1; at = a; buf = b; cnt = c; break }
+            }
+        }
+        mx += 1; if mx == cols { mx = 0; my += 1 }
+    }
+    (mx, my)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dc_step(seg: [u8], at: u64, buf: u64, cnt: u64, tbl: view Huffman, pred: i32, al: i32, mut p: [i16], idx: u64) -> (i32, u64, u64, u64) fails { image.Error } {
+    let (d, a, b, c) = dc_diff_built(seg, at, buf, cnt, tbl, false)?
+    let n = pred + d
+    if (d > 0 && n < pred) || (d < 0 && n > pred) { fail image.Error.Malformed }
+    p[idx] = (n << al).to_i16(); (n, a, b, c)
+}
+
+@overflow(wrap)
+priv fn prog_dc_420_scan(seg: [u8], start: u64, nblk: u64, sx: u32, sy: u32, cols: u32,
+    dc0: view Huffman, dc1: view Huffman, dc2: view Huffman,
+    mut p0: [i16], ax0: u64, mut p1: [i16], ax1: u64, mut p2: [i16], ax2: u64, refine: bool, al: i32) -> (u32, u32) fails { image.Error } {
+    let at = start; let buf: u64 = 0; let bc: u64 = 0; let pr0: i32 = 0; let pr1: i32 = 0; let pr2: i32 = 0
+    let mx = sx; let my = sy; let bit = 1i32 << al; let s0 = ax0 * 64
+    for _ in 0..nblk {
+        let y0 = (my.to_u64() * 2 * ax0 + mx.to_u64() * 2) * 64; let y1 = y0 + s0
+        let cb = (my.to_u64() * ax1 + mx.to_u64()) * 64; let cr = (my.to_u64() * ax2 + mx.to_u64()) * 64
+        if refine {
+            let (a, b, c) = ensure_bits(seg, at, buf, bc, 6)?
+            if (b >> 63) != 0 { p0[y0] = (p0[y0].to_i32() | bit).to_i16() }
+            if ((b >> 62) & 1) != 0 { p0[y0 + 64] = (p0[y0 + 64].to_i32() | bit).to_i16() }
+            if ((b >> 61) & 1) != 0 { p0[y1] = (p0[y1].to_i32() | bit).to_i16() }
+            if ((b >> 60) & 1) != 0 { p0[y1 + 64] = (p0[y1 + 64].to_i32() | bit).to_i16() }
+            if ((b >> 59) & 1) != 0 { p1[cb] = (p1[cb].to_i32() | bit).to_i16() }
+            if ((b >> 58) & 1) != 0 { p2[cr] = (p2[cr].to_i32() | bit).to_i16() }
+            at = a; buf = b << 6; bc = c - 6
+        } else {
+            let (n0, a0, b0, c0) = dc_step(seg, at, buf, bc, dc0, pr0, al, mut p0, y0)?
+            let (n1, a1, b1, c1) = dc_step(seg, a0, b0, c0, dc0, n0, al, mut p0, y0 + 64)?
+            let (n2, a2, b2, c2) = dc_step(seg, a1, b1, c1, dc0, n1, al, mut p0, y1)?
+            let (n3, a3, b3, c3) = dc_step(seg, a2, b2, c2, dc0, n2, al, mut p0, y1 + 64)?
+            let (n4, a4, b4, c4) = dc_step(seg, a3, b3, c3, dc1, pr1, al, mut p1, cb)?
+            let (n5, a5, b5, c5) = dc_step(seg, a4, b4, c4, dc2, pr2, al, mut p2, cr)?
+            pr0 = n3; pr1 = n4; pr2 = n5; at = a5; buf = b5; bc = c5
+        }
+        mx += 1; if mx == cols { mx = 0; my += 1 }
+    }
+    (mx, my)
+}
+
+/// Sequential scans finish each block in one pass. Transform it immediately;
+/// only progressive images need to retain coefficients between scans.
+priv fn decode_scan(
+    data: [u8], mut components: Vec<Component>, dc: [Huffman], ac: [Huffman],
+    scan: Scan, segments: [Segment], meta: Metadata, options: image.JpegOptions, mut work: u64,
+) fails { image.Error } {
+    if options.scale != 1 && options.scale != 2 && options.scale != 4 && options.scale != 8 { fail image.Error.Unsupported }
+    if scan.components.len() == 0 || scan.components.len() > 4 { fail image.Error.Malformed }
+    if scan.ss > scan.se || scan.se > 63 || scan.ah > 13 || scan.al > 13 { fail image.Error.Malformed }
+    if meta.max_h == 0 || meta.max_h > 4 || meta.max_v == 0 || meta.max_v > 4 { fail image.Error.Malformed }
+    let interleaved = scan.components.len() > 1
+    if !meta.progressive {
+        if scan.ss != 0 || scan.se != 63 || scan.ah != 0 || scan.al != 0 { fail image.Error.Malformed }
+    } else if (scan.ah != 0 && scan.al + 1 != scan.ah) || (scan.ss == 0 && scan.se != 0) || (scan.ss > 0 && interleaved) {
+        fail image.Error.Malformed
+    }
+    let seen: u32 = 0
+    for sc in scan.components {
+        if sc.index.to_u64() >= components.len() || sc.index >= 4 { fail image.Error.Malformed }
+        let bit = 1u32 << sc.index
+        if (seen & bit) != 0 { fail image.Error.Malformed }
+        seen |= bit
+        let comp = components[sc.index]
+        if comp.h == 0 || comp.h > meta.max_h || comp.v == 0 || comp.v > meta.max_v { fail image.Error.Malformed }
+    }
+    if interleaved && (meta.w > std.u32.MAX - 31 || meta.h > std.u32.MAX - 31) { fail image.Error.Malformed }
+    let first = components[scan.components[0].index]
+    let cols = if interleaved { ceil_div(meta.w, meta.max_h * 8) } else { first.actual_x }
+    let rows = if interleaved { ceil_div(meta.h, meta.max_v * 8) } else { first.actual_y }
+    let total = cols.to_u64() * rows.to_u64()
+    for segment in segments {
+        if segment.end > data.len() || segment.start > segment.end { fail image.Error.Malformed }
+    }
+    let scales = [0u32; 4]
+    // One quantizer copy per scan: a per-block `components[i].quant` copy
+    // and its 128 bytes of stack traffic were measurable here.
+    let quants = [[0i32; 64]; 4]
+    let units: u64 = 0
+    for sc in scan.components {
+        let comp = components[sc.index]
+        let size = component_scale(comp, meta, options.scale)
+        scales[sc.index] = size
+        quants[sc.index] = widen_quant(comp.quant)
+        if total > 0 {
+            let need_x = if interleaved { cols.to_u64() * comp.h.to_u64() } else { cols.to_u64() }
+            let need_y = if interleaved { rows.to_u64() * comp.v.to_u64() } else { rows.to_u64() }
+            if comp.alloc_x.to_u64() < need_x || comp.alloc_y.to_u64() < need_y { fail image.Error.Malformed }
+            let blocks = comp.alloc_x.to_u64() * comp.alloc_y.to_u64()
+            if meta.progressive {
+                if blocks > comp.coeffs.len() / 64u64 { fail image.Error.Malformed }
+            } else {
+                let su = size.to_u64()
+                if comp.alloc_x.to_u64() * su > std.u32.MAX.to_u64() || comp.alloc_y.to_u64() * su > std.u32.MAX.to_u64() {
+                    fail image.Error.Malformed
+                }
+                if blocks > comp.plane.len() / (su * su) { fail image.Error.Malformed }
+            }
+        }
+        units += if interleaved { (comp.h * comp.v).to_u64() } else { 1 }
+    }
+    for sc in scan.components {
+        if !meta.progressive {
+            if sc.dc.to_u64() >= dc.len() || sc.ac.to_u64() >= ac.len()
+                || !dc[sc.dc].present || !ac[sc.ac].present {
+                fail image.Error.Malformed
+            }
+        } else if scan.ss == 0 {
+            if scan.ah == 0 && (sc.dc.to_u64() >= dc.len() || !dc[sc.dc].present) { fail image.Error.Malformed }
+        } else if sc.ac.to_u64() >= ac.len() || !ac[sc.ac].present {
+            fail image.Error.Malformed
+        }
+    }
+    let max_work: u64 = 0
+    for component in components {
+        let blocks = component.alloc_x.to_u64() * component.alloc_y.to_u64()
+        if blocks > std.u64.MAX / 1024u64 { fail image.Error.Malformed }
+        let comp_work = blocks * 1024u64
+        if comp_work > std.u64.MAX - max_work { fail image.Error.Malformed }
+        max_work += comp_work
+    }
+    let unit_band = units * (scan.se - scan.ss + 1u32).to_u64()
+    if unit_band != 0 && total > std.u64.MAX / unit_band { fail image.Error.Malformed }
+    work = advance_scan_work(work, unit_band * total, max_work)?
+    if total == 0 { return }
+    if !meta.progressive && meta.restart_interval == 0 && segments.len() == 1 && interleaved
+        && components.len() == 3 && scan.components.len() == 3 && scales[0] == 8 && scales[1] == 8 && scales[2] == 8
+        && scan.components[0].index == 0 && scan.components[1].index == 1 && scan.components[2].index == 2
+        && dc[scan.components[0].dc].built && ac[scan.components[0].ac].built
+        && dc[scan.components[1].dc].built && ac[scan.components[1].ac].built
+        && dc[scan.components[2].dc].built && ac[scan.components[2].ac].built {
+        let segment = segments[0]
+        let c2 = components.pop() ?? fail image.Error.Malformed; let c1 = components.pop() ?? fail image.Error.Malformed; let c0 = components.pop() ?? fail image.Error.Malformed
+        let p0 = c0.plane.view_of_mut()
+        let p1 = c1.plane.view_of_mut()
+        let p2 = c2.plane.view_of_mut()
+        decode_baseline_3(data[0..segment.end], segment.start, cols, total, dc[scan.components[0].dc], ac[scan.components[0].ac], dc[scan.components[1].dc], ac[scan.components[1].ac], dc[scan.components[2].dc], ac[scan.components[2].ac], quants[0], quants[1], quants[2], mut p0, c0.alloc_x.to_u64() * 8, c0.h, c0.v, mut p1, c1.alloc_x.to_u64() * 8, c1.h, c1.v, mut p2, c2.alloc_x.to_u64() * 8, c2.h, c2.v, options.conversion)?
+        components.push(c0); components.push(c1); components.push(c2); return
+    }
+    let done: u64 = 0
+    let mx: u32 = 0
+    let my: u32 = 0
+    if meta.progressive && scan.ss > 0 && !interleaved && ac[scan.components[0].ac].built {
+        let sc = scan.components[0]; let ax = components[sc.index].alloc_x.to_u64()
+        let cs = components[sc.index].coeffs.view_of_mut()
+        if scan.ah == 0 {
+            for segment in segments {
+                let rem = total - done; let cnt = if meta.restart_interval == 0 || rem < meta.restart_interval.to_u64() { rem } else { meta.restart_interval.to_u64() }
+                let (nx, ny) = prog_ac_first_scan(data[0..segment.end], segment.start, cnt, mx, my, cols, ax, mut cs, ac[sc.ac], scan.ss, scan.se, scan.al)?
+                mx = nx; my = ny; done += cnt
+            }
+        } else {
+            let positions = [0u64; 2048]
+            init_ac_positions(mut positions)
+            for segment in segments {
+                let rem = total - done; let cnt = if meta.restart_interval == 0 || rem < meta.restart_interval.to_u64() { rem } else { meta.restart_interval.to_u64() }
+                let (nx, ny) = prog_ac_refine_scan(data[0..segment.end], segment.start, cnt, mx, my, cols, ax, mut cs, ac[sc.ac], positions, scan.ss, scan.se, scan.al)?
+                mx = nx; my = ny; done += cnt
+            }
+        }
+        return
+    }
+    if meta.progressive && scan.ss == 0 && interleaved && components.len() == 3 && scan.components.len() == 3
+        && scan.components[0].index == 0 && scan.components[1].index == 1 && scan.components[2].index == 2
+        && components[0].h == 2 && components[0].v == 2 && components[1].h == 1 && components[1].v == 1 && components[2].h == 1 && components[2].v == 1
+        && dc.len() > 0 && (scan.ah > 0 || (dc[scan.components[0].dc].built && dc[scan.components[1].dc].built && dc[scan.components[2].dc].built)) {
+        let refine = scan.ah > 0
+        let d0 = if refine { 0u32 } else { scan.components[0].dc }
+        let d1 = if refine { 0u32 } else { scan.components[1].dc }
+        let d2 = if refine { 0u32 } else { scan.components[2].dc }
+        let c2 = components.pop() ?? fail image.Error.Malformed; let c1 = components.pop() ?? fail image.Error.Malformed; let c0 = components.pop() ?? fail image.Error.Malformed
+        let p0 = c0.coeffs.view_of_mut()
+        let p1 = c1.coeffs.view_of_mut()
+        let p2 = c2.coeffs.view_of_mut()
+        for segment in segments {
+            let rem = total - done; let cnt = if meta.restart_interval == 0 || rem < meta.restart_interval.to_u64() { rem } else { meta.restart_interval.to_u64() }
+            let (nx, ny) = prog_dc_420_scan(data[0..segment.end], segment.start, cnt, mx, my, cols, dc[d0], dc[d1], dc[d2], mut p0, c0.alloc_x.to_u64(), mut p1, c1.alloc_x.to_u64(), mut p2, c2.alloc_x.to_u64(), refine, scan.al.to_i32())?
+            mx = nx; my = ny; done += cnt
+        }
+        components.push(c0); components.push(c1); components.push(c2); return
+    }
+    let block = [0i16; 256]
+    for segment in segments {
+        let seg_data: [u8] = data[0..segment.end]
+        let bits = Bits { at: segment.start, buffer: 0, count: 0 }
+        let preds = [0i32; 4]
+        let eobrun: u32 = 0
+        let remaining = total - done
+        let count = if meta.restart_interval == 0 || remaining < meta.restart_interval.to_u64() { remaining } else { meta.restart_interval.to_u64() }
+        for _ in 0..count {
+            for sc in scan.components {
+                let i = sc.index
+                let alloc_x = components[i].alloc_x.to_u64()
+                let nx = if interleaved { components[i].h } else { 1 }
+                let ny = if interleaved { components[i].v } else { 1 }
+                for iv in 0..ny {
+                    for ih in 0..nx {
+                        let bx = mx * nx + ih
+                        let by = my * ny + iv
+                        if !meta.progressive {
+                            preds[i] = baseline_block(seg_data, mut bits, mut block, dc[sc.dc], ac[sc.ac], preds[i])?
+                            let size = scales[i]
+                            idct_block_q32(block, 0, quants[i], size, options.conversion,
+                                mut components[i].plane, alloc_x * size.to_u64(), bx * size, by * size)
+                            continue
+                        }
+                        let base = (by.to_u64() * alloc_x + bx.to_u64()) * 64
+                        if scan.ss == 0 {
+                            if scan.ah == 0 {
+                                preds[i] = dc_first(data, mut bits, segment.end, mut components[i].coeffs, base, dc[sc.dc], scan.al, preds[i])?
+                            } else {
+                                dc_refine(data, mut bits, segment.end, mut components[i].coeffs, base, scan.al)?
+                            }
+                        } else if scan.ah == 0 {
+                            ac_first(data, mut bits, segment.end, mut components[i].coeffs, base, ac[sc.ac], scan.ss, scan.se, scan.al, mut eobrun)?
+                        } else {
+                            ac_refine(data, mut bits, segment.end, mut components[i].coeffs, base, ac[sc.ac], scan.ss, scan.se, scan.al, mut eobrun)?
+                        }
+                    }
+                }
+            }
+            mx += 1
+            if mx == cols { mx = 0; my += 1 }
+        }
+        done += count
+    }
+}

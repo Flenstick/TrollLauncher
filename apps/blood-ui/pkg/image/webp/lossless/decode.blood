@@ -1,0 +1,359 @@
+/// Match copying (`webp_copy_match`) and general VP8L image data decoding (`webp_decode_data`).
+namespace image
+
+@overflow(wrap)
+priv fn webp_copy_match(mut pixels: [u32], dst: u64, distance: u64, length: u64) {
+    let plen = pixels.len()
+    if length == 0 || distance == 0 || distance > dst || dst > plen || length > plen - dst { return }
+    if distance == 1 {
+        let v = pixels[dst - 1]
+        let fill = std.simd.u32x4.splat(v)
+        let i: u64 = 0
+        if length >= 4 {
+            if length >= 16 {
+                let lim16 = length - 16
+                while i <= lim16 {
+                    let d = dst + i
+                    webp_st4(fill, mut pixels, d)
+                    webp_st4(fill, mut pixels, d + 4)
+                    webp_st4(fill, mut pixels, d + 8)
+                    webp_st4(fill, mut pixels, d + 12)
+                    i += 16
+                }
+            }
+            let lim4 = length - 4
+            while i <= lim4 {
+                webp_st4(fill, mut pixels, dst + i)
+                i += 4
+            }
+        }
+        while i < length { pixels[dst + i] = v; i += 1 }
+        return
+    }
+    if distance == 2 {
+        let a = pixels[dst - 2]
+        let b = pixels[dst - 1]
+        let fill = std.simd.u32x4.from_array([a, b, a, b])
+        let i: u64 = 0
+        if length >= 4 && pixels.len >= 4 && dst <= pixels.len && length <= pixels.len - dst {
+            if length >= 8 {
+                let lim8 = length - 8
+                while i <= lim8 {
+                    let d = dst + i
+                    webp_st4(fill, mut pixels, d)
+                    webp_st4(fill, mut pixels, d + 4)
+                    i += 8
+                }
+            }
+            let lim4 = length - 4
+            while i <= lim4 {
+                webp_st4(fill, mut pixels, dst + i)
+                i += 4
+            }
+        }
+        while i < length { pixels[dst + i] = pixels[dst + i - 2]; i += 1 }
+        return
+    }
+    let src = dst - distance
+    let i: u64 = 0
+    if distance >= 16 && length >= 16 && pixels.len >= 16 && dst <= pixels.len && length <= pixels.len - dst && src <= pixels.len && length <= pixels.len - src {
+        let lim16 = length - 16
+        while i <= lim16 {
+            let s = src + i; let d = dst + i
+            let v0 = webp_ld4(pixels, s)
+            let v1 = webp_ld4(pixels, s + 4)
+            let v2 = webp_ld4(pixels, s + 8)
+            let v3 = webp_ld4(pixels, s + 12)
+            webp_st4(v0, mut pixels, d)
+            webp_st4(v1, mut pixels, d + 4)
+            webp_st4(v2, mut pixels, d + 8)
+            webp_st4(v3, mut pixels, d + 12)
+            i += 16
+        }
+    }
+    if distance >= 8 && length >= 8 && pixels.len >= 8 && dst <= pixels.len && length <= pixels.len - dst && src <= pixels.len && length <= pixels.len - src {
+        let lim8 = length - 8
+        while i <= lim8 {
+            let s = src + i; let d = dst + i
+            let v0 = webp_ld4(pixels, s)
+            let v1 = webp_ld4(pixels, s + 4)
+            webp_st4(v0, mut pixels, d)
+            webp_st4(v1, mut pixels, d + 4)
+            i += 8
+        }
+    }
+    if distance >= 4 && length >= 4 && pixels.len >= 4 && dst <= pixels.len && length <= pixels.len - dst && src <= pixels.len && length <= pixels.len - src {
+        let lim4 = length - 4
+        while i <= lim4 {
+            webp_st4(webp_ld4(pixels, src + i), mut pixels, dst + i)
+            i += 4
+        }
+    }
+    while i < length { pixels[dst + i] = pixels[src + i]; i += 1 }
+}
+/// Resolve one group per tile span. A match may pass the end of a tile
+/// (even multiple rows), so derive the next position from the new index.
+/// With no meta-image the entire stream is a single span.
+@overflow(wrap)
+priv fn webp_decode_data(data: [u8], mut bits: WebpBits, width: u32, height: u32, mut info: WebpHuffInfo) -> Vec<u32> fails { Error } {
+    let wu = width.to_u64()
+    let count = wu * height.to_u64()
+    let pixels: Vec<u32> = Vec.filled(count, 0)
+    let byte: u64 = bits.byte
+    let acc: u64 = bits.acc
+    let fill: u32 = bits.fill
+    let index: u64 = 0
+    let last_cached: u64 = 0
+    let cache_shift = 32 - info.cache_bits
+    let has_combos = info.combos.len() != 0
+    let row_y: u64 = 0
+    let row_start: u64 = 0
+    let row_end: u64 = wu
+    while index < count {
+        let end = count
+        let group: u32 = 0
+        if info.bits != 0 {
+            if index >= row_end {
+                if index < row_end + wu {
+                    row_y += 1
+                    row_start = row_end
+                    row_end += wu
+                } else {
+                    row_y = index / wu
+                    row_start = row_y * wu
+                    row_end = row_start + wu
+                }
+            }
+            let x = index - row_start
+            let tile = x >> info.bits
+            let map_row = (row_y >> info.bits) * info.xsize.to_u64()
+            let ex = info.xsize.to_u64()
+            group = info.entropy[map_row + tile]
+            let stop = tile + 1
+            while stop < ex && (stop << info.bits) < wu && info.entropy[map_row + stop] == group {
+                stop += 1
+            }
+            end = row_start + std.num.min<u64>(wu, stop << info.bits)
+        }
+        if group >= info.groups_count { fail Error.Malformed }
+        let g = group.to_u64()
+        let base = g * 5
+        let roots = info.roots.view_of()
+        let sub_pool = info.sub_pool.view_of()
+        let green_root = roots[base * 256..(base + 1) * 256]
+        let red_root = roots[(base + 1) * 256..(base + 2) * 256]
+        let blue_root = roots[(base + 2) * 256..(base + 3) * 256]
+        let alpha_root = roots[(base + 3) * 256..(base + 4) * 256]
+        let dist_root = roots[(base + 4) * 256..(base + 5) * 256]
+        let g_simple = info.simple[base]
+        let r_simple = info.simple[base + 1]
+        let b_simple = info.simple[base + 2]
+        let alpha_simple = info.simple[base + 3]
+        let d_simple = info.simple[base + 4]
+        let single_ch = g_simple == 0 && r_simple != 0 && b_simple != 0 && alpha_simple != 0
+        let use_fast = info.fast_ok.len() > g && info.fast_ok[g] != 0
+        let fast_slice = if use_fast { info.fast_roots.view_of()[g * 1024..(g + 1) * 1024] } else { [] }
+        let sb0: u64 = if use_fast { info.sub_bases[g * 4].to_u64() } else { 0 }
+        let sb1: u64 = if use_fast { info.sub_bases[g * 4 + 1].to_u64() } else { 0 }
+        let sb2: u64 = if use_fast { info.sub_bases[g * 4 + 2].to_u64() } else { 0 }
+        let sb3: u64 = if use_fast { info.sub_bases[g * 4 + 3].to_u64() } else { 0 }
+        let mode: u8 = if has_combos { info.combos[g].mode } else { 0 }
+        let w_mode: u8 = if info.wide_ok.len() > g { info.wide_ok[g] } else { 0 }
+        let w_slice = if w_mode != 0 { info.wide_pair.view_of()[g * 4096..(g + 1) * 4096] } else { [] }
+        let lz_hits: u32 = 0
+        while index < end {
+            let init = WebpAlphaState { byte, acc, fill, index }
+            if alpha_simple != 0 {
+                let alpha_value = (alpha_simple - 1) << 24
+                if mode == 4 {
+                    let base_px = alpha_value | ((r_simple - 1) << 16) | (b_simple - 1)
+                    let combo: view WebpCombo = info.combos[g]
+                    let g10: [u32] = combo.triple
+                    let (st, lc, err) = webp_fast_single_channel(
+                        base_px, width, end, g10, dist_root, sub_pool, d_simple,
+                        mut info.cache.view_of_mut(), cache_shift, last_cached, mut pixels.view_of_mut(), data, init,
+                    )
+                    byte = st.byte; acc = st.acc; fill = st.fill; index = st.index; last_cached = lc
+                    if err != 0 { fail Error.Malformed }
+                } else if mode == 0 && single_ch && lz_hits >= 4 {
+                    let base_px = alpha_value | ((r_simple - 1) << 16) | (b_simple - 1)
+                    let (st, lc, err) = webp_fast_single_channel(
+                        base_px, width, end, green_root, dist_root, sub_pool, d_simple,
+                        mut info.cache.view_of_mut(), cache_shift, last_cached, mut pixels.view_of_mut(), data, init,
+                    )
+                    byte = st.byte; acc = st.acc; fill = st.fill; index = st.index; last_cached = lc
+                    if err != 0 { fail Error.Malformed }
+                } else if mode == 0 && use_fast && lz_hits >= 1 {
+                    let (st, lc, err) = webp_fast_direct_rgb_lz(
+                        alpha_value, width, end, fast_slice, green_root, dist_root, sub_pool,
+                        sb0, sb1, sb2, d_simple, mut info.cache.view_of_mut(), cache_shift,
+                        last_cached, mut pixels.view_of_mut(), data, init,
+                    )
+                    byte = st.byte; acc = st.acc; fill = st.fill; index = st.index; last_cached = lc
+                    if err != 0 { fail Error.Malformed }
+                } else {
+                    let start_idx = index
+                    let st = if mode == 2 {
+                        let combo: view WebpCombo = info.combos[g]
+                        let pv = pixels.view_of_mut()
+                        webp_fast_alpha_triple(alpha_value, combo, mut pv[0..end], data, init)
+                    } else if w_mode == 1 && mode == 3 {
+                        let combo: view WebpCombo = info.combos[g]
+                        let pv = pixels.view_of_mut()
+                        webp_fast_alpha_pair12(w_slice, combo, red_root, sub_pool, mut pv[0..end], data, init)
+                    } else if mode == 1 || mode == 3 {
+                        let combo: view WebpCombo = info.combos[g]
+                        let pv = pixels.view_of_mut()
+                        webp_fast_alpha_pair(combo, red_root, blue_root, sub_pool, mut pv[0..end], data, init)
+                    } else if use_fast {
+                        let pv = pixels.view_of_mut()
+                        webp_fast_direct_rgb(alpha_value, fast_slice, sub_pool, sb0, sb1, sb2, mut pv[0..end], data, init)
+                    } else {
+                        init
+                    }
+                    byte = st.byte; acc = st.acc; fill = st.fill; index = st.index
+                    if index < end && index - start_idx < 8 { lz_hits += 1 }
+                }
+            } else if w_mode != 2 && mode == 0 && use_fast && lz_hits >= 1 {
+                let (st, lc, err) = webp_fast_direct_rgba_lz(
+                    width, end, fast_slice, green_root, dist_root, sub_pool,
+                    sb0, sb1, sb2, sb3, d_simple, mut info.cache.view_of_mut(), cache_shift,
+                    last_cached, mut pixels.view_of_mut(), data, init,
+                )
+                byte = st.byte; acc = st.acc; fill = st.fill; index = st.index; last_cached = lc
+                if err != 0 { fail Error.Malformed }
+            } else {
+                let start_idx = index
+                let st = if w_mode == 2 {
+                    let pv = pixels.view_of_mut()
+                    webp_fast_alpha_var11(w_slice, red_root, blue_root, alpha_root, sub_pool, mut pv[0..end], data, init)
+                } else if mode == 1 {
+                    let combo: view WebpCombo = info.combos[g]
+                    let pv = pixels.view_of_mut()
+                    webp_fast_alpha_var(combo, red_root, blue_root, alpha_root, sub_pool, mut pv[0..end], data, init)
+                } else if use_fast {
+                    let pv = pixels.view_of_mut()
+                    webp_fast_direct_rgba(fast_slice, sub_pool, sb0, sb1, sb2, sb3, mut pv[0..end], data, init)
+                } else {
+                    init
+                }
+                byte = st.byte; acc = st.acc; fill = st.fill; index = st.index
+                if index < end && index - start_idx < 8 { lz_hits += 1 }
+            }
+            if index >= end { break }
+            if fill < 32 {
+                if byte + 4 <= data.len() {
+                    acc |= std.bytes.load_u32_le(data, byte).to_u64() << fill
+                    byte += 4
+                    fill += 32
+                } else {
+                    while fill <= 56 && byte < data.len() {
+                        acc |= data[byte].to_u64() << fill
+                        byte += 1
+                        fill += 8
+                    }
+                }
+            }
+            let ge = webp_lookup_flat(green_root, sub_pool, acc)
+            let code = ge >> 8
+            let n = ge & 15
+            if n > fill { fail Error.Malformed }
+            acc >>= n
+            fill -= n
+            if code < 256 {
+                if alpha_simple != 0 {
+                    let alpha_value = (alpha_simple - 1) << 24
+                    let r = webp_lookup_flat(red_root, sub_pool, acc)
+                    let gr = r & 15
+                    let b = webp_lookup_flat(blue_root, sub_pool, acc >> gr)
+                    let used = gr + (b & 15)
+                    if used <= fill {
+                        acc >>= used
+                        fill -= used
+                        pixels[index] = alpha_value | ((r >> 8) << 16) | (code << 8) | (b >> 8)
+                    } else {
+                        let tb = WebpBits { byte, acc, fill }
+                        let rv = webp_huff_read_flat(red_root, sub_pool, data, mut tb)?
+                        let bv = webp_huff_read_flat(blue_root, sub_pool, data, mut tb)?
+                        byte = tb.byte; acc = tb.acc; fill = tb.fill
+                        pixels[index] = alpha_value | (rv << 16) | (code << 8) | bv
+                    }
+                } else {
+                    let r = webp_lookup_flat(red_root, sub_pool, acc)
+                    let gr = r & 15
+                    let b = webp_lookup_flat(blue_root, sub_pool, acc >> gr)
+                    let grb = gr + (b & 15)
+                    let a = webp_lookup_flat(alpha_root, sub_pool, acc >> grb)
+                    let used = grb + (a & 15)
+                    if used <= fill {
+                        acc >>= used
+                        fill -= used
+                        pixels[index] = ((a >> 8) << 24) | ((r >> 8) << 16) | (code << 8) | (b >> 8)
+                    } else {
+                        let tb = WebpBits { byte, acc, fill }
+                        let rv = webp_huff_read_flat(red_root, sub_pool, data, mut tb)?
+                        let bv = webp_huff_read_flat(blue_root, sub_pool, data, mut tb)?
+                        let av = webp_huff_read_flat(alpha_root, sub_pool, data, mut tb)?
+                        byte = tb.byte; acc = tb.acc; fill = tb.fill
+                        pixels[index] = (av << 24) | (rv << 16) | (code << 8) | bv
+                    }
+                }
+                index += 1
+                continue
+            }
+            if code < 280 {
+                let tb = WebpBits { byte, acc, fill }
+                let length = webp_prefix(data, mut tb, code - 256)?.to_u64()
+                byte = tb.byte; acc = tb.acc; fill = tb.fill
+                if fill < 15 {
+                    if byte + 4 <= data.len {
+                        acc |= std.bytes.load_u32_le(data, byte).to_u64() << fill
+                        byte += 4
+                        fill += 32
+                    } else {
+                        while fill <= 56 && byte < data.len {
+                            acc |= data[byte].to_u64() << fill
+                            byte += 1
+                            fill += 8
+                        }
+                    }
+                }
+                let symbol = webp_lookup_flat(dist_root, sub_pool, acc)
+                let symbol_len = symbol & 15
+                if symbol_len > fill { fail Error.Malformed }
+                acc >>= symbol_len
+                fill -= symbol_len
+                let tb2 = WebpBits { byte, acc, fill }
+                let distance_code = webp_prefix(data, mut tb2, symbol >> 8)?
+                byte = tb2.byte; acc = tb2.acc; fill = tb2.fill
+                let distance = webp_distance(width, distance_code).to_u64()
+                if distance == 0 || distance > index || length > count - index { fail Error.Malformed }
+                webp_copy_match(mut pixels.view_of_mut(), index, distance, length)
+                if info.cache_bits != 0 && length >= distance + 16 {
+                    if last_cached < index {
+                        webp_fill_cache(pixels.view_of(), last_cached, index, mut info.cache.view_of_mut(), cache_shift)
+                    }
+                    if distance > 1 {
+                        webp_fill_cache(pixels.view_of(), index + length - distance, index + length, mut info.cache.view_of_mut(), cache_shift)
+                    }
+                    last_cached = index + length
+                }
+                index += length
+                continue
+            }
+            if info.cache_bits == 0 { fail Error.Malformed }
+            if last_cached < index {
+                webp_fill_cache(pixels.view_of(), last_cached, index, mut info.cache.view_of_mut(), cache_shift)
+                last_cached = index
+            }
+            let key = code - 280
+            if key >= info.cache.len().to_u32() { fail Error.Malformed }
+            pixels[index] = info.cache[key]
+            index += 1
+        }
+    }
+    bits.byte = byte
+    bits.acc = acc
+    bits.fill = fill
+    pixels
+}

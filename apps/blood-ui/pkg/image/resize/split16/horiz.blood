@@ -1,0 +1,509 @@
+/// Horizontal 1/4/8-row SIMD split-16 resampling passes (opaque and premultiplied alpha).
+namespace image
+
+pub fn horiz_8rows_split16_opaque(
+    src: [u8], a0: u64, src_stride: u64, span_b: u64,
+    span_lo: u32, windows: [Window], weights: [i16], q_weights: [i16], q_offset: [u32],
+    bw: u32, mut cache: [u8], c_offs: [u64; 8],
+) {
+    let bwu = bw.to_u64()
+    if bwu == 0 || span_b == 0 || windows.len() < bwu || q_offset.len() < bwu { return }
+    if bwu > 0x0fff_ffff_ffff_fffcu64 { return }
+    let row_bytes = ((bwu + 3) >> 2) * 64
+    let clen = cache.len()
+    if row_bytes > clen { return }
+    let clim = clen - row_bytes
+    let c0 = c_offs[0]; let c1 = c_offs[1]; let c2 = c_offs[2]; let c3 = c_offs[3]
+    let c4 = c_offs[4]; let c5 = c_offs[5]; let c6 = c_offs[6]; let c7 = c_offs[7]
+    if c0 > clim || c1 > clim || c2 > clim || c3 > clim
+        || c4 > clim || c5 > clim || c6 > clim || c7 > clim { return }
+    let slen = src.len()
+    if span_b > slen || a0 > slen - span_b { return }
+    if src_stride > (slen - a0 - span_b) / 7 { return }
+    let r0 = src[a0..a0 + span_b]
+    let r1 = src[a0 + src_stride..a0 + src_stride + span_b]
+    let r2 = src[a0 + src_stride * 2..a0 + src_stride * 2 + span_b]
+    let r3 = src[a0 + src_stride * 3..a0 + src_stride * 3 + span_b]
+    let r4 = src[a0 + src_stride * 4..a0 + src_stride * 4 + span_b]
+    let r5 = src[a0 + src_stride * 5..a0 + src_stride * 5 + span_b]
+    let r6 = src[a0 + src_stride * 6..a0 + src_stride * 6 + span_b]
+    let r7 = src[a0 + src_stride * 7..a0 + src_stride * 7 + span_b]
+    let qwlen = q_weights.len()
+    let wlen = weights.len()
+    let ws = windows[0..bwu]
+    let qos = q_offset[0..bwu]
+    let sh1 = std.simd.u8x32.from_array([
+        0, 128, 4, 128, 1, 128, 5, 128, 2, 128, 6, 128, 3, 128, 7, 128,
+        0, 128, 4, 128, 1, 128, 5, 128, 2, 128, 6, 128, 3, 128, 7, 128,
+    ])
+    let sh2 = std.simd.u8x32.from_array([
+        8, 128, 12, 128, 9, 128, 13, 128, 10, 128, 14, 128, 11, 128, 15, 128,
+        8, 128, 12, 128, 9, 128, 13, 128, 10, 128, 14, 128, 11, 128, 15, 128,
+    ])
+    let z = std.simd.i32x8.splat(0)
+    let row_lim = row_bytes - 40
+    for x in 0..bwu {
+        let w = ws[x]
+        if w.start < span_lo { return }
+        let rel = (w.start - span_lo).to_u64()
+        let pos = rel * 4
+        let cnt = w.count.to_u64()
+        let nq = (cnt + 3) >> 2
+        let bl = nq * 16
+        let qo = qos[x].to_u64()
+        let at = split16_px_off(x)
+        if nq > 0 && pos <= span_b && bl <= span_b - pos && qo <= qwlen && bl <= qwlen - qo {
+            let s01 = z; let s23 = z; let s45 = z; let s67 = z
+            if nq == 2 {
+                let p0 = r0[pos..pos + 32]; let p1 = r1[pos..pos + 32]
+                let p2 = r2[pos..pos + 32]; let p3 = r3[pos..pos + 32]
+                let p4 = r4[pos..pos + 32]; let p5 = r5[pos..pos + 32]
+                let p6 = r6[pos..pos + 32]; let p7 = r7[pos..pos + 32]
+                let qw = q_weights[qo..qo + 32]
+                let k0 = dup_i16x8(std.simd.i16x8.load_slice(qw, 0))
+                let k1 = dup_i16x8(std.simd.i16x8.load_slice(qw, 8))
+                let v01 = pair_u8x16(std.simd.u8x16.load(p0, 0), std.simd.u8x16.load(p1, 0))
+                s01 = vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v01, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v01, sh2)).madd(k1))
+                let v23 = pair_u8x16(std.simd.u8x16.load(p2, 0), std.simd.u8x16.load(p3, 0))
+                s23 = vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v23, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v23, sh2)).madd(k1))
+                let v45 = pair_u8x16(std.simd.u8x16.load(p4, 0), std.simd.u8x16.load(p5, 0))
+                s45 = vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v45, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v45, sh2)).madd(k1))
+                let v67 = pair_u8x16(std.simd.u8x16.load(p6, 0), std.simd.u8x16.load(p7, 0))
+                s67 = vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v67, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v67, sh2)).madd(k1))
+                k0 = dup_i16x8(std.simd.i16x8.load_slice(qw, 16))
+                if cnt <= 6 {
+                    v01 = pair_u8x16(std.simd.u8x16.load(p0, 16), std.simd.u8x16.load(p1, 16))
+                    s01 = vadd8(s01, u8x32_to_i16x16(std.simd.u8x32.swizzle(v01, sh1)).madd(k0))
+                    v23 = pair_u8x16(std.simd.u8x16.load(p2, 16), std.simd.u8x16.load(p3, 16))
+                    s23 = vadd8(s23, u8x32_to_i16x16(std.simd.u8x32.swizzle(v23, sh1)).madd(k0))
+                    v45 = pair_u8x16(std.simd.u8x16.load(p4, 16), std.simd.u8x16.load(p5, 16))
+                    s45 = vadd8(s45, u8x32_to_i16x16(std.simd.u8x32.swizzle(v45, sh1)).madd(k0))
+                    v67 = pair_u8x16(std.simd.u8x16.load(p6, 16), std.simd.u8x16.load(p7, 16))
+                    s67 = vadd8(s67, u8x32_to_i16x16(std.simd.u8x32.swizzle(v67, sh1)).madd(k0))
+                } else {
+                    k1 = dup_i16x8(std.simd.i16x8.load_slice(qw, 24))
+                    v01 = pair_u8x16(std.simd.u8x16.load(p0, 16), std.simd.u8x16.load(p1, 16))
+                    s01 = vadd8(s01, vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v01, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v01, sh2)).madd(k1)))
+                    v23 = pair_u8x16(std.simd.u8x16.load(p2, 16), std.simd.u8x16.load(p3, 16))
+                    s23 = vadd8(s23, vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v23, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v23, sh2)).madd(k1)))
+                    v45 = pair_u8x16(std.simd.u8x16.load(p4, 16), std.simd.u8x16.load(p5, 16))
+                    s45 = vadd8(s45, vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v45, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v45, sh2)).madd(k1)))
+                    v67 = pair_u8x16(std.simd.u8x16.load(p6, 16), std.simd.u8x16.load(p7, 16))
+                    s67 = vadd8(s67, vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v67, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v67, sh2)).madd(k1)))
+                }
+            } else {
+                let p0 = r0[pos..pos + bl]; let p1 = r1[pos..pos + bl]
+                let p2 = r2[pos..pos + bl]; let p3 = r3[pos..pos + bl]
+                let p4 = r4[pos..pos + bl]; let p5 = r5[pos..pos + bl]
+                let p6 = r6[pos..pos + bl]; let p7 = r7[pos..pos + bl]
+                let qw = q_weights[qo..qo + bl]
+                for q in 0..nq {
+                    let off = q * 16
+                    let k0 = dup_i16x8(std.simd.i16x8.load_slice(qw, off))
+                    let k1 = dup_i16x8(std.simd.i16x8.load_slice(qw, off + 8))
+                    let v01 = pair_u8x16(std.simd.u8x16.load(p0, off), std.simd.u8x16.load(p1, off))
+                    s01 = vadd8(s01, vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v01, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v01, sh2)).madd(k1)))
+                    let v23 = pair_u8x16(std.simd.u8x16.load(p2, off), std.simd.u8x16.load(p3, off))
+                    s23 = vadd8(s23, vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v23, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v23, sh2)).madd(k1)))
+                    let v45 = pair_u8x16(std.simd.u8x16.load(p4, off), std.simd.u8x16.load(p5, off))
+                    s45 = vadd8(s45, vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v45, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v45, sh2)).madd(k1)))
+                    let v67 = pair_u8x16(std.simd.u8x16.load(p6, off), std.simd.u8x16.load(p7, off))
+                    s67 = vadd8(s67, vadd8(u8x32_to_i16x16(std.simd.u8x32.swizzle(v67, sh1)).madd(k0), u8x32_to_i16x16(std.simd.u8x32.swizzle(v67, sh2)).madd(k1)))
+                }
+            }
+            if at <= row_lim {
+                store_split16_8(s01, s23, s45, s67, mut cache, c0, c1, c2, c3, c4, c5, c6, c7, at)
+            }
+        } else {
+            let wo = w.offset.to_u64()
+            if wo > wlen || cnt > wlen - wo || pos > span_b || cnt * 4 > span_b - pos { return }
+            let rw = Window { start: rel.to_u32(), offset: w.offset, count: w.count }
+            store_split16_one(horizontal_one_opaque_raw(r0, rw, weights), mut cache, c0 + at)
+            store_split16_one(horizontal_one_opaque_raw(r1, rw, weights), mut cache, c1 + at)
+            store_split16_one(horizontal_one_opaque_raw(r2, rw, weights), mut cache, c2 + at)
+            store_split16_one(horizontal_one_opaque_raw(r3, rw, weights), mut cache, c3 + at)
+            store_split16_one(horizontal_one_opaque_raw(r4, rw, weights), mut cache, c4 + at)
+            store_split16_one(horizontal_one_opaque_raw(r5, rw, weights), mut cache, c5 + at)
+            store_split16_one(horizontal_one_opaque_raw(r6, rw, weights), mut cache, c6 + at)
+            store_split16_one(horizontal_one_opaque_raw(r7, rw, weights), mut cache, c7 + at)
+        }
+    }
+}
+
+/// 8-row alpha horizontal pass reading padded linear centered-`i16` rows from `pm_buf`.
+/// Keeps 8 `i32x8` accumulators plus 1 weight vector and 1 shuffle mask live (no YMM spills).
+pub fn horiz_8rows_split16_alpha(
+    pm_buf: [u8], pm_stride: u64, pm_row_need: u64,
+    span_lo: u32, windows: [Window], q_weights: [i16], q_offset: [u32],
+    bw: u32, mut cache: [u8], c_offs: [u64; 8],
+) {
+    let bwu = bw.to_u64()
+    if bwu == 0 || pm_row_need == 0 || windows.len() < bwu || q_offset.len() < bwu { return }
+    if bwu > 0x0fff_ffff_ffff_fffcu64 { return }
+    let row_bytes = ((bwu + 3) >> 2) * 64
+    let clen = cache.len()
+    if row_bytes > clen { return }
+    let clim = clen - row_bytes
+    let c0 = c_offs[0]; let c1 = c_offs[1]; let c2 = c_offs[2]; let c3 = c_offs[3]
+    let c4 = c_offs[4]; let c5 = c_offs[5]; let c6 = c_offs[6]; let c7 = c_offs[7]
+    if c0 > clim || c1 > clim || c2 > clim || c3 > clim
+        || c4 > clim || c5 > clim || c6 > clim || c7 > clim { return }
+    let plen = pm_buf.len()
+    if pm_row_need > plen || pm_stride > (plen - pm_row_need) / 7 { return }
+    let pm0 = pm_buf[0..pm_row_need]
+    let pm1 = pm_buf[pm_stride..pm_stride + pm_row_need]
+    let pm2 = pm_buf[pm_stride * 2..pm_stride * 2 + pm_row_need]
+    let pm3 = pm_buf[pm_stride * 3..pm_stride * 3 + pm_row_need]
+    let pm4 = pm_buf[pm_stride * 4..pm_stride * 4 + pm_row_need]
+    let pm5 = pm_buf[pm_stride * 5..pm_stride * 5 + pm_row_need]
+    let pm6 = pm_buf[pm_stride * 6..pm_stride * 6 + pm_row_need]
+    let pm7 = pm_buf[pm_stride * 7..pm_stride * 7 + pm_row_need]
+    let qwlen = q_weights.len()
+    let ws = windows[0..bwu]
+    let qos = q_offset[0..bwu]
+    let sh = std.simd.u8x32.from_array([
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+    ])
+    let z = std.simd.i32x8.splat(0)
+    for x in 0..bwu {
+        let w = ws[x]
+        if w.start < span_lo { return }
+        let pos = (w.start - span_lo).to_u64() * 8
+        let cnt = w.count.to_u64()
+        let nq = (cnt + 3) >> 2
+        let bl = nq * 32
+        let wl = nq * 16
+        let qo = qos[x].to_u64()
+        let at = split16_px_off(x)
+        if nq == 0 {
+            store_split16_pair_fast(z, mut cache, c0 + at, c1 + at)
+            store_split16_pair_fast(z, mut cache, c2 + at, c3 + at)
+            store_split16_pair_fast(z, mut cache, c4 + at, c5 + at)
+            store_split16_pair_fast(z, mut cache, c6 + at, c7 + at)
+            continue
+        }
+        if pos > pm_row_need || bl > pm_row_need - pos || qo > qwlen || wl > qwlen - qo { return }
+        let s0 = pm0[pos..pos + bl]; let s1 = pm1[pos..pos + bl]
+        let s2 = pm2[pos..pos + bl]; let s3 = pm3[pos..pos + bl]
+        let s4 = pm4[pos..pos + bl]; let s5 = pm5[pos..pos + bl]
+        let s6 = pm6[pos..pos + bl]; let s7 = pm7[pos..pos + bl]
+        let qw = q_weights[qo..qo + wl]
+        let w0 = std.simd.i16x16.load_slice(qw, 0)
+        let a0 = u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s0, 0), sh)).madd(w0)
+        let a1 = u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s1, 0), sh)).madd(w0)
+        let a2 = u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s2, 0), sh)).madd(w0)
+        let a3 = u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s3, 0), sh)).madd(w0)
+        let a4 = u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s4, 0), sh)).madd(w0)
+        let a5 = u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s5, 0), sh)).madd(w0)
+        let a6 = u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s6, 0), sh)).madd(w0)
+        let a7 = u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s7, 0), sh)).madd(w0)
+        for q in 1..nq {
+            let bo = q * 32
+            let wv = std.simd.i16x16.load_slice(qw, q * 16)
+            a0 = vadd8(a0, u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s0, bo), sh)).madd(wv))
+            a1 = vadd8(a1, u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s1, bo), sh)).madd(wv))
+            a2 = vadd8(a2, u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s2, bo), sh)).madd(wv))
+            a3 = vadd8(a3, u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s3, bo), sh)).madd(wv))
+            a4 = vadd8(a4, u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s4, bo), sh)).madd(wv))
+            a5 = vadd8(a5, u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s5, bo), sh)).madd(wv))
+            a6 = vadd8(a6, u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s6, bo), sh)).madd(wv))
+            a7 = vadd8(a7, u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(s7, bo), sh)).madd(wv))
+        }
+        if at <= row_bytes - 40 {
+            let round16 = std.simd.i32x8.splat(32768)
+            let pb = [0u8; 32]
+            if clen >= 40 && at <= clen - 40 {
+                let lim_a = clen - 40 - at
+                if c0 <= lim_a && c1 <= lim_a && c2 <= lim_a && c3 <= lim_a && c4 <= lim_a && c5 <= lim_a && c6 <= lim_a && c7 <= lim_a {
+                    let f01 = fold_pair8(a0, a1)
+                    pack_i32x8_lo16(f01).store(mut pb, 0); pack_i32x8_lo16(vsar8(vadd8(f01, round16), 16)).store(mut pb, 16)
+                    std.bytes.store_u64_le_slice(mut cache, c0 + at, std.bytes.load_u64_le(pb, 0))
+                    std.bytes.store_u64_le_slice(mut cache, c1 + at, std.bytes.load_u64_le(pb, 8))
+                    std.bytes.store_u64_le_slice(mut cache, c0 + at + 32, std.bytes.load_u64_le(pb, 16))
+                    std.bytes.store_u64_le_slice(mut cache, c1 + at + 32, std.bytes.load_u64_le(pb, 24))
+                    let f23 = fold_pair8(a2, a3)
+                    pack_i32x8_lo16(f23).store(mut pb, 0); pack_i32x8_lo16(vsar8(vadd8(f23, round16), 16)).store(mut pb, 16)
+                    std.bytes.store_u64_le_slice(mut cache, c2 + at, std.bytes.load_u64_le(pb, 0))
+                    std.bytes.store_u64_le_slice(mut cache, c3 + at, std.bytes.load_u64_le(pb, 8))
+                    std.bytes.store_u64_le_slice(mut cache, c2 + at + 32, std.bytes.load_u64_le(pb, 16))
+                    std.bytes.store_u64_le_slice(mut cache, c3 + at + 32, std.bytes.load_u64_le(pb, 24))
+                    let f45 = fold_pair8(a4, a5)
+                    pack_i32x8_lo16(f45).store(mut pb, 0); pack_i32x8_lo16(vsar8(vadd8(f45, round16), 16)).store(mut pb, 16)
+                    std.bytes.store_u64_le_slice(mut cache, c4 + at, std.bytes.load_u64_le(pb, 0))
+                    std.bytes.store_u64_le_slice(mut cache, c5 + at, std.bytes.load_u64_le(pb, 8))
+                    std.bytes.store_u64_le_slice(mut cache, c4 + at + 32, std.bytes.load_u64_le(pb, 16))
+                    std.bytes.store_u64_le_slice(mut cache, c5 + at + 32, std.bytes.load_u64_le(pb, 24))
+                    let f67 = fold_pair8(a6, a7)
+                    pack_i32x8_lo16(f67).store(mut pb, 0); pack_i32x8_lo16(vsar8(vadd8(f67, round16), 16)).store(mut pb, 16)
+                    std.bytes.store_u64_le_slice(mut cache, c6 + at, std.bytes.load_u64_le(pb, 0))
+                    std.bytes.store_u64_le_slice(mut cache, c7 + at, std.bytes.load_u64_le(pb, 8))
+                    std.bytes.store_u64_le_slice(mut cache, c6 + at + 32, std.bytes.load_u64_le(pb, 16))
+                    std.bytes.store_u64_le_slice(mut cache, c7 + at + 32, std.bytes.load_u64_le(pb, 24))
+                }
+            }
+        }
+    }
+}
+
+/// Unstaged 4-row opaque horizontal pass with inlined quad loop and 4-pixel coalesced cache-line stores.
+/// Alpha verification runs afterward on warm L2 source rows via `opaque_fast` instead of per-quad `vpand`.
+@overflow(wrap)
+pub fn horiz_4rows_split16_opaque(
+    r0: [u8], r1: [u8], r2: [u8], r3: [u8],
+    span_lo: u32, windows: [Window], weights: [i16], q_weights: [i16], q_offset: [u32],
+    bw: u32, mut cache: [u8], c0: u64, c1: u64, c2: u64, c3: u64,
+) {
+    let bwu = bw.to_u64()
+    if bwu == 0 || windows.len() < bwu || q_offset.len() < bwu { return }
+    let row_bytes = ((bwu + 3) >> 2) * 64
+    let clen = cache.len()
+    if row_bytes > clen { return }
+    let clim = clen - row_bytes
+    if c0 > clim || c1 > clim || c2 > clim || c3 > clim { return }
+    let rlen = std.num.min<u64>(std.num.min<u64>(r0.len(), r1.len()), std.num.min<u64>(r2.len(), r3.len()))
+    let qwlen = q_weights.len()
+    let wlen = weights.len()
+    let ws = windows[0..bwu]
+    let qos = q_offset[0..bwu]
+    let z = std.simd.i32x8.splat(0)
+    let b0 = [0u8; 64]; let b1 = [0u8; 64]; let b2 = [0u8; 64]; let b3 = [0u8; 64]
+    let pb = [0u8; 32]
+    let ng4 = bwu >> 2
+    let round16 = std.simd.i32x8.splat(32768)
+    for g in 0..ng4 {
+        let x0 = g * 4
+        for lane in 0..4u64 {
+            let x = x0 + lane
+            let w = ws[x]
+            if w.start < span_lo { return }
+            let rel = (w.start - span_lo).to_u64()
+            let pos = rel * 4
+            let cnt = w.count.to_u64()
+            let nq = (cnt + 3) >> 2
+            let bl = nq * 16
+            let qo = qos[x].to_u64()
+            let lo_at = lane * 8
+            if nq > 0 && pos <= rlen && bl <= rlen - pos && qo <= qwlen && bl <= qwlen - qo {
+                let s0 = r0[pos..pos + bl]; let s1 = r1[pos..pos + bl]
+                let s2 = r2[pos..pos + bl]; let s3 = r3[pos..pos + bl]
+                let qw = q_weights[qo..qo + bl]
+                let a0 = z; let a1 = z; let a2 = z; let a3 = z
+                if nq == 2 {
+                    let w0 = std.simd.i16x16.load_slice(qw, 0)
+                    let w1 = std.simd.i16x16.load_slice(qw, 16)
+                    a0 = vadd8(u8_pairs16(std.simd.u8x16.load(s0, 0)).madd(w0), u8_pairs16(std.simd.u8x16.load(s0, 16)).madd(w1))
+                    a1 = vadd8(u8_pairs16(std.simd.u8x16.load(s1, 0)).madd(w0), u8_pairs16(std.simd.u8x16.load(s1, 16)).madd(w1))
+                    a2 = vadd8(u8_pairs16(std.simd.u8x16.load(s2, 0)).madd(w0), u8_pairs16(std.simd.u8x16.load(s2, 16)).madd(w1))
+                    a3 = vadd8(u8_pairs16(std.simd.u8x16.load(s3, 0)).madd(w0), u8_pairs16(std.simd.u8x16.load(s3, 16)).madd(w1))
+                } else {
+                    for q in 0..nq {
+                        let off = q * 16
+                        let wv = std.simd.i16x16.load_slice(qw, off)
+                        a0 = vadd8(a0, u8_pairs16(std.simd.u8x16.load(s0, off)).madd(wv))
+                        a1 = vadd8(a1, u8_pairs16(std.simd.u8x16.load(s1, off)).madd(wv))
+                        a2 = vadd8(a2, u8_pairs16(std.simd.u8x16.load(s2, off)).madd(wv))
+                        a3 = vadd8(a3, u8_pairs16(std.simd.u8x16.load(s3, off)).madd(wv))
+                    }
+                }
+                let h01 = fold_pair8(a0, a1)
+                pack_i32x8_lo16(h01).store(mut pb, 0)
+                pack_i32x8_lo16(vsar8(vadd8(h01, round16), 16)).store(mut pb, 16)
+                std.bytes.store_u64_le_slice(mut b0, lo_at, std.bytes.load_u64_le(pb, 0))
+                std.bytes.store_u64_le_slice(mut b1, lo_at, std.bytes.load_u64_le(pb, 8))
+                std.bytes.store_u64_le_slice(mut b0, lo_at + 32, std.bytes.load_u64_le(pb, 16))
+                std.bytes.store_u64_le_slice(mut b1, lo_at + 32, std.bytes.load_u64_le(pb, 24))
+                let h23 = fold_pair8(a2, a3)
+                pack_i32x8_lo16(h23).store(mut pb, 0)
+                pack_i32x8_lo16(vsar8(vadd8(h23, round16), 16)).store(mut pb, 16)
+                std.bytes.store_u64_le_slice(mut b2, lo_at, std.bytes.load_u64_le(pb, 0))
+                std.bytes.store_u64_le_slice(mut b3, lo_at, std.bytes.load_u64_le(pb, 8))
+                std.bytes.store_u64_le_slice(mut b2, lo_at + 32, std.bytes.load_u64_le(pb, 16))
+                std.bytes.store_u64_le_slice(mut b3, lo_at + 32, std.bytes.load_u64_le(pb, 24))
+            } else {
+                let wo = w.offset.to_u64()
+                if wo > wlen || cnt > wlen - wo || pos > rlen || cnt * 4 > rlen - pos { return }
+                let rw = Window { start: rel.to_u32(), offset: w.offset, count: w.count }
+                store_split16_one(horizontal_one_opaque_raw(r0, rw, weights), mut b0, lo_at)
+                store_split16_one(horizontal_one_opaque_raw(r1, rw, weights), mut b1, lo_at)
+                store_split16_one(horizontal_one_opaque_raw(r2, rw, weights), mut b2, lo_at)
+                store_split16_one(horizontal_one_opaque_raw(r3, rw, weights), mut b3, lo_at)
+            }
+        }
+        let bx = g * 64
+        std.simd.u8x32.load(b0, 0).store(mut cache, c0 + bx)
+        std.simd.u8x32.load(b0, 32).store(mut cache, c0 + bx + 32)
+        std.simd.u8x32.load(b1, 0).store(mut cache, c1 + bx)
+        std.simd.u8x32.load(b1, 32).store(mut cache, c1 + bx + 32)
+        std.simd.u8x32.load(b2, 0).store(mut cache, c2 + bx)
+        std.simd.u8x32.load(b2, 32).store(mut cache, c2 + bx + 32)
+        std.simd.u8x32.load(b3, 0).store(mut cache, c3 + bx)
+        std.simd.u8x32.load(b3, 32).store(mut cache, c3 + bx + 32)
+    }
+    let x = ng4 * 4
+    while x < bwu {
+        let w = ws[x]
+        if w.start < span_lo { return }
+        let rel = (w.start - span_lo).to_u64()
+        let pos = rel * 4
+        let cnt = w.count.to_u64()
+        let wo = w.offset.to_u64()
+        if wo > wlen || cnt > wlen - wo || pos > rlen || cnt * 4 > rlen - pos { return }
+        let at = split16_px_off(x)
+        let rw = Window { start: rel.to_u32(), offset: w.offset, count: w.count }
+        store_split16_one(horizontal_one_opaque_raw(r0, rw, weights), mut cache, c0 + at)
+        store_split16_one(horizontal_one_opaque_raw(r1, rw, weights), mut cache, c1 + at)
+        store_split16_one(horizontal_one_opaque_raw(r2, rw, weights), mut cache, c2 + at)
+        store_split16_one(horizontal_one_opaque_raw(r3, rw, weights), mut cache, c3 + at)
+        x += 1
+    }
+}
+
+/// 4-row alpha horizontal pass reading single-pass padded linear centered-`i16` buffers (inlined loop).
+@overflow(wrap)
+pub fn horiz_4rows_split16_alpha(
+    pm0: [u8], pm1: [u8], pm2: [u8], pm3: [u8],
+    span_lo: u32, windows: [Window], q_weights: [i16], q_offset: [u32],
+    bw: u32, mut cache: [u8], c0: u64, c1: u64, c2: u64, c3: u64,
+) {
+    let bwu = bw.to_u64()
+    if bwu == 0 || windows.len() < bwu || q_offset.len() < bwu { return }
+    let row_bytes = ((bwu + 3) >> 2) * 64
+    let clen = cache.len()
+    if row_bytes > clen { return }
+    let clim = clen - row_bytes
+    if c0 > clim || c1 > clim || c2 > clim || c3 > clim { return }
+    let plen = std.num.min<u64>(std.num.min<u64>(pm0.len(), pm1.len()), std.num.min<u64>(pm2.len(), pm3.len()))
+    let qwlen = q_weights.len()
+    let ws = windows[0..bwu]
+    let qos = q_offset[0..bwu]
+    let z = std.simd.i32x8.splat(0)
+    for x in 0..bwu {
+        let w = ws[x]
+        if w.start < span_lo { return }
+        let pos = (w.start - span_lo).to_u64() * 8
+        let cnt = w.count.to_u64()
+        let nq = (cnt + 3) >> 2
+        let bl = nq * 32
+        let wl = nq * 16
+        let qo = qos[x].to_u64()
+        let at = split16_px_off(x)
+        if nq == 0 {
+            store_split16_pair(z, mut cache, c0 + at, c1 + at)
+            store_split16_pair(z, mut cache, c2 + at, c3 + at)
+            continue
+        }
+        if pos > plen || bl > plen - pos || qo > qwlen || wl > qwlen - qo { return }
+        let s0 = pm0[pos..pos + bl]; let s1 = pm1[pos..pos + bl]
+        let s2 = pm2[pos..pos + bl]; let s3 = pm3[pos..pos + bl]
+        let qw = q_weights[qo..qo + wl]
+        let a0 = z; let a1 = z; let a2 = z; let a3 = z
+        if nq == 2 {
+            let w0 = std.simd.i16x16.load_slice(qw, 0)
+            let w1 = std.simd.i16x16.load_slice(qw, 16)
+            a0 = vadd8(load_alpha_pairs16(s0, 0).madd(w0), load_alpha_pairs16(s0, 32).madd(w1))
+            a1 = vadd8(load_alpha_pairs16(s1, 0).madd(w0), load_alpha_pairs16(s1, 32).madd(w1))
+            a2 = vadd8(load_alpha_pairs16(s2, 0).madd(w0), load_alpha_pairs16(s2, 32).madd(w1))
+            a3 = vadd8(load_alpha_pairs16(s3, 0).madd(w0), load_alpha_pairs16(s3, 32).madd(w1))
+        } else {
+            for q in 0..nq {
+                let bo = q * 32
+                let wv = std.simd.i16x16.load_slice(qw, q * 16)
+                a0 = vadd8(a0, load_alpha_pairs16(s0, bo).madd(wv))
+                a1 = vadd8(a1, load_alpha_pairs16(s1, bo).madd(wv))
+                a2 = vadd8(a2, load_alpha_pairs16(s2, bo).madd(wv))
+                a3 = vadd8(a3, load_alpha_pairs16(s3, bo).madd(wv))
+            }
+        }
+        store_split16_pair(fold_pair8(a0, a1), mut cache, c0 + at, c1 + at)
+        store_split16_pair(fold_pair8(a2, a3), mut cache, c2 + at, c3 + at)
+    }
+}
+
+/// Single-row opaque horizontal pass (tail rows or `!has_quads` fallback).
+pub fn horiz_1row_split16_opaque(
+    r0: [u8], span_lo: u32, windows: [Window], weights: [i16], q_weights: [i16], q_offset: [u32],
+    has_quads: bool, bw: u32, mut cache: [u8], c0: u64,
+) {
+    let bwu = bw.to_u64()
+    if bwu == 0 || windows.len() < bwu { return }
+    let row_bytes = ((bwu + 3) >> 2) * 64
+    if c0 > cache.len() || row_bytes > cache.len() - c0 { return }
+    let rlen = r0.len()
+    let qwlen = q_weights.len()
+    let wlen = weights.len()
+    let use_q = has_quads && q_offset.len() >= bwu
+    for x in 0..bwu {
+        let w = windows[x]
+        if w.start < span_lo { return }
+        let rel = (w.start - span_lo).to_u64()
+        let pos = rel * 4
+        let cnt = w.count.to_u64()
+        let at = split16_px_off(x)
+        let nq = (cnt + 3) >> 2
+        let bl = nq * 16
+        if use_q && nq > 0 && pos <= rlen && bl <= rlen - pos {
+            let qo = q_offset[x].to_u64()
+            if qo <= qwlen && bl <= qwlen - qo {
+                let s = r0[pos..pos + bl]
+                let qw = q_weights[qo..qo + bl]
+                let acc = std.simd.i32x8.splat(0)
+                for q in 0..nq {
+                    let off = q * 16
+                    acc = vadd8(acc, u8_pairs16(std.simd.u8x16.load(s, off)).madd(std.simd.i16x16.load_slice(qw, off)))
+                }
+                store_split16_one(fold_one8(acc), mut cache, c0 + at)
+                continue
+            }
+        }
+        let wo = w.offset.to_u64()
+        if wo > wlen || cnt > wlen - wo || pos > rlen || cnt * 4 > rlen - pos { return }
+        let rw = Window { start: rel.to_u32(), offset: w.offset, count: w.count }
+        store_split16_one(horizontal_one_opaque_raw(r0, rw, weights), mut cache, c0 + at)
+    }
+}
+
+/// Single-row alpha horizontal pass (tail rows or `!has_quads` fallback).
+pub fn horiz_1row_split16_alpha(
+    src_row: [u8], pm0: [u8], span_lo: u32, windows: [Window], weights: [i16], q_weights: [i16], q_offset: [u32],
+    has_quads: bool, bw: u32, mut cache: [u8], c0: u64,
+) {
+    let bwu = bw.to_u64()
+    if bwu == 0 || windows.len() < bwu { return }
+    let row_bytes = ((bwu + 3) >> 2) * 64
+    if c0 > cache.len() || row_bytes > cache.len() - c0 { return }
+    let plen = pm0.len()
+    let rlen = src_row.len()
+    let qwlen = q_weights.len()
+    let wlen = weights.len()
+    let use_q = has_quads && q_offset.len() >= bwu
+    for x in 0..bwu {
+        let w = windows[x]
+        if w.start < span_lo { return }
+        let rel = (w.start - span_lo).to_u64()
+        let cnt = w.count.to_u64()
+        let at = split16_px_off(x)
+        let nq = (cnt + 3) >> 2
+        let bl = nq * 32
+        let wl = nq * 16
+        let ppos = rel * 8
+        if use_q && nq > 0 && ppos <= plen && bl <= plen - ppos {
+            let qo = q_offset[x].to_u64()
+            if qo <= qwlen && wl <= qwlen - qo {
+                let s = pm0[ppos..ppos + bl]
+                let qw = q_weights[qo..qo + wl]
+                let acc = std.simd.i32x8.splat(0)
+                for q in 0..nq {
+                    acc = vadd8(acc, load_alpha_pairs16(s, q * 32).madd(std.simd.i16x16.load_slice(qw, q * 16)))
+                }
+                store_split16_one(fold_one8(acc), mut cache, c0 + at)
+                continue
+            }
+        }
+        let spos = rel * 4
+        let wo = w.offset.to_u64()
+        if wo > wlen || cnt > wlen - wo || spos > rlen || cnt * 4 > rlen - spos { return }
+        let rw = Window { start: rel.to_u32(), offset: w.offset, count: w.count }
+        store_split16_one(horizontal_one_alpha_raw(src_row, rw, weights), mut cache, c0 + at)
+    }
+}

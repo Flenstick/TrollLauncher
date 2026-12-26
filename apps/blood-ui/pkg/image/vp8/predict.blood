@@ -1,0 +1,462 @@
+namespace image
+
+@inline
+@overflow(wrap)
+priv fn vp8_clip(value: i32) -> u8 {
+    if value < 0 { return 0 }
+    if value > 255 { return 255 }
+    value.to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8_avg2(a: u32, b: u32) -> u8 { ((a + b + 1) >> 1).to_u8() }
+@inline
+@overflow(wrap)
+priv fn vp8_avg3(a: u32, b: u32, c: u32) -> u8 { ((a + 2 * b + c + 2) >> 2).to_u8() }
+
+@inline
+@overflow(wrap)
+priv fn vp8_write4(y: u32, x: u32, values: [u8; 16], mut dec: Vp8Decoder) {
+    let row = (y.to_u64() << 5) + x.to_u64()
+    std.bytes.store_u32_le_slice(mut dec.ybr, row, std.bytes.load_u32_le(values, 0))
+    std.bytes.store_u32_le_slice(mut dec.ybr, row + 32, std.bytes.load_u32_le(values, 4))
+    std.bytes.store_u32_le_slice(mut dec.ybr, row + 64, std.bytes.load_u32_le(values, 8))
+    std.bytes.store_u32_le_slice(mut dec.ybr, row + 96, std.bytes.load_u32_le(values, 12))
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8_fill4(y: u32, x: u32, value: u8, mut dec: Vp8Decoder) {
+    let row = (y.to_u64() << 5) + x.to_u64()
+    let w = value.to_u32() * 0x0101_0101
+    std.bytes.store_u32_le_slice(mut dec.ybr, row, w)
+    std.bytes.store_u32_le_slice(mut dec.ybr, row + 32, w)
+    std.bytes.store_u32_le_slice(mut dec.ybr, row + 64, w)
+    std.bytes.store_u32_le_slice(mut dec.ybr, row + 96, w)
+}
+
+@inline @overflow(wrap) priv fn vp8_store16(mut dst: [u8], at: u64, v: simd<u8, 16>) { std.simd.u8x16.store(v, mut dst, at) }
+@inline @overflow(wrap) priv fn vp8_store64(mut dst: [u8], at: u64, v: u64) { std.bytes.store_u64_le_slice(mut dst, at, v) }
+@inline(always) @overflow(wrap) priv fn vp8_add4(mut ybr: [u8], at: u64, d: simd<i32, 4>) {
+    std.bytes.store_u32_le_slice(mut ybr, at, webp_pack4(image.clip4(webp_expand4_u32(std.bytes.load_u32_le(ybr, at)) + d)))
+}
+@inline(always) @overflow(wrap) priv fn vp8_fill_ybr(mut ybr: [u8], base: u64, size: u32, val: u8) {
+    if size == 16 { let v = std.simd.u8x16.splat(val); for j in 0..16u64 { vp8_store16(mut ybr, base + (j << 5), v) } }
+    else { let w = val.to_u64() * 0x0101_0101_0101_0101; for j in 0..8u64 { vp8_store64(mut ybr, base + (j << 5), w) } }
+}
+
+@overflow(wrap)
+priv fn vp8_predict_large(mode: u32, size: u32, y: u32, x: u32, mut dec: Vp8Decoder) {
+    let base = (y.to_u64() << 5) + x.to_u64()
+    if mode == 12 { vp8_fill_ybr(mut dec.ybr, base, size, 128); return }
+    if size == 16 {
+        if mode == 2 { let v = std.simd.u8x16.load(dec.ybr, base - 32); for j in 0..16u64 { vp8_store16(mut dec.ybr, base + (j << 5), v) } }
+        else if mode == 3 { for j in 0..16u64 { let r = base + (j << 5); let v = std.simd.u8x16.splat(dec.ybr[r - 1]); vp8_store16(mut dec.ybr, r, v) } }
+        else if mode == 1 {
+            let tv = std.simd.i16x16.widen_u8(std.simd.u8x16.load(dec.ybr, base - 32)) - std.simd.i16x16.splat(dec.ybr[base - 33].to_i16())
+            let ml = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+            let mh = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 0, 2, 4, 6, 8, 10, 12, 14])
+            let tmp = [0u8; 32]
+            for j in 0..16u64 {
+                let r = base + (j << 5); let c = std.simd.i16x16.min(std.simd.i16x16.max(tv + std.simd.i16x16.splat(dec.ybr[r - 1].to_i16()), std.simd.i16x16.splat(0)), std.simd.i16x16.splat(255))
+                std.simd.i16x16.store(c, mut tmp, 0)
+                vp8_store16(mut dec.ybr, r, std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0), ml) | std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 16), mh))
+            }
+        } else {
+            let sum = if mode == 0 { 16u32 } else { 8u32 }
+            if mode != 10 { sum += std.simd.i16x16.reduce_add(std.simd.i16x16.widen_u8(std.simd.u8x16.load(dec.ybr, base - 32))).to_u32() }
+            if mode != 11 { for j in 0..16u64 { sum += dec.ybr[base + (j << 5) - 1].to_u32() } }
+            vp8_fill_ybr(mut dec.ybr, base, 16, (sum >> (if mode == 0 { 5u32 } else { 4u32 })).to_u8())
+        }
+        return
+    }
+    if size == 8 {
+        if mode == 2 { let w = std.bytes.load_u64_le(dec.ybr, base - 32); for j in 0..8u64 { vp8_store64(mut dec.ybr, base + (j << 5), w) } }
+        else if mode == 3 { for j in 0..8u64 { let r = base + (j << 5); let w = dec.ybr[r - 1].to_u64() * 0x0101_0101_0101_0101; vp8_store64(mut dec.ybr, r, w) } }
+        else if mode == 1 {
+            let tw = std.bytes.load_u64_le(dec.ybr, base - 32)
+            let tv = std.simd.i16x8.from_array([(tw & 255).to_i16(), ((tw >> 8) & 255).to_i16(), ((tw >> 16) & 255).to_i16(), ((tw >> 24) & 255).to_i16(),
+                ((tw >> 32) & 255).to_i16(), ((tw >> 40) & 255).to_i16(), ((tw >> 48) & 255).to_i16(), ((tw >> 56) & 255).to_i16()]) - std.simd.i16x8.splat(dec.ybr[base - 33].to_i16())
+            let ml = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+            let tmp = [0u8; 16]
+            for j in 0..8u64 {
+                let r = base + (j << 5); let c = std.simd.i16x8.min(std.simd.i16x8.max(tv + std.simd.i16x8.splat(dec.ybr[r - 1].to_i16()), std.simd.i16x8.splat(0)), std.simd.i16x8.splat(255))
+                std.simd.i16x8.store(c, mut tmp, 0); std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0), ml), mut tmp, 0)
+                vp8_store64(mut dec.ybr, r, std.bytes.load_u64_le(tmp, 0))
+            }
+        } else {
+            let sum = if mode == 0 { 8u32 } else { 4u32 }
+            if mode != 10 { for i in 0..8u64 { sum += dec.ybr[base - 32 + i].to_u32() } }
+            if mode != 11 { for j in 0..8u64 { sum += dec.ybr[base + (j << 5) - 1].to_u32() } }
+            vp8_fill_ybr(mut dec.ybr, base, 8, (sum >> (if mode == 0 { 4u32 } else { 3u32 })).to_u8())
+        }
+        return
+    }
+    let tv = image.expand4(dec.ybr, base - 32) - std.simd.i32x4.splat(dec.ybr[base - 33].to_i32())
+    for j in 0..4u64 {
+        let r = base + (j << 5); let a = image.clip4(tv + std.simd.i32x4.splat(dec.ybr[r - 1].to_i32())).to_array()
+        std.bytes.store_u32_le_slice(mut dec.ybr, r, a[0].to_u32() | (a[1].to_u32() << 8) | (a[2].to_u32() << 16) | (a[3].to_u32() << 24))
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_predict4(mode: u32, y: u32, x: u32, mut dec: Vp8Decoder) {
+    let row = (y.to_u64() << 5) + x.to_u64()
+    let top = ((y - 1).to_u64() << 5) + x.to_u64()
+    if mode == 0 {
+        let sum: u32 = 4
+        let left = x.to_u64() - 1
+        for i in 0..4u32 {
+            sum += dec.ybr[top + i.to_u64()].to_u32()
+            sum += dec.ybr[((y + i).to_u64() << 5) + left].to_u32()
+        }
+        vp8_fill4(y, x, (sum >> 3).to_u8(), mut dec)
+        return
+    }
+    if mode == 1 {
+        vp8_predict_large(1, 4, y, x, mut dec)
+        return
+    }
+    if mode == 2 {
+        let a = dec.ybr[top - 1].to_u32()
+        let b = dec.ybr[top].to_u32()
+        let c = dec.ybr[top + 1].to_u32()
+        let d = dec.ybr[top + 2].to_u32()
+        let e = dec.ybr[top + 3].to_u32()
+        let f = dec.ybr[top + 4].to_u32()
+        let v = [vp8_avg3(a, b, c), vp8_avg3(b, c, d), vp8_avg3(c, d, e), vp8_avg3(d, e, f)]
+        vp8_write4(y, x, [v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3]], mut dec)
+        return
+    }
+    if mode == 3 {
+        let a = dec.ybr[top - 1].to_u32()
+        let p = dec.ybr[row - 1].to_u32()
+        let q = dec.ybr[row + 31].to_u32()
+        let r = dec.ybr[row + 63].to_u32()
+        let s = dec.ybr[row + 95].to_u32()
+        let v0 = vp8_avg3(a, p, q)
+        let v1 = vp8_avg3(p, q, r)
+        let v2 = vp8_avg3(q, r, s)
+        let v3 = vp8_avg3(s, s, r)
+        vp8_write4(y, x, [v0, v0, v0, v0, v1, v1, v1, v1, v2, v2, v2, v2, v3, v3, v3, v3], mut dec)
+        return
+    }
+    if mode == 6 {
+        let t0 = dec.ybr[top].to_u32()
+        let t1 = dec.ybr[top + 1].to_u32()
+        let t2 = dec.ybr[top + 2].to_u32()
+        let t3 = dec.ybr[top + 3].to_u32()
+        let t4 = dec.ybr[top + 4].to_u32()
+        let t5 = dec.ybr[top + 5].to_u32()
+        let t6 = dec.ybr[top + 6].to_u32()
+        let t7 = dec.ybr[top + 7].to_u32()
+        let v = [
+            vp8_avg3(t0, t1, t2), vp8_avg3(t1, t2, t3), vp8_avg3(t2, t3, t4), vp8_avg3(t3, t4, t5),
+            vp8_avg3(t4, t5, t6), vp8_avg3(t5, t6, t7), vp8_avg3(t6, t7, t7),
+        ]
+        vp8_write4(y, x, [
+            v[0], v[1], v[2], v[3],
+            v[1], v[2], v[3], v[4],
+            v[2], v[3], v[4], v[5],
+            v[3], v[4], v[5], v[6],
+        ], mut dec)
+        return
+    }
+    if mode == 7 {
+        let t0 = dec.ybr[top].to_u32()
+        let t1 = dec.ybr[top + 1].to_u32()
+        let t2 = dec.ybr[top + 2].to_u32()
+        let t3 = dec.ybr[top + 3].to_u32()
+        let t4 = dec.ybr[top + 4].to_u32()
+        let t5 = dec.ybr[top + 5].to_u32()
+        let t6 = dec.ybr[top + 6].to_u32()
+        let t7 = dec.ybr[top + 7].to_u32()
+        let ab = vp8_avg2(t0, t1)
+        let bc = vp8_avg2(t1, t2)
+        let cd = vp8_avg2(t2, t3)
+        let de = vp8_avg2(t3, t4)
+        let abc = vp8_avg3(t0, t1, t2)
+        let bcd = vp8_avg3(t1, t2, t3)
+        let cde = vp8_avg3(t2, t3, t4)
+        let def = vp8_avg3(t3, t4, t5)
+        let efg = vp8_avg3(t4, t5, t6)
+        let fgh = vp8_avg3(t5, t6, t7)
+        vp8_write4(y, x, [ab, bc, cd, de, abc, bcd, cde, def, bc, cd, de, efg, bcd, cde, def, fgh], mut dec)
+        return
+    }
+    let a = dec.ybr[top - 1].to_u32()
+    let b = dec.ybr[top].to_u32()
+    let c = dec.ybr[top + 1].to_u32()
+    let d = dec.ybr[top + 2].to_u32()
+    let e = dec.ybr[top + 3].to_u32()
+    let p = dec.ybr[row - 1].to_u32()
+    let q = dec.ybr[row + 31].to_u32()
+    let r = dec.ybr[row + 63].to_u32()
+    let s = dec.ybr[row + 95].to_u32()
+    let pab = vp8_avg3(p, a, b)
+    let abc = vp8_avg3(a, b, c)
+    let bcd = vp8_avg3(b, c, d)
+    let cde = vp8_avg3(c, d, e)
+    let qpa = vp8_avg3(q, p, a)
+    let rqp = vp8_avg3(r, q, p)
+    let srq = vp8_avg3(s, r, q)
+    if mode == 4 {
+        vp8_write4(y, x, [pab, abc, bcd, cde, qpa, pab, abc, bcd, rqp, qpa, pab, abc, srq, rqp, qpa, pab], mut dec)
+        return
+    }
+    if mode == 5 {
+        vp8_write4(y, x, [
+            vp8_avg2(a, b), vp8_avg2(b, c), vp8_avg2(c, d), vp8_avg2(d, e),
+            pab, abc, bcd, cde,
+            qpa, vp8_avg2(a, b), vp8_avg2(b, c), vp8_avg2(c, d),
+            rqp, pab, abc, bcd,
+        ], mut dec)
+        return
+    }
+    if mode == 8 {
+        let pa = vp8_avg2(p, a)
+        let qp = vp8_avg2(q, p)
+        let rq = vp8_avg2(r, q)
+        let sr = vp8_avg2(s, r)
+        vp8_write4(y, x, [pa, pab, abc, bcd, qp, qpa, pa, pab, rq, rqp, qp, qpa, sr, srq, rq, rqp], mut dec)
+        return
+    }
+    let pq = vp8_avg2(p, q)
+    let qr = vp8_avg2(q, r)
+    let rs = vp8_avg2(r, s)
+    let pqr = vp8_avg3(p, q, r)
+    let qrs = vp8_avg3(q, r, s)
+    let rss = vp8_avg3(r, s, s)
+    let ss = s.to_u8()
+    vp8_write4(y, x, [pq, pqr, qr, qrs, qr, qrs, rs, rss, rs, rss, ss, ss, ss, ss, ss, ss], mut dec)
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_check_pred(mbx: u32, mby: u32, mode: u32) -> u32 {
+    if mode != 0 { return mode }
+    if mbx == 0 && mby == 0 { return 12 }
+    if mbx == 0 { return 11 }
+    if mby == 0 { return 10 }
+    0
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_prepare_ybr_left(mbx: u32, mut dec: Vp8Decoder) {
+    if mbx == 0 {
+        for y in 0..26u32 {
+            dec.ybr[(y.to_u64() << 5) + 7] = 0x81
+            if y >= 17 { dec.ybr[(y.to_u64() << 5) + 23] = 0x81 }
+        }
+    } else {
+        for y in 0..17u32 { dec.ybr[(y.to_u64() << 5) + 7] = dec.ybr[(y.to_u64() << 5) + 23] }
+        for y in 17..26u32 {
+            let row = y.to_u64() << 5
+            dec.ybr[row + 7] = dec.ybr[row + 15]
+            dec.ybr[row + 23] = dec.ybr[row + 31]
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_prepare_ybr_top(mbx: u32, has_top: bool, top_y: [u8], top_cb: [u8], top_cr: [u8], mut dec: Vp8Decoder) {
+    if !has_top {
+        vp8_prepare_ybr_left(mbx, mut dec)
+        for x in 7..28u32 { dec.ybr[x.to_u64()] = 0x7f }
+        for x in 7..16u32 { dec.ybr[17 * 32 + x.to_u64()] = 0x7f }
+        for x in 23..32u32 { dec.ybr[17 * 32 + x.to_u64()] = 0x7f }
+    } else {
+        let prev = mbx.to_u64() * 16
+        let cprev = mbx.to_u64() * 8
+        if top_y.len() < 16 || prev > top_y.len() - 16
+            || top_cb.len() < 8 || cprev > top_cb.len() - 8
+            || top_cr.len() < 8 || cprev > top_cr.len() - 8 { return }
+        vp8_prepare_ybr_left(mbx, mut dec)
+        std.simd.u8x16.store(std.simd.u8x16.load(top_y, prev), mut dec.ybr, 8)
+        std.bytes.store_u64_le_slice(mut dec.ybr, 17 * 32 + 8, std.bytes.load_u64_le(top_cb, cprev))
+        std.bytes.store_u64_le_slice(mut dec.ybr, 17 * 32 + 24, std.bytes.load_u64_le(top_cr, cprev))
+        let top_right = if mbx + 1 == dec.mbw || top_y.len() < 20 || prev > top_y.len() - 20 {
+            top_y[prev + 15].to_u32() * 0x0101_0101
+        } else {
+            std.bytes.load_u32_le(top_y, prev + 16)
+        }
+        std.bytes.store_u32_le_slice(mut dec.ybr, 24, top_right)
+    }
+    let tr = std.bytes.load_u32_le(dec.ybr, 24)
+    std.bytes.store_u32_le_slice(mut dec.ybr, 4 * 32 + 24, tr)
+    std.bytes.store_u32_le_slice(mut dec.ybr, 8 * 32 + 24, tr)
+    std.bytes.store_u32_le_slice(mut dec.ybr, 12 * 32 + 24, tr)
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_prepare_ybr(mbx: u32, mby: u32, mut dec: Vp8Decoder) {
+    vp8_prepare_ybr_left(mbx, mut dec)
+    if mby == 0 {
+        for x in 7..28u32 { dec.ybr[x.to_u64()] = 0x7f }
+        for x in 7..16u32 { dec.ybr[17 * 32 + x.to_u64()] = 0x7f }
+        for x in 23..32u32 { dec.ybr[17 * 32 + x.to_u64()] = 0x7f }
+    } else {
+        let prev = ((mby * 16 - 1) * dec.y_stride + mbx * 16).to_u64()
+        std.simd.u8x16.store(std.simd.u8x16.load(dec.y.view_of(), prev), mut dec.ybr, 8)
+        let cprev = ((mby * 8 - 1) * dec.c_stride + mbx * 8).to_u64()
+        std.bytes.store_u64_le_slice(mut dec.ybr, 17 * 32 + 8, std.bytes.load_u64_le(dec.cb.view_of(), cprev))
+        std.bytes.store_u64_le_slice(mut dec.ybr, 17 * 32 + 24, std.bytes.load_u64_le(dec.cr.view_of(), cprev))
+        let top_right = if mbx + 1 == dec.mbw {
+            dec.y[prev + 15].to_u32() * 0x0101_0101
+        } else {
+            std.bytes.load_u32_le(dec.y.view_of(), prev + 16)
+        }
+        std.bytes.store_u32_le_slice(mut dec.ybr, 24, top_right)
+    }
+    let tr = std.bytes.load_u32_le(dec.ybr, 24)
+    std.bytes.store_u32_le_slice(mut dec.ybr, 4 * 32 + 24, tr)
+    std.bytes.store_u32_le_slice(mut dec.ybr, 8 * 32 + 24, tr)
+    std.bytes.store_u32_le_slice(mut dec.ybr, 12 * 32 + 24, tr)
+}
+
+@inline @overflow(wrap) priv fn vp8_tr4(a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>, simd<i32, 4>, simd<i32, 4>) {
+    let aa = a.to_array(); let bb = b.to_array(); let cc = c.to_array(); let dd = d.to_array()
+    let t0 = std.simd.i32x4.from_array([aa[0], bb[0], aa[1], bb[1]]).to_array()
+    let t1 = std.simd.i32x4.from_array([aa[2], bb[2], aa[3], bb[3]]).to_array()
+    let t2 = std.simd.i32x4.from_array([cc[0], dd[0], cc[1], dd[1]]).to_array()
+    let t3 = std.simd.i32x4.from_array([cc[2], dd[2], cc[3], dd[3]]).to_array()
+    (std.simd.i32x4.from_array([t0[0], t0[1], t2[0], t2[1]]), std.simd.i32x4.from_array([t0[2], t0[3], t2[2], t2[3]]),
+     std.simd.i32x4.from_array([t1[0], t1[1], t3[0], t3[1]]), std.simd.i32x4.from_array([t1[2], t1[3], t3[2], t3[3]]))
+}
+
+/// libwebp's SIMD IDCT uses signed 16-bit lanes; narrow each pass via `(v << 16) >> rshift`.
+/// `35468 = 65536 - 30068`, so `(x * 35468) >> 16 == x + ((x * -30068) >> 16)`, keeping both
+/// constants in signed `i16` for `vpmulhw`.
+@inline @overflow(wrap)
+priv fn vp8_butterfly4(x0: simd<i32, 4>, x1: simd<i32, 4>, x2: simd<i32, 4>, x3: simd<i32, 4>, rshift: i32) -> (simd<i32, 4>, simd<i32, 4>, simd<i32, 4>, simd<i32, 4>) {
+    let c1m = std.simd.i32x4.splat(-30068); let c2 = std.simd.i32x4.splat(20091)
+    let s16 = std.simd.i32x4.splat(16); let sr = std.simd.i32x4.splat(rshift)
+    let a = x0 + x2; let b = x0 - x2
+    let x1_c1 = x1 + ((x1 * c1m) >> s16); let x3_c1 = x3 + ((x3 * c1m) >> s16)
+    let c = x1_c1 - (((x3 * c2) >> s16) + x3); let d = ((x1 * c2) >> s16) + x1 + x3_c1
+    (((a + d) << s16) >> sr, ((b + c) << s16) >> sr, ((b - c) << s16) >> sr, ((a - d) << s16) >> sr)
+}
+
+@inline(always) @overflow(wrap) priv fn vp8_idct4_dc(row: u64, coeff0: i16, mut dec: Vp8Decoder) {
+    if row > 732 { return }
+    let dc = (coeff0.to_i32() + 4) >> 3
+    if dc != 0 {
+        let dv = std.simd.i32x4.splat(dc)
+        vp8_add4(mut dec.ybr, row, dv)
+        vp8_add4(mut dec.ybr, row + 32, dv)
+        vp8_add4(mut dec.ybr, row + 64, dv)
+        vp8_add4(mut dec.ybr, row + 96, dv)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_idct4(y: u32, x: u32, base: u32, dc_only: bool, mut dec: Vp8Decoder) {
+    let row = (y.to_u64() << 5) + x.to_u64()
+    if row > 732 || base > 384 { return }
+    if dc_only { vp8_idct4_dc(row, dec.coeff[base.to_u64()], mut dec); return }
+    let lo = std.simd.i16x8.load_slice(dec.coeff, base.to_u64()).to_array()
+    let hi = std.simd.i16x8.load_slice(dec.coeff, base.to_u64() + 8).to_array()
+    let (t0, t1, t2, t3) = vp8_butterfly4(std.simd.i32x4.from_array([lo[0].to_i32(), lo[1].to_i32(), lo[2].to_i32(), lo[3].to_i32()]), std.simd.i32x4.from_array([lo[4].to_i32(), lo[5].to_i32(), lo[6].to_i32(), lo[7].to_i32()]), std.simd.i32x4.from_array([hi[0].to_i32(), hi[1].to_i32(), hi[2].to_i32(), hi[3].to_i32()]), std.simd.i32x4.from_array([hi[4].to_i32(), hi[5].to_i32(), hi[6].to_i32(), hi[7].to_i32()]), 16)
+    let (c0, c1, c2, c3) = vp8_tr4(t0, t1, t2, t3); let (o0, o1, o2, o3) = vp8_butterfly4(c0 + std.simd.i32x4.splat(4), c1, c2, c3, 19); let (d0, d1, d2, d3) = vp8_tr4(o0, o1, o2, o3)
+    vp8_add4(mut dec.ybr, row, d0); vp8_add4(mut dec.ybr, row + 32, d1); vp8_add4(mut dec.ybr, row + 64, d2); vp8_add4(mut dec.ybr, row + 96, d3)
+}
+
+@inline(always) @overflow(wrap) priv fn vp8_idct8_masked(y: u32, x: u32, base: u32, bit_base: u32, mut dec: Vp8Decoder) {
+    for j in 0..2u32 { for i in 0..2u32 {
+        let n = j * 2 + i; let mask = 1u32 << (bit_base + n)
+        let by = y + j * 4; let bx = x + i * 4; let off = base + n * 16
+        if dec.nz_ac_mask & mask != 0 { vp8_idct4(by, bx, off, false, mut dec) }
+        else if dec.nz_dc_mask & mask != 0 { vp8_idct4_dc((by.to_u64() << 5) + bx.to_u64(), dec.coeff[off.to_u64()], mut dec) }
+    } }
+}
+
+@overflow(wrap)
+priv fn vp8_inverse_wht(mut dec: Vp8Decoder) fails { Error } {
+    let m = [0i32; 16]
+    for i in 0..4u32 {
+        let a0 = dec.coeff[384 + i].to_i32() + dec.coeff[384 + 12 + i].to_i32()
+        let a1 = dec.coeff[384 + 4 + i].to_i32() + dec.coeff[384 + 8 + i].to_i32()
+        let a2 = dec.coeff[384 + 4 + i].to_i32() - dec.coeff[384 + 8 + i].to_i32()
+        let a3 = dec.coeff[384 + i].to_i32() - dec.coeff[384 + 12 + i].to_i32()
+        m[i] = a0 + a1
+        m[8 + i] = a0 - a1
+        m[4 + i] = a3 + a2
+        m[12 + i] = a3 - a2
+    }
+    let out: u32 = 0
+    for i in 0..4u32 {
+        let dc = m[i * 4] + 3
+        let a0 = dc + m[3 + i * 4]
+        let a1 = m[1 + i * 4] + m[2 + i * 4]
+        let a2 = m[1 + i * 4] - m[2 + i * 4]
+        let a3 = dc - m[3 + i * 4]
+        dec.coeff[out] = vp8_checked_i16((a0 + a1) >> 3)?
+        dec.coeff[out + 16] = vp8_checked_i16((a3 + a2) >> 3)?
+        dec.coeff[out + 32] = vp8_checked_i16((a0 - a1) >> 3)?
+        dec.coeff[out + 48] = vp8_checked_i16((a3 - a2) >> 3)?
+        out += 64
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_reconstruct_macroblock(mbx: u32, mby: u32, mut dec: Vp8Decoder) {
+    if dec.use_pred_y16 {
+        vp8_predict_large(vp8_check_pred(mbx, mby, dec.pred_y16), 16, 1, 8, mut dec)
+        let nz = (dec.nz_ac_mask | dec.nz_dc_mask) & 0xffff
+        while nz != 0 {
+            let n = nz.trailing_zeros()
+            let mask = 1u32 << n
+            let by = ((n >> 2) << 2) + 1; let bx = ((n & 3) << 2) + 8; let off = n << 4
+            if dec.nz_ac_mask & mask != 0 { vp8_idct4(by, bx, off, false, mut dec) }
+            else { vp8_idct4_dc((by.to_u64() << 5) + bx.to_u64(), dec.coeff[off.to_u64()], mut dec) }
+            nz &= nz - 1
+        }
+    } else {
+        for n in 0..16u32 {
+            let by = ((n >> 2) << 2) + 1
+            let bx = ((n & 3) << 2) + 8
+            vp8_predict4(dec.pred_y4[n.to_u64()].to_u32(), by, bx, mut dec)
+            let mask = 1u32 << n
+            let off = n << 4
+            if dec.nz_ac_mask & mask != 0 {
+                vp8_idct4(by, bx, off, false, mut dec)
+            } else if dec.nz_dc_mask & mask != 0 {
+                vp8_idct4_dc((by.to_u64() << 5) + bx.to_u64(), dec.coeff[off.to_u64()], mut dec)
+            }
+        }
+    }
+    let pred = vp8_check_pred(mbx, mby, dec.pred_c8)
+    vp8_predict_large(pred, 8, 18, 8, mut dec)
+    if (dec.nz_ac_mask | dec.nz_dc_mask) & 0x0f0000 != 0 { vp8_idct8_masked(18, 8, 256, 16, mut dec) }
+    vp8_predict_large(pred, 8, 18, 24, mut dec)
+    if (dec.nz_ac_mask | dec.nz_dc_mask) & 0xf00000 != 0 { vp8_idct8_masked(18, 24, 320, 20, mut dec) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_store_macroblock_at(y_base: u64, c_base: u64, mut dec: Vp8Decoder) {
+    let ys = dec.y_stride.to_u64()
+    let cs = dec.c_stride.to_u64()
+    if dec.y.len() < 16 || ys > (dec.y.len() - 16) / 15 || y_base > dec.y.len() - 16 - 15 * ys { return }
+    if dec.cb.len() < 8 || cs > (dec.cb.len() - 8) / 7 || c_base > dec.cb.len() - 8 - 7 * cs { return }
+    if dec.cr.len() < 8 || cs > (dec.cr.len() - 8) / 7 || c_base > dec.cr.len() - 8 - 7 * cs { return }
+    let yv = dec.y.view_of_mut()
+    for y in 0..16u64 { let v = std.simd.u8x16.load(dec.ybr, ((y + 1) << 5) + 8); vp8_store16(mut yv, y_base + y * ys, v) }
+    let cbv = dec.cb.view_of_mut()
+    for y in 0..8u64 {
+        let wb = std.bytes.load_u64_le(dec.ybr, ((y + 18) << 5) + 8)
+        vp8_store64(mut cbv, c_base + y * cs, wb)
+    }
+    let crv = dec.cr.view_of_mut()
+    for y in 0..8u64 {
+        let wr = std.bytes.load_u64_le(dec.ybr, ((y + 18) << 5) + 24)
+        vp8_store64(mut crv, c_base + y * cs, wr)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_store_macroblock(mbx: u32, mby: u32, mut dec: Vp8Decoder) {
+    let ys = dec.y_stride.to_u64(); let y_base = (mby.to_u64() * ys + mbx.to_u64()) * 16
+    let cs = dec.c_stride.to_u64(); let c_base = (mby.to_u64() * cs + mbx.to_u64()) * 8
+    vp8_store_macroblock_at(y_base, c_base, mut dec)
+}

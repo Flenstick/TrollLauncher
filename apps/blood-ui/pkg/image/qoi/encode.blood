@@ -1,0 +1,293 @@
+/// Buffered SIMD and scalar QOI encoding helpers and `qoi_encode`.
+namespace image
+
+@inline
+@overflow(wrap)
+priv fn qoi_u32x8_select(m: simd<bool, 8>, t: simd<u32, 8>, f: simd<u32, 8>) -> simd<u32, 8> {
+    let tb: [u8; 32] = [0; 32]
+    let fb: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(t, mut tb, 0)
+    std.simd.u32x8.store(f, mut fb, 0)
+    let r = std.simd.i32x8.select(m, std.simd.i32x8.load(tb, 0), std.simd.i32x8.load(fb, 0))
+    std.simd.i32x8.store(r, mut tb, 0)
+    std.simd.u32x8.load(tb, 0)
+}
+
+@overflow(wrap)
+priv fn qoi_emit_run(src: [u8], run_start: u64, end: u64, px: u32, mut buf: [u8], used_in: u64) -> (u64, u64) {
+    let off = run_start + 4
+    let max_bytes = (QOI_ENC_BUF_SAFE - used_in) * (62 * 4)
+    let avail = end - run_start
+    let run_end = if avail > max_bytes { run_start + max_bytes } else { end }
+    if off + 4 <= run_end && std.bytes.load_u32_le(src, off) == px {
+        off += 4
+        let px64 = px.to_u64() | (px.to_u64() << 32)
+        if off + 32 <= run_end && std.bytes.load_u64_le(src, off) == px64 {
+            let needle = std.simd.u32x8.splat(px)
+            while off + 32 <= run_end {
+                let m = (std.simd.u32x8.load(src, off) == needle).bitmask()
+                if m != 0xff {
+                    off += std.u32.trailing_zeros(~m).to_u64() * 4
+                    break
+                }
+                off += 32
+            }
+        }
+        while off + 8 <= run_end && std.bytes.load_u64_le(src, off) == px64 {
+            off += 8
+        }
+        if off + 4 <= run_end && std.bytes.load_u32_le(src, off) == px {
+            off += 4
+        }
+    }
+    let used = used_in
+    let rlen = (off - run_start) >> 2
+    while rlen > 62 * 8 {
+        std.bytes.store_u64_le_slice(mut buf, used, 0xfdfd_fdfd_fdfd_fdfd)
+        used += 8
+        rlen -= 62 * 8
+    }
+    while rlen > 62 {
+        buf[used] = 0xfd
+        used += 1
+        rlen -= 62
+    }
+    buf[used] = (0xbf + rlen).to_u8()
+    (off, used + 1)
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_encode_scalar_one(px: u32, prev: u32, mut index: [u32; 64], mut buf: [u8], used: u64) -> u64 {
+    let lanes = qoi_lanes(px)
+    let slot = qoi_slot(lanes)
+    if index[slot] == px {
+        buf[used] = slot.to_u8()
+        return used + 1
+    }
+    index[slot] = px
+    let da = (px ^ prev) >> 24
+    if da != 0 {
+        std.bytes.store_u64_le_slice(mut buf, used, (px.to_u64() << 8) | 0xff)
+        return used + 5
+    }
+    let prev_lanes = qoi_lanes(prev)
+    let d = (lanes - prev_lanes) + 0x0102_0102_0102
+    if d & 0x00fc_00fc_00fc == 0 {
+        buf[used] = (0x40 | ((d & 3) << 4) | ((d >> 30) & 12) | ((d >> 16) & 3)).to_u8()
+        used + 1
+    } else {
+        let g = (d >> 32) & 255
+        let dg = (g + 30) & 255
+        let chroma = ((d & 0x00ff_00ff) + 0x0108_0108) - (g * 0x0001_0001)
+        if dg < 64 && chroma & 0x00f0_00f0 == 0 {
+            let rb = ((chroma & 15) << 4) | ((chroma >> 16) & 15)
+            std.bytes.store_u16_le_slice(mut buf, used, (0x80 | dg | (rb << 8)).to_u16())
+            used + 2
+        } else {
+            std.bytes.store_u32_le_slice(mut buf, used, (px << 8) | 0xfe)
+            used + 4
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_commit_one(px: u32, sl: u64, code: u32, ln: u32, mut index: [u32; 64], mut buf: [u8], used: u64) -> u64 {
+    let hit = index[sl] == px
+    index[sl] = px
+    let w = if hit { sl } else { code.to_u64() | ((px >> 24).to_u64() << 32) }
+    let step = if hit { 1u64 } else { ln.to_u64() }
+    std.bytes.store_u64_le_slice(mut buf, used, w)
+    used + step
+}
+
+@overflow(wrap)
+priv fn qoi_flush(mut out: Vec<u8>, buf: [u8], used: u64) {
+    out.push_bytes(buf[0..used])
+}
+
+/// Encodes one chunk (up to 3200 pixels, or further when capped-62 runs span past `limit`)
+/// into the 16 KiB staging buffer `buf`.
+@overflow(wrap)
+priv fn qoi_encode_chunk(
+    src: [u8],
+    off_in: u64,
+    prev_in: u32,
+    mut index: [u32; 64],
+    mut buf: [u8; 16384],
+) -> (u64, u32, u64) {
+    let bytes = src.len()
+    let off = off_in
+    let prev = prev_in
+    let rem = bytes - off
+    let limit = if rem > QOI_ENC_CHUNK_BYTES { off + QOI_ENC_CHUNK_BYTES } else { bytes }
+    let used: u64 = 0
+    if off == 0 && off < limit {
+        let px = std.bytes.load_u32_le(src, 0)
+        if px == prev {
+            let (noff, nused) = qoi_emit_run(src, 0, bytes, px, mut buf, used)
+            off = noff
+            used = nused
+        } else {
+            used = qoi_encode_scalar_one(px, prev, mut index, mut buf, used)
+            prev = px
+            off = 4
+        }
+    }
+    let m255 = std.simd.u32x8.splat(255)
+    let m63 = std.simd.u32x8.splat(63)
+    let mfc = std.simd.u32x8.splat(0xfc)
+    let mc0 = std.simd.u32x8.splat(0xc0)
+    let mf0 = std.simd.u32x8.splat(0xf0)
+    let zero = std.simd.u32x8.splat(0)
+    let s1 = std.simd.u32x8.splat(1)
+    let s2 = std.simd.u32x8.splat(2)
+    let s3 = std.simd.u32x8.splat(3)
+    let s4 = std.simd.u32x8.splat(4)
+    let s5 = std.simd.u32x8.splat(5)
+    let s8 = std.simd.u32x8.splat(8)
+    let s12 = std.simd.u32x8.splat(12)
+    let s16 = std.simd.u32x8.splat(16)
+    let s24 = std.simd.u32x8.splat(24)
+    let s32 = std.simd.u32x8.splat(32)
+    let s40 = std.simd.u32x8.splat(0x40)
+    let s80 = std.simd.u32x8.splat(0x80)
+    let sfe = std.simd.u32x8.splat(0xfe)
+    let sff = std.simd.u32x8.splat(0xff)
+    while off >= 4 && off + 32 <= limit {
+        let cur = std.simd.u32x8.load(src, off)
+        let prv = std.simd.u32x8.load(src, off - 4)
+        let rmask = (cur == prv).bitmask()
+        if rmask != 0 {
+            let px0 = std.bytes.load_u32_le(src, off)
+            if px0 == prev {
+                let (noff, nused) = qoi_emit_run(src, off, bytes, px0, mut buf, used)
+                off = noff
+                used = nused
+            } else {
+                let stop = off + 32
+                while off < stop {
+                    let px = std.bytes.load_u32_le(src, off)
+                    if px == prev {
+                        let (noff, nused) = qoi_emit_run(src, off, bytes, px, mut buf, used)
+                        off = noff
+                        used = nused
+                        break
+                    }
+                    used = qoi_encode_scalar_one(px, prev, mut index, mut buf, used)
+                    prev = px
+                    off += 4
+                }
+            }
+            continue
+        }
+        let r = cur & m255
+        let g = (cur >> s8) & m255
+        let b = (cur >> s16) & m255
+        let a = cur >> s24
+        let pr = prv & m255
+        let pg = (prv >> s8) & m255
+        let pb = (prv >> s16) & m255
+        let pa = prv >> s24
+        let slots = ((r + (r << s1)) + (g + (g << s2))
+            + ((b << s3) - b) + ((a << s3) + (a << s1) + a)) & m63
+        let dr = r - pr
+        let dg = g - pg
+        let db = b - pb
+        let da = a ^ pa
+        let vr2 = (dr + s2) & m255
+        let vg2 = (dg + s2) & m255
+        let vb2 = (db + s2) & m255
+        let is_diff = (da | ((vr2 | vg2 | vb2) & mfc)) == zero
+        let diff_w = s40 | (vr2 << s4) | (vg2 << s2) | vb2
+        let vg32 = (dg + s32) & m255
+        let vgr8 = (dr - dg + s8) & m255
+        let vgb8 = (db - dg + s8) & m255
+        let is_luma = (da | (vg32 & mc0) | ((vgr8 | vgb8) & mf0)) == zero
+        let luma_w = s80 | vg32 | (vgr8 << s12) | (vgb8 << s8)
+        let same_a = da == zero
+        let tag = qoi_u32x8_select(same_a, sfe, sff)
+        let lit_len = qoi_u32x8_select(same_a, s4, s5)
+        let lit_w = (cur << s8) | tag
+        let c1 = qoi_u32x8_select(is_luma, luma_w, lit_w)
+        let l1 = qoi_u32x8_select(is_luma, s2, lit_len)
+        let code = qoi_u32x8_select(is_diff, diff_w, c1)
+        let lens = qoi_u32x8_select(is_diff, s1, l1)
+        let pa8 = cur.to_array()
+        let sa8 = slots.to_array()
+        let ca8 = code.to_array()
+        let la8 = lens.to_array()
+        used = qoi_commit_one(pa8[0], sa8[0].to_u64() & 63, ca8[0], la8[0], mut index, mut buf, used)
+        used = qoi_commit_one(pa8[1], sa8[1].to_u64() & 63, ca8[1], la8[1], mut index, mut buf, used)
+        used = qoi_commit_one(pa8[2], sa8[2].to_u64() & 63, ca8[2], la8[2], mut index, mut buf, used)
+        used = qoi_commit_one(pa8[3], sa8[3].to_u64() & 63, ca8[3], la8[3], mut index, mut buf, used)
+        used = qoi_commit_one(pa8[4], sa8[4].to_u64() & 63, ca8[4], la8[4], mut index, mut buf, used)
+        used = qoi_commit_one(pa8[5], sa8[5].to_u64() & 63, ca8[5], la8[5], mut index, mut buf, used)
+        used = qoi_commit_one(pa8[6], sa8[6].to_u64() & 63, ca8[6], la8[6], mut index, mut buf, used)
+        used = qoi_commit_one(pa8[7], sa8[7].to_u64() & 63, ca8[7], la8[7], mut index, mut buf, used)
+        prev = pa8[7]
+        off += 32
+    }
+    while off < limit {
+        let px = std.bytes.load_u32_le(src, off)
+        if px == prev {
+            let (noff, nused) = qoi_emit_run(src, off, bytes, px, mut buf, used)
+            off = noff
+            used = nused
+        } else {
+            used = qoi_encode_scalar_one(px, prev, mut index, mut buf, used)
+            prev = px
+            off += 4
+        }
+    }
+    (off, prev, used)
+}
+
+/// Encodes any RGBA image losslessly as four-channel QOI in sRGB. A run, index, diff or
+/// luma chunk is preferred exactly as the reference encoder chooses them; RGB values hidden
+/// behind zero alpha survive because the alpha channel is always written.
+@overflow(wrap)
+pub fn qoi_encode(source: view Image) -> Vec<u8> fails { Error } {
+    let w = source.w
+    let h = source.h
+    let bytes = source_bytes(source, MAX_RASTER_PIXELS)?
+    let src = source.pixels.view_of()
+    let index: [u32; 64] = [0; 64]
+    let buf: [u8; 16384] = [0; 16384]
+    let prev: u32 = 0xff00_0000
+    let off: u64 = 0
+    // Encode the first chunk before allocating `out` so tiny images allocate the exact size,
+    // opaque/compressible 4K images stay under the runtime's 32 MiB mmap threshold (33.19 MB <
+    // 33.62 MB), and expanding varying-alpha images reserve the worst-case size up front.
+    let (off0, prev0, used0) = qoi_encode_chunk(src, off, prev, mut index, mut buf)
+    off = off0
+    prev = prev0
+    let rem_worst0 = QOI_MIN_BYTES + used0 + ((bytes - off) / 4) * 5
+    let init_cap = if off == bytes || used0 > off || bytes <= 65536 || bytes + QOI_ENC_BUF_LEN >= rem_worst0 {
+        rem_worst0
+    } else {
+        bytes + QOI_ENC_BUF_LEN
+    }
+    let reserved_full = init_cap >= rem_worst0
+    let out: Vec<u8> = Vec.with_capacity_u8(init_cap)
+    out.push_bytes(b"qoif")
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push(4)
+    out.push(0)
+    qoi_flush(mut out, buf, used0)
+    while off < bytes {
+        let chunk_start = off
+        let (noff, nprev, used) = qoi_encode_chunk(src, off, prev, mut index, mut buf)
+        off = noff
+        prev = nprev
+        if !reserved_full && used > off - chunk_start {
+            out.reserve_u8(used + ((bytes - off) / 4) * 5 + QOI_END_LEN)
+            reserved_full = true
+        }
+        qoi_flush(mut out, buf, used)
+    }
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    out
+}

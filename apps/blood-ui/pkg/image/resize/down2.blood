@@ -1,0 +1,457 @@
+/// Exact-2x vertical kernels, edge-pair scheduling, and resize drivers for `resize.blood`.
+namespace image
+
+@inline
+@overflow(wrap)
+priv fn round_shift21(acc: simd<i32, 8>) -> simd<i32, 8> {
+    (acc + std.simd.i32x8.splat((128 << 21) + (1 << 20))) >> std.simd.i32x8.splat(21)
+}
+
+/// Pure-vector interior 6-pair (12-tap) vertical pass for exact-2x opaque Q7 (4 pixels/iter).
+/// Isolated from the tail so LLVM emits pure `VPMADDWD` and eliminates every inner bounds check.
+priv fn vertical_6pair_opaque_vec(
+    p0: [u8], p1: [u8], p2: [u8], p3: [u8], p4: [u8], p5: [u8],
+    ws: [u8],
+    n_vec: u64,
+    mut out_row: [u8],
+) {
+    let lim = n_vec * 64
+    let out_lim = n_vec * 16
+    if p0.len() < lim || p1.len() < lim || p2.len() < lim
+        || p3.len() < lim || p4.len() < lim || p5.len() < lim
+        || ws.len() < 192 || out_row.len() < out_lim { return }
+    for g in 0..n_vec {
+        let ps = g * 64
+        let w0 = std.simd.i16x16.load(ws, 0)
+        let a = std.simd.i16x16.load(p0, ps).madd(w0)
+        let b = std.simd.i16x16.load(p0, ps + 32).madd(w0)
+        let w1 = std.simd.i16x16.load(ws, 32)
+        a = vadd8(a, std.simd.i16x16.load(p1, ps).madd(w1))
+        b = vadd8(b, std.simd.i16x16.load(p1, ps + 32).madd(w1))
+        let w2 = std.simd.i16x16.load(ws, 64)
+        a = vadd8(a, std.simd.i16x16.load(p2, ps).madd(w2))
+        b = vadd8(b, std.simd.i16x16.load(p2, ps + 32).madd(w2))
+        let w3 = std.simd.i16x16.load(ws, 96)
+        a = vadd8(a, std.simd.i16x16.load(p3, ps).madd(w3))
+        b = vadd8(b, std.simd.i16x16.load(p3, ps + 32).madd(w3))
+        let w4 = std.simd.i16x16.load(ws, 128)
+        a = vadd8(a, std.simd.i16x16.load(p4, ps).madd(w4))
+        b = vadd8(b, std.simd.i16x16.load(p4, ps + 32).madd(w4))
+        let w5 = std.simd.i16x16.load(ws, 160)
+        a = vadd8(a, std.simd.i16x16.load(p5, ps).madd(w5))
+        b = vadd8(b, std.simd.i16x16.load(p5, ps + 32).madd(w5))
+        store_clipped16_v(round_shift21(a), round_shift21(b), mut out_row, g * 16, true)
+    }
+}
+priv fn vertical_6pair_opaque_tail(
+    p0: [u8], p1: [u8], p2: [u8], p3: [u8], p4: [u8], p5: [u8],
+    ws: [u8],
+    start_px: u64,
+    out_w: u32,
+    mut out_row: [u8],
+) {
+    let q0 = std.simd.i16x8.load(ws, 0)
+    let q1 = std.simd.i16x8.load(ws, 32)
+    let q2 = std.simd.i16x8.load(ws, 64)
+    let q3 = std.simd.i16x8.load(ws, 96)
+    let q4 = std.simd.i16x8.load(ws, 128)
+    let q5 = std.simd.i16x8.load(ws, 160)
+    let b21 = std.simd.i32x4.splat((128 << 21) + (1 << 20))
+    let ps = start_px * 16
+    let row_bytes = out_w.to_u64() * 16
+    while ps < row_bytes {
+        let r = ((std.simd.i16x8.load(p0, ps).madd(q0) + std.simd.i16x8.load(p1, ps).madd(q1)
+            + std.simd.i16x8.load(p2, ps).madd(q2) + std.simd.i16x8.load(p3, ps).madd(q3)
+            + std.simd.i16x8.load(p4, ps).madd(q4) + std.simd.i16x8.load(p5, ps).madd(q5) + b21)
+            >> std.simd.i32x4.splat(21)).to_array()
+        std.bytes.store_u32_le_slice(mut out_row, ps >> 2, rgba_word(clamp_u8_i32(r[0]), clamp_u8_i32(r[1]), clamp_u8_i32(r[2]), 255))
+        ps += 16
+    }
+}
+
+/// Edge-row vertical pass over `n_pairs` (`<= 6`) interleaved pair-rows (opaque Q7).
+@overflow(wrap)
+priv fn vertical_nrow_opaque_2x(
+    cache: [u8],
+    offs: [u64; 6],
+    ws: [simd<i16, 16>; 6],
+    n_pairs: u64,
+    out_w: u32,
+    mut out_row: [u8],
+) {
+    let row_bytes = out_w.to_u64() * 16
+    let ps: u64 = 0
+    while ps + 64 <= row_bytes {
+        let a0 = std.simd.i32x8.splat(0)
+        let b0 = a0
+        for p in 0..n_pairs {
+            let at = offs[p] + ps
+            a0 += std.simd.i16x16.load(cache, at).madd(ws[p])
+            b0 += std.simd.i16x16.load(cache, at + 32).madd(ws[p])
+        }
+        store_clipped16_v(round_shift21(a0), round_shift21(b0), mut out_row, ps >> 2, true)
+        ps += 64
+    }
+    let b21 = std.simd.i32x4.splat((128 << 21) + (1 << 20))
+    while ps < row_bytes {
+        let acc = b21
+        for p in 0..n_pairs {
+            let wa = std.simd.i16x16.to_array(ws[p])
+            let w4 = std.simd.i16x8.from_array([wa[0], wa[1], wa[0], wa[1], wa[0], wa[1], wa[0], wa[1]])
+            acc += std.simd.i16x8.load(cache, offs[p] + ps).madd(w4)
+        }
+        let r = (acc >> std.simd.i32x4.splat(21)).to_array()
+        std.bytes.store_u32_le_slice(mut out_row, ps >> 2, rgba_word(clamp_u8_i32(r[0]), clamp_u8_i32(r[1]), clamp_u8_i32(r[2]), 255))
+        ps += 16
+    }
+}
+
+/// Pure-vector interior 6-pair (12-tap) vertical pass for exact-2x translucent downscale.
+/// Each pair-row stores `[lo (32B), hi (32B)]` per 2 output pixels (64B/cache line).
+/// Fill planar RGBA `i32` strips (`blk * 4` pixels) for `vertical_6pair_alpha_vec` so unpremul
+/// runs 8 contiguous planar pixels per `vdivps` via `emit_unpremul_planar_row`.
+pub fn vertical_6pair_alpha_fill_planar(
+    s0: [u8], s1: [u8], s2: [u8], s3: [u8], s4: [u8], s5: [u8],
+    ws: [u8], blk: u64, mut pr: [i32], mut pg: [i32], mut pb: [i32], mut pa: [i32],
+) {
+    if blk == 0 || blk > s0.len() / 128 || ws.len() < 192 { return }
+    let lim = blk * 128; let np = blk * 4
+    if s0.len() < lim || s1.len() < lim || s2.len() < lim || s3.len() < lim || s4.len() < lim || s5.len() < lim
+        || pr.len() < np || pg.len() < np || pb.len() < np || pa.len() < np { return }
+    let p0 = s0[0..lim]; let p1 = s1[0..lim]; let p2 = s2[0..lim]
+    let p3 = s3[0..lim]; let p4 = s4[0..lim]; let p5 = s5[0..lim]
+    let w0 = std.simd.i16x16.load(ws, 0); let w1 = std.simd.i16x16.load(ws, 32); let w2 = std.simd.i16x16.load(ws, 64)
+    let w3 = std.simd.i16x16.load(ws, 96); let w4 = std.simd.i16x16.load(ws, 128); let w5 = std.simd.i16x16.load(ws, 160)
+    let bias = std.simd.i32x8.from_array([134_219_776, 134_219_776, 134_219_776, 2048, 134_219_776, 134_219_776, 134_219_776, 2048])
+    for g in 0..blk {
+        let ps = g * 128
+        let vl0 = std.simd.i16x16.load(p0, ps).madd(w0); let vh0 = std.simd.i16x16.load(p0, ps + 32).madd(w0)
+        let vl1 = std.simd.i16x16.load(p0, ps + 64).madd(w0); let vh1 = std.simd.i16x16.load(p0, ps + 96).madd(w0)
+        vl0 = vadd8(vl0, std.simd.i16x16.load(p1, ps).madd(w1)); vh0 = vadd8(vh0, std.simd.i16x16.load(p1, ps + 32).madd(w1))
+        vl1 = vadd8(vl1, std.simd.i16x16.load(p1, ps + 64).madd(w1)); vh1 = vadd8(vh1, std.simd.i16x16.load(p1, ps + 96).madd(w1))
+        vl0 = vadd8(vl0, std.simd.i16x16.load(p2, ps).madd(w2)); vh0 = vadd8(vh0, std.simd.i16x16.load(p2, ps + 32).madd(w2))
+        vl1 = vadd8(vl1, std.simd.i16x16.load(p2, ps + 64).madd(w2)); vh1 = vadd8(vh1, std.simd.i16x16.load(p2, ps + 96).madd(w2))
+        vl0 = vadd8(vl0, std.simd.i16x16.load(p3, ps).madd(w3)); vh0 = vadd8(vh0, std.simd.i16x16.load(p3, ps + 32).madd(w3))
+        vl1 = vadd8(vl1, std.simd.i16x16.load(p3, ps + 64).madd(w3)); vh1 = vadd8(vh1, std.simd.i16x16.load(p3, ps + 96).madd(w3))
+        vl0 = vadd8(vl0, std.simd.i16x16.load(p4, ps).madd(w4)); vh0 = vadd8(vh0, std.simd.i16x16.load(p4, ps + 32).madd(w4))
+        vl1 = vadd8(vl1, std.simd.i16x16.load(p4, ps + 64).madd(w4)); vh1 = vadd8(vh1, std.simd.i16x16.load(p4, ps + 96).madd(w4))
+        vl0 = vadd8(vl0, std.simd.i16x16.load(p5, ps).madd(w5)); vh0 = vadd8(vh0, std.simd.i16x16.load(p5, ps + 32).madd(w5))
+        vl1 = vadd8(vl1, std.simd.i16x16.load(p5, ps + 64).madd(w5)); vh1 = vadd8(vh1, std.simd.i16x16.load(p5, ps + 96).madd(w5))
+        let r0 = vsar8(vadd8(vadd8(vh0, vsar8(vl0, 16)), bias), 12)
+        let r1 = vsar8(vadd8(vadd8(vh1, vsar8(vl1, 16)), bias), 12)
+        let rg = tr8_lo1(r0, r1).to_array()
+        let ba = tr8_hi1(r0, r1).to_array()
+        let px = g * 4
+        std.simd.i32x4.from_array([rg[0], rg[4], rg[1], rg[5]]).store_slice(mut pr, px)
+        std.simd.i32x4.from_array([rg[2], rg[6], rg[3], rg[7]]).store_slice(mut pg, px)
+        std.simd.i32x4.from_array([ba[0], ba[4], ba[1], ba[5]]).store_slice(mut pb, px)
+        std.simd.i32x4.from_array([ba[2], ba[6], ba[3], ba[7]]).store_slice(mut pa, px)
+    }
+}
+
+priv fn vertical_6pair_alpha_vec(
+    p0: [u8], p1: [u8], p2: [u8], p3: [u8], p4: [u8], p5: [u8],
+    ws: [u8],
+    n_vec: u64,
+    mut out_row: [u8],
+) {
+    let lim = n_vec * 64
+    let out_lim = n_vec * 8
+    if p0.len() < lim || p1.len() < lim || p2.len() < lim
+        || p3.len() < lim || p4.len() < lim || p5.len() < lim
+        || ws.len() < 192 || out_row.len() < out_lim { return }
+    let bias = std.simd.i32x8.from_array([
+        134_219_776, 134_219_776, 134_219_776, 2048,
+        134_219_776, 134_219_776, 134_219_776, 2048,
+    ])
+    let pairs = n_vec / 2
+    let lim2 = pairs * 128
+    let out2 = pairs * 16
+    if pairs > 0 && p0.len() >= lim2 && p1.len() >= lim2 && p2.len() >= lim2
+        && p3.len() >= lim2 && p4.len() >= lim2 && p5.len() >= lim2 && out_row.len() >= out2
+    {
+        let pr = [0i32; 128]; let pg = [0i32; 128]; let pb = [0i32; 128]; let pa = [0i32; 128]
+        let gb: u64 = 0
+        while gb < pairs {
+            let blk = std.num.min<u64>(32, pairs - gb)
+            let bi = gb * 128; let bl = blk * 128
+            vertical_6pair_alpha_fill_planar(
+                p0[bi..bi + bl], p1[bi..bi + bl], p2[bi..bi + bl],
+                p3[bi..bi + bl], p4[bi..bi + bl], p5[bi..bi + bl],
+                ws, blk, mut pr, mut pg, mut pb, mut pa,
+            )
+            flush_planar_alpha_blk(pr, pg, pb, pa, blk, mut out_row, gb * 16)
+            gb += blk
+        }
+    }
+    if (n_vec & 1) != 0 {
+        let ps = pairs * 128
+        let w0 = std.simd.i16x16.load(ws, 0)
+        let vl = std.simd.i16x16.load(p0, ps).madd(w0)
+        let vh = std.simd.i16x16.load(p0, ps + 32).madd(w0)
+        let w1 = std.simd.i16x16.load(ws, 32)
+        vl = vadd8(vl, std.simd.i16x16.load(p1, ps).madd(w1))
+        vh = vadd8(vh, std.simd.i16x16.load(p1, ps + 32).madd(w1))
+        let w2 = std.simd.i16x16.load(ws, 64)
+        vl = vadd8(vl, std.simd.i16x16.load(p2, ps).madd(w2))
+        vh = vadd8(vh, std.simd.i16x16.load(p2, ps + 32).madd(w2))
+        let w3 = std.simd.i16x16.load(ws, 96)
+        vl = vadd8(vl, std.simd.i16x16.load(p3, ps).madd(w3))
+        vh = vadd8(vh, std.simd.i16x16.load(p3, ps + 32).madd(w3))
+        let w4 = std.simd.i16x16.load(ws, 128)
+        vl = vadd8(vl, std.simd.i16x16.load(p4, ps).madd(w4))
+        vh = vadd8(vh, std.simd.i16x16.load(p4, ps + 32).madd(w4))
+        let w5 = std.simd.i16x16.load(ws, 160)
+        vl = vadd8(vl, std.simd.i16x16.load(p5, ps).madd(w5))
+        vh = vadd8(vh, std.simd.i16x16.load(p5, ps + 32).madd(w5))
+        let res = vsar8(vadd8(vadd8(vh, vsar8(vl, 16)), bias), 12)
+        store_unpremul2(res, mut out_row, pairs * 16)
+    }
+}
+priv fn vertical_6pair_alpha_tail(
+    p0: [u8], p1: [u8], p2: [u8], p3: [u8], p4: [u8], p5: [u8],
+    ws: [u8],
+    ps: u64,
+    out_at: u64,
+    mut out_row: [u8],
+) {
+    let q0 = std.simd.i16x8.load(ws, 0)
+    let q1 = std.simd.i16x8.load(ws, 32)
+    let q2 = std.simd.i16x8.load(ws, 64)
+    let q3 = std.simd.i16x8.load(ws, 96)
+    let q4 = std.simd.i16x8.load(ws, 128)
+    let q5 = std.simd.i16x8.load(ws, 160)
+    let bias4 = std.simd.i32x4.from_array([134_219_776, 134_219_776, 134_219_776, 2048])
+    let vl = std.simd.i16x8.load(p0, ps).madd(q0) + std.simd.i16x8.load(p1, ps).madd(q1)
+        + std.simd.i16x8.load(p2, ps).madd(q2) + std.simd.i16x8.load(p3, ps).madd(q3)
+        + std.simd.i16x8.load(p4, ps).madd(q4) + std.simd.i16x8.load(p5, ps).madd(q5)
+    let vh = std.simd.i16x8.load(p0, ps + 32).madd(q0) + std.simd.i16x8.load(p1, ps + 32).madd(q1)
+        + std.simd.i16x8.load(p2, ps + 32).madd(q2) + std.simd.i16x8.load(p3, ps + 32).madd(q3)
+        + std.simd.i16x8.load(p4, ps + 32).madd(q4) + std.simd.i16x8.load(p5, ps + 32).madd(q5)
+    let r = ((vh + (vl >> std.simd.i32x4.splat(16)) + bias4) >> std.simd.i32x4.splat(12)).to_array()
+    std.bytes.store_u32_le_slice(mut out_row, out_at, unpremul_rgba_word(r[0], r[1], r[2], r[3]))
+}
+
+/// Edge-row vertical pass over `n_pairs` (`<= 6`) interleaved pair-rows (exact alpha `[lo, hi]`).
+@overflow(wrap)
+priv fn vertical_nrow_alpha_2x(
+    cache: [u8],
+    offs: [u64; 6],
+    ws: [simd<i16, 16>; 6],
+    n_pairs: u64,
+    out_w: u32,
+    mut out_row: [u8],
+) {
+    let bias = std.simd.i32x8.from_array([
+        134_219_776, 134_219_776, 134_219_776, 2048,
+        134_219_776, 134_219_776, 134_219_776, 2048,
+    ])
+    let vec_bytes = (out_w.to_u64() / 2) * 64
+    let ps: u64 = 0
+    while ps < vec_bytes {
+        let vl = std.simd.i32x8.splat(0)
+        let vh = vl
+        for p in 0..n_pairs {
+            let at = offs[p] + ps
+            vl += std.simd.i16x16.load(cache, at).madd(ws[p])
+            vh += std.simd.i16x16.load(cache, at + 32).madd(ws[p])
+        }
+        store_unpremul2(vsar8(vadd8(vadd8(vh, vsar8(vl, 16)), bias), 12), mut out_row, ps >> 3)
+        ps += 64
+    }
+    if (out_w & 1) != 0 {
+        let bias4 = std.simd.i32x4.from_array([134_219_776, 134_219_776, 134_219_776, 2048])
+        let vl = std.simd.i32x4.splat(0)
+        let vh = vl
+        for p in 0..n_pairs {
+            let wa = std.simd.i16x16.to_array(ws[p])
+            let w4 = std.simd.i16x8.from_array([wa[0], wa[1], wa[0], wa[1], wa[0], wa[1], wa[0], wa[1]])
+            let at = offs[p] + ps
+            vl += std.simd.i16x8.load(cache, at).madd(w4)
+            vh += std.simd.i16x8.load(cache, at + 32).madd(w4)
+        }
+        let r = ((vh + (vl >> std.simd.i32x4.splat(16)) + bias4) >> std.simd.i32x4.splat(12)).to_array()
+        std.bytes.store_u32_le_slice(mut out_row, ps >> 3, unpremul_rgba_word(r[0], r[1], r[2], r[3]))
+    }
+}
+
+/// Build the `(pair_ids, weights, n_pairs)` list for one exact-2x vertical window.
+/// `pair_id = 0` holds source row `0` alone; `pair_id = k` (`1..out_h`) holds rows `(2k-1, 2k)`;
+/// `pair_id = out_h` holds source row `2*out_h - 1` alone.
+priv fn edge_pairs_2x(win: Window, v_w: [i16], src_h: u32) -> ([u32; 6], [simd<i16, 16>; 6], u64) {
+    let ids = [0u32; 6]
+    let z = pair16(0, 0)
+    let ws = [z; 6]
+    let n: u64 = 0
+    let sy = win.start
+    let end = win.start + win.count
+    let wi = win.offset.to_u64()
+    if sy == 0 && sy < end {
+        ids[0] = 0
+        ws[0] = pair16(v_w[wi], 0)
+        n = 1
+        sy = 1
+        wi += 1
+    }
+    while sy + 1 < end && sy + 1 < src_h {
+        ids[n] = (sy + 1) / 2
+        ws[n] = pair16(v_w[wi], v_w[wi + 1])
+        n += 1
+        sy += 2
+        wi += 2
+    }
+    if sy < end {
+        ids[n] = src_h / 2
+        ws[n] = pair16(v_w[wi], 0)
+        n += 1
+    }
+    (ids, ws, n)
+}
+
+@inline
+priv fn pair_src_rows(pid: u32, src_h: u32) -> (u32, u32) {
+    if pid == 0 { return (0, 0) }
+    let r0 = pid * 2 - 1
+    if r0 + 1 < src_h { (r0, r0 + 1) } else { (r0, r0) }
+}
+
+priv fn pack_vert_weights_2x(v_w: [i16], off: u64) -> [u8; 192] {
+    let buf = [0u8; 192]
+    for k in 0..6u64 {
+        pair16(v_w[off + k * 2], v_w[off + k * 2 + 1]).store(mut buf, k * 32)
+    }
+    buf
+}
+
+@inline(always)
+priv fn try_resize_2x_core(
+    source: view Image,
+    out_w: u32,
+    out_h: u32,
+    out_bytes: u64,
+    horizontal: view Kernel,
+    vertical: view Kernel,
+    opaque: bool,
+    verify_opaque: bool,
+) -> Option<Image> {
+    let src_stride = source.w.to_u64() * 4
+    let src_px = source.pixels.view_of()
+    if opaque && verify_opaque && !opaque_fast(src_px[0..src_stride]) { return .None }
+    let pair_bytes = if opaque { out_w.to_u64() * 16 } else { ((out_w + 1) / 2).to_u64() * 64 }
+    let out_stride = out_w.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(out_bytes, 0)
+    let cache: Vec<u8> = Vec.filled(RING_2X * pair_bytes, 0)
+    let cache_tag = [0xffff_ffffu32; 8]
+    // (STRIP_2X / 2 + 3) * 32 = 131 * 32 = 4192 bytes; round to 4224.
+    let pm = [0u8; 4224]
+    let tmp = [0u8; 4096]
+    let h_win = horizontal.windows.view_of()
+    let h_w = horizontal.weights_i16.view_of()
+    let v_win = vertical.windows.view_of()
+    let v_w = vertical.weights_i16.view_of()
+    let w2 = make_weights_2x(h_w, h_win[3].offset.to_u64())
+    let vws = pack_vert_weights_2x(v_w, v_win[3].offset.to_u64())
+    let n_vec = if opaque { (out_w / 4).to_u64() } else { (out_w / 2).to_u64() }
+    for oy in 0..out_h {
+        let out_at = oy.to_u64() * out_stride
+        let out_row = pixels.slice_mut(out_at, out_at + out_stride)
+        if oy >= 3 && oy + 3 < out_h {
+            let base = oy - 2
+            for k in 0..6u32 {
+                let pid = base + k
+                let slot = pid.to_u64() & 7
+                if cache_tag[slot] != pid {
+                    let rows = pair_src_rows(pid, source.h)
+                    let s0 = src_px[rows.0.to_u64() * src_stride..(rows.0.to_u64() + 1) * src_stride]
+                    let s1 = src_px[rows.1.to_u64() * src_stride..(rows.1.to_u64() + 1) * src_stride]
+                    let dst_sub = cache.slice_mut(slot * pair_bytes, (slot + 1) * pair_bytes)
+                    if opaque {
+                        if !fill_pair_opaque_2x(s0, s1, h_win, h_w, out_w, w2, verify_opaque, mut pm, mut tmp, mut dst_sub) { return .None }
+                    } else {
+                        fill_pair_alpha_2x(s0, s1, h_win, h_w, out_w, w2, mut pm, mut tmp, mut dst_sub)
+                    }
+                    cache_tag[slot] = pid
+                }
+            }
+            let cv = cache.view_of()
+            let s0 = (base.to_u64() & 7) * pair_bytes
+            let s1 = ((base.to_u64() + 1) & 7) * pair_bytes
+            let s2 = ((base.to_u64() + 2) & 7) * pair_bytes
+            let s3 = ((base.to_u64() + 3) & 7) * pair_bytes
+            let s4 = ((base.to_u64() + 4) & 7) * pair_bytes
+            let s5 = ((base.to_u64() + 5) & 7) * pair_bytes
+            if opaque {
+                vertical_6pair_opaque_vec(
+                    cv[s0..s0 + pair_bytes], cv[s1..s1 + pair_bytes], cv[s2..s2 + pair_bytes],
+                    cv[s3..s3 + pair_bytes], cv[s4..s4 + pair_bytes], cv[s5..s5 + pair_bytes],
+                    vws, n_vec, mut out_row,
+                )
+                if (out_w & 3) != 0 {
+                    vertical_6pair_opaque_tail(
+                        cv[s0..s0 + pair_bytes], cv[s1..s1 + pair_bytes], cv[s2..s2 + pair_bytes],
+                        cv[s3..s3 + pair_bytes], cv[s4..s4 + pair_bytes], cv[s5..s5 + pair_bytes],
+                        vws, n_vec * 4, out_w, mut out_row,
+                    )
+                }
+            } else {
+                vertical_6pair_alpha_vec(
+                    cv[s0..s0 + pair_bytes], cv[s1..s1 + pair_bytes], cv[s2..s2 + pair_bytes],
+                    cv[s3..s3 + pair_bytes], cv[s4..s4 + pair_bytes], cv[s5..s5 + pair_bytes],
+                    vws, n_vec, mut out_row,
+                )
+                if (out_w & 1) != 0 {
+                    vertical_6pair_alpha_tail(
+                        cv[s0..s0 + pair_bytes], cv[s1..s1 + pair_bytes], cv[s2..s2 + pair_bytes],
+                        cv[s3..s3 + pair_bytes], cv[s4..s4 + pair_bytes], cv[s5..s5 + pair_bytes],
+                        vws, n_vec * 64, n_vec * 8, mut out_row,
+                    )
+                }
+            }
+        } else {
+            let plan = edge_pairs_2x(v_win[oy], v_w, source.h)
+            let offs = [0u64; 6]
+            for k in 0..plan.2 {
+                let pid = plan.0[k]
+                let slot = pid.to_u64() & 7
+                if cache_tag[slot] != pid {
+                    let rows = pair_src_rows(pid, source.h)
+                    let s0 = src_px[rows.0.to_u64() * src_stride..(rows.0.to_u64() + 1) * src_stride]
+                    let s1 = src_px[rows.1.to_u64() * src_stride..(rows.1.to_u64() + 1) * src_stride]
+                    let dst_sub = cache.slice_mut(slot * pair_bytes, (slot + 1) * pair_bytes)
+                    if opaque {
+                        if !fill_pair_opaque_2x(s0, s1, h_win, h_w, out_w, w2, verify_opaque, mut pm, mut tmp, mut dst_sub) { return .None }
+                    } else {
+                        fill_pair_alpha_2x(s0, s1, h_win, h_w, out_w, w2, mut pm, mut tmp, mut dst_sub)
+                    }
+                    cache_tag[slot] = pid
+                }
+                offs[k] = slot * pair_bytes
+            }
+            if opaque {
+                vertical_nrow_opaque_2x(cache.view_of(), offs, plan.1, plan.2, out_w, mut out_row)
+            } else {
+                vertical_nrow_alpha_2x(cache.view_of(), offs, plan.1, plan.2, out_w, mut out_row)
+            }
+        }
+    }
+    .Some(Image { w: out_w, h: out_h, pixels: move pixels })
+}
+
+/// Exact-2x opaque downscale through centered Q7 interleaved `i16` pair-rows.
+/// When `verify_opaque` is true, checks each source row as it enters L1 cache and
+/// returns `None` if any translucent pixel appears so the caller runs the alpha path.
+priv fn try_resize_opaque_2x_q7(
+    source: view Image, out_w: u32, out_h: u32, out_bytes: u64,
+    horizontal: view Kernel, vertical: view Kernel, verify_opaque: bool,
+) -> Option<Image> {
+    try_resize_2x_core(source, out_w, out_h, out_bytes, horizontal, vertical, true, verify_opaque)
+}
+
+/// Bit-exact 2x translucent downscale through packed `[lo16 (32B), hi16 (32B)]` interleaved pair-rows.
+priv fn resize_alpha_2x_i16(
+    source: view Image, out_w: u32, out_h: u32, out_bytes: u64,
+    horizontal: view Kernel, vertical: view Kernel,
+) -> Image {
+    try_resize_2x_core(source, out_w, out_h, out_bytes, horizontal, vertical, false, false)
+        ?? Image { w: out_w, h: out_h, pixels: Vec.filled(out_bytes, 0) }
+}

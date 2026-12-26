@@ -5,6 +5,8 @@
 
 mod app;
 mod backend;
+#[cfg(target_os = "linux")]
+mod bridge;
 mod cats;
 mod downloads;
 mod instcfg;
@@ -90,6 +92,11 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let _log = theseus::start_logger(backend::APP_ID);
+    // Linux: окно на языке Blood, движок остаётся здесь. Не вышло — прежнее окно.
+    #[cfg(target_os = "linux")]
+    if args.len() == 1 {
+        bridge::run();
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

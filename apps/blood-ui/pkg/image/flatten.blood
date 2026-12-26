@@ -1,0 +1,56 @@
+namespace image
+
+@inline
+priv fn word4(v: u32) -> simd<u32, 4> { std.simd.u32x4.splat(v) }
+
+/// Two independent 16-bit products in each word. Adding the high byte
+/// before shifting implements round(n / 255), including remainder 127.
+@inline
+@overflow(wrap)
+priv fn blend_pair(fg: simd<u32, 4>, bg: u32, alpha: simd<u32, 4>) -> simd<u32, 4> {
+    let mask = word4(0x00ff00ff)
+    let t = (fg & mask) * alpha + word4(bg) * (word4(255) - alpha) + word4(0x00800080)
+    ((t + ((t >> word4(8)) & mask)) >> word4(8)) & mask
+}
+
+/// Without a matte, retain alpha and premultiply RGB for separable filtering.
+priv fn composite_into(src: [u8], matte: Option<u32>, mut dst: [u8]) {
+    let background = matte ?? 0
+    let rb = ((background >> 16) & 255) | ((background & 255) << 16)
+    let green = (background >> 8) & 255
+    let opaque: u32 = if matte is .Some(_) { 0xff000000 } else { 0 }
+    let n = src.len()
+    let at: u64 = 0
+    while at + 16 <= n {
+        let rgba = std.simd.u32x4.load(src, at)
+        let alpha = rgba >> word4(24)
+        let mixed = blend_pair(rgba, rb, alpha)
+        let g = blend_pair((rgba >> word4(8)) & word4(255), green, alpha)
+        let a = (rgba & word4(0xff000000)) | word4(opaque)
+        std.simd.u32x4.store(mixed | (g << word4(8)) | a, mut dst, at)
+        at += 16
+    }
+    while at < n {
+        let alpha = src[at + 3].to_u32()
+        let inverse = 255 - alpha
+        dst[at] = ((src[at].to_u32() * alpha + (rb & 255) * inverse + 127) / 255).to_u8()
+        dst[at + 1] = ((src[at + 1].to_u32() * alpha + green * inverse + 127) / 255).to_u8()
+        dst[at + 2] = ((src[at + 2].to_u32() * alpha + (rb >> 16) * inverse + 127) / 255).to_u8()
+        dst[at + 3] = if opaque != 0 { 255 } else { alpha.to_u8() }
+        at += 4
+    }
+}
+
+priv fn composite(source: view Image, matte: Option<u32>) -> Image {
+    let n = source.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(n, 0)
+    let dst = pixels.slice_mut(0, n)
+    composite_into(source.pixels, matte, mut dst)
+    Image { w: source.w, h: source.h, pixels: move pixels }
+}
+
+/// Blend straight RGBA8 onto the low 24 bits of 0xRRGGBB. The result is opaque.
+pub fn flatten_rgba(source: view Image, background: u32) -> Image fails { Error } {
+    let _ = source_bytes(source, MAX_RASTER_PIXELS)?
+    composite(source, .Some(background))
+}

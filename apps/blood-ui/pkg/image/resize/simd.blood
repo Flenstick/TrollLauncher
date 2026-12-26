@@ -1,0 +1,508 @@
+/// SIMD lane helpers, Q24 reciprocal alpha table, and premul/unpremul packing for `resize.blood`.
+namespace image
+
+/// `ceil(2^24 / a)` for `a in 1..256` (`0` for `a == 0`).
+/// For every `a in 1..=255` and `r in 0..=255 * a`, `(r + (a >> 1)) * RECIP_ALPHA_Q24[a]`
+/// fits in `u32` (`<= 0xff80_f585`) and its top byte (`>> 24`) equals `(r + (a >> 1)) / a`.
+priv const RECIP_ALPHA_Q24: [u32; 256] = [
+    0u32, 16777216u32, 8388608u32, 5592406u32, 4194304u32, 3355444u32, 2796203u32, 2396746u32,
+    2097152u32, 1864136u32, 1677722u32, 1525202u32, 1398102u32, 1290556u32, 1198373u32, 1118482u32,
+    1048576u32, 986896u32, 932068u32, 883012u32, 838861u32, 798916u32, 762601u32, 729445u32,
+    699051u32, 671089u32, 645278u32, 621379u32, 599187u32, 578525u32, 559241u32, 541201u32,
+    524288u32, 508401u32, 493448u32, 479350u32, 466034u32, 453439u32, 441506u32, 430186u32,
+    419431u32, 409201u32, 399458u32, 390168u32, 381301u32, 372828u32, 364723u32, 356963u32,
+    349526u32, 342393u32, 335545u32, 328966u32, 322639u32, 316552u32, 310690u32, 305041u32,
+    299594u32, 294338u32, 289263u32, 284360u32, 279621u32, 275037u32, 270601u32, 266306u32,
+    262144u32, 258112u32, 254201u32, 250407u32, 246724u32, 243149u32, 239675u32, 236299u32,
+    233017u32, 229825u32, 226720u32, 223697u32, 220753u32, 217886u32, 215093u32, 212370u32,
+    209716u32, 207127u32, 204601u32, 202136u32, 199729u32, 197380u32, 195084u32, 192842u32,
+    190651u32, 188509u32, 186414u32, 184366u32, 182362u32, 180401u32, 178482u32, 176603u32,
+    174763u32, 172961u32, 171197u32, 169467u32, 167773u32, 166112u32, 164483u32, 162886u32,
+    161320u32, 159784u32, 158276u32, 156797u32, 155345u32, 153920u32, 152521u32, 151147u32,
+    149797u32, 148471u32, 147169u32, 145889u32, 144632u32, 143396u32, 142180u32, 140986u32,
+    139811u32, 138655u32, 137519u32, 136401u32, 135301u32, 134218u32, 133153u32, 132105u32,
+    131072u32, 130056u32, 129056u32, 128071u32, 127101u32, 126145u32, 125204u32, 124276u32,
+    123362u32, 122462u32, 121575u32, 120700u32, 119838u32, 118988u32, 118150u32, 117324u32,
+    116509u32, 115705u32, 114913u32, 114131u32, 113360u32, 112599u32, 111849u32, 111108u32,
+    110377u32, 109656u32, 108943u32, 108241u32, 107547u32, 106862u32, 106185u32, 105518u32,
+    104858u32, 104207u32, 103564u32, 102928u32, 102301u32, 101681u32, 101068u32, 100463u32,
+    99865u32, 99274u32, 98690u32, 98113u32, 97542u32, 96979u32, 96421u32, 95870u32,
+    95326u32, 94787u32, 94255u32, 93728u32, 93207u32, 92692u32, 92183u32, 91679u32,
+    91181u32, 90688u32, 90201u32, 89718u32, 89241u32, 88769u32, 88302u32, 87839u32,
+    87382u32, 86929u32, 86481u32, 86038u32, 85599u32, 85164u32, 84734u32, 84308u32,
+    83887u32, 83469u32, 83056u32, 82647u32, 82242u32, 81841u32, 81443u32, 81050u32,
+    80660u32, 80274u32, 79892u32, 79513u32, 79138u32, 78767u32, 78399u32, 78034u32,
+    77673u32, 77315u32, 76960u32, 76609u32, 76261u32, 75916u32, 75574u32, 75235u32,
+    74899u32, 74566u32, 74236u32, 73909u32, 73585u32, 73263u32, 72945u32, 72629u32,
+    72316u32, 72006u32, 71698u32, 71393u32, 71090u32, 70790u32, 70493u32, 70198u32,
+    69906u32, 69616u32, 69328u32, 69043u32, 68760u32, 68479u32, 68201u32, 67924u32,
+    67651u32, 67379u32, 67109u32, 66842u32, 66577u32, 66314u32, 66053u32, 65794u32,
+]
+
+@inline
+priv fn quad16(w0: i16, w1: i16, w2: i16, w3: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([
+        w0, w1, w0, w1, w0, w1, w0, w1,
+        w2, w3, w2, w3, w2, w3, w2, w3,
+    ])
+}
+
+@inline
+priv fn pair16(w0: i16, w1: i16) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([
+        w0, w1, w0, w1, w0, w1, w0, w1,
+        w0, w1, w0, w1, w0, w1, w0, w1,
+    ])
+}
+
+
+/// In-lane `vpunpcklwd`: `[a0, b0, a1, b1, a2, b2, a3, b3, a8, b8, a9, b9, a10, b10, a11, b11]`.
+@inline
+priv fn zip16_lo(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([
+        x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3],
+        x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11],
+    ])
+}
+
+/// In-lane `vpunpckhwd`: `[a4, b4, a5, b5, a6, b6, a7, b7, a12, b12, a13, b13, a14, b14, a15, b15]`.
+@inline
+priv fn zip16_hi(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x16.from_array([
+        x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7],
+        x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15],
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn vadd16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a + b }
+
+@inline(always)
+@overflow(wrap)
+priv fn vu16_mul16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { a * b }
+
+@inline(always)
+@overflow(wrap)
+pub fn vi16_mul16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a * b }
+
+@inline
+@overflow(wrap)
+priv fn vu16_add16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { a + b }
+
+@inline
+@overflow(wrap)
+priv fn vadd8(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { a + b }
+
+@inline
+@overflow(wrap)
+priv fn vsar8(a: simd<i32, 8>, k: i32) -> simd<i32, 8> { a >> std.simd.i32x8.splat(k) }
+
+@inline
+@overflow(wrap)
+priv fn i32x8_to_f32(v: simd<i32, 8>) -> simd<f32, 8> {
+    let a = v.to_array()
+    std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        a[4].to_f32(), a[5].to_f32(), a[6].to_f32(), a[7].to_f32(),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn i32x4_to_f32(v: simd<i32, 4>) -> simd<f32, 4> {
+    let a = v.to_array()
+    std.simd.f32x4.from_array([a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()])
+}
+
+/// Round-to-nearest integer in `[0, 255]` via IEEE-754 `1.5 * 2^23` bias without subtracting
+/// `0x4b40_0000`; low 16 bits equal the rounded integer (`0x4b40_0000 & 0xffff == 0`).
+@inline(always)
+@overflow(wrap)
+priv fn f32x8_to_i32_bias_raw(v: simd<f32, 8>) -> simd<i32, 8> {
+    let s = v + std.simd.f32x8.splat(12_582_912.0f32)
+    let buf = [0u8; 32]
+    std.simd.f32x8.store(s, mut buf, 0)
+    std.simd.i32x8.load(buf, 0)
+}
+
+/// Round-to-nearest integer in `[0, 255]` via IEEE-754 `1.5 * 2^23` (`0x4b40_0000`) bias.
+/// Valid for every `v in [-0.499, 255.0]`: low byte equals the rounded integer.
+@inline
+@overflow(wrap)
+priv fn f32x8_to_i32_bias(v: simd<f32, 8>) -> simd<i32, 8> {
+    f32x8_to_i32_bias_raw(v) - std.simd.i32x8.splat(0x4b40_0000)
+}
+
+/// Clamp two `i32x8` vectors into `0..=255`, force opaque alpha when `force_alpha`
+/// is true, and store 16 packed RGBA bytes via two 128-bit `VPSHUFB` shuffles.
+@inline
+priv fn store_clipped16_v(lo: simd<i32, 8>, hi: simd<i32, 8>, mut dst: [u8], at: u64, force_alpha: bool) {
+    let a = std.simd.i32x8.clamp(lo, 0, 255)
+    let b = std.simd.i32x8.clamp(hi, 0, 255)
+    store_u8lanes16(a, b, mut dst, at, force_alpha)
+}
+
+/// Pack two `i32x8` vectors whose lanes are already in `0..=255` into 16 contiguous bytes.
+@inline(always)
+priv fn store_u8lanes16(a: simd<i32, 8>, b: simd<i32, 8>, mut dst: [u8], at: u64, force_alpha: bool) {
+    let ab = a | (b << std.simd.i32x8.splat(8))
+    let buf: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(ab, mut buf, 0)
+    let m0 = std.simd.u8x16.from_array([0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13, 16, 16, 16, 16])
+    let m1 = std.simd.u8x16.from_array([16, 16, 16, 16, 0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13])
+    let packed = std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), m0)
+        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), m1)
+    let out = if force_alpha {
+        packed | std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    } else {
+        packed
+    }
+    out.store(mut dst, at)
+}
+
+/// Pack two `i32x8` vectors holding lanes `[0..3, 8..11]` and `[4..7, 12..15]` (from `zip16_lo`/`zip16_hi`)
+/// into 16 contiguous bytes in linear `[0..15]` order.
+@inline(always)
+priv fn store_u8lanes16_unpck(a: simd<i32, 8>, b: simd<i32, 8>, mut dst: [u8], at: u64, force_alpha: bool) {
+    let ab = a | (b << std.simd.i32x8.splat(8))
+    let buf: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(ab, mut buf, 0)
+    let m0 = std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 16, 16, 16, 16, 16, 16, 16, 16])
+    let m1 = std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 4, 8, 12, 1, 5, 9, 13])
+    let packed = std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), m0)
+        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), m1)
+    let out = if force_alpha {
+        packed | std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    } else {
+        packed
+    }
+    out.store(mut dst, at)
+}
+
+/// Pack low 16 bits of each lane of `a` (even) and `b` (odd) into 32 little-endian bytes.
+@inline
+@overflow(wrap)
+priv fn store_interleaved_u16(a: simd<i32, 8>, b: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let packed = (a & std.simd.i32x8.splat(0xffff)) | (b << std.simd.i32x8.splat(16))
+    std.simd.i32x8.store(packed, mut dst, at)
+}
+
+/// Pack centered high halves `((a + 32768) >> 16)` (even) and `((b + 32768) >> 16)` (odd)
+/// into 32 little-endian bytes; with `lo = a.to_i16()`, `hi * 65536 + lo == a` exactly.
+@inline
+@overflow(wrap)
+priv fn store_interleaved_hi16(a: simd<i32, 8>, b: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let round = std.simd.i32x8.splat(32768)
+    let ah = ((a + round) >> std.simd.i32x8.splat(16)) & std.simd.i32x8.splat(0xffff)
+    let bh = (b + round) & std.simd.i32x8.splat(-65536)
+    std.simd.i32x8.store(ah | bh, mut dst, at)
+}
+
+/// Four contiguous RGBA pixels widened into unsigned `i16` pairs `[r0, r1, g0, g1,
+/// b0, b1, a0, a1, r2, r3, g2, g3, b2, b3, a2, a3]` ready for `i16x16.madd`.
+@inline
+@overflow(wrap)
+priv fn u8_pairs16(raw: simd<u8, 16>) -> simd<i16, 16> {
+    let shuf = std.simd.u8x16.from_array([0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15])
+    std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(raw, shuf))
+}
+
+/// Four contiguous RGBA pixels reversed and widened into unsigned `i16` pairs
+/// `[r3, r2, g3, g2, b3, b2, a3, a2, r1, r0, g1, g0, b1, b0, a1, a0]`.
+@inline
+@overflow(wrap)
+priv fn u8_pairs16_rev(raw: simd<u8, 16>) -> simd<i16, 16> {
+    let shuf = std.simd.u8x16.from_array([12, 8, 13, 9, 14, 10, 15, 11, 4, 0, 5, 1, 6, 2, 7, 3])
+    std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(raw, shuf))
+}
+
+/// Four contiguous straight RGBA pixels premultiplied and centered in `i16`:
+/// RGB lanes hold `c * a - 32768` (`[-32768, 32257]`) and alpha lanes hold `a` (`[0, 255]`).
+/// Uses 32-bit packed SWAR multiplies (`R|B<<16` and `G|A<<16`) so LLVM emits pure vector ops.
+@inline
+@overflow(wrap)
+priv fn store_premul4(src: [u8], s: u64, mut pm: [u8], d: u64) {
+    let raw = std.simd.u32x4.load(src, s)
+    let alpha = raw >> std.simd.u32x4.splat(24)
+    let rb = ((raw & std.simd.u32x4.splat(0x00ff_00ff)) * alpha) ^ std.simd.u32x4.splat(0x8000_8000)
+    let g = (((raw >> std.simd.u32x4.splat(8)) & std.simd.u32x4.splat(0x0000_00ff)) * alpha) ^ std.simd.u32x4.splat(0x0000_8000)
+    let ga = (g & std.simd.u32x4.splat(0x0000_ffff)) | (alpha << std.simd.u32x4.splat(16))
+    let buf = [0u8; 32]
+    rb.store(mut buf, 0)
+    ga.store(mut buf, 16)
+    let sh = std.simd.u8x16.from_array([0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15])
+    let rbp = std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), sh)
+    let gap = std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), sh)
+    rbp.store(mut buf, 0)
+    gap.store(mut buf, 16)
+    let rw = std.simd.u32x4.load(buf, 0).to_array()
+    let gw = std.simd.u32x4.load(buf, 16).to_array()
+    std.simd.u32x4.from_array([rw[0], gw[0], rw[1], gw[1]]).store(mut pm, d)
+    std.simd.u32x4.from_array([rw[2], gw[2], rw[3], gw[3]]).store(mut pm, d + 16)
+}
+
+@inline(always)
+priv fn store_premul8(src: [u8], s: u64, mut pm: [u8], d: u64) {
+    let pair_shuf = std.simd.u8x32.from_array([
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+    ])
+    let p0 = premul4_i16(std.simd.u8x16.load(src, s))
+    let p1 = premul4_i16(std.simd.u8x16.load(src, s + 16))
+    std.simd.u8x32.swizzle(i16x16_to_u8x32(p0), pair_shuf).store(mut pm, d)
+    std.simd.u8x32.swizzle(i16x16_to_u8x32(p1), pair_shuf).store(mut pm, d + 32)
+}
+
+/// Zero-cost bitcast of `i16x16` to `u8x32` (total; LLVM SROA removes the staging array).
+@inline(always)
+pub fn i16x16_to_u8x32(v: simd<i16, 16>) -> simd<u8, 32> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.u8x32.load(buf, 0)
+}
+
+/// Premultiply 4 RGBA8 pixels into linear centered `i16x16` (`[r*a - 32768, g*a - 32768, b*a - 32768, a]`):
+/// lowers to 5 AVX2 instructions (`vpmovzxbw`, `vpshufb`, `vpor`, `vpmullw`, `vpxor`; total).
+@inline(always)
+@overflow(wrap)
+pub fn premul4_i16(raw: simd<u8, 16>) -> simd<i16, 16> {
+    let w = std.simd.i16x16.widen_u8(raw)
+    let a_shuf = std.simd.u8x32.from_array([
+        6, 128, 6, 128, 6, 128, 128, 128, 14, 128, 14, 128, 14, 128, 128, 128,
+        6, 128, 6, 128, 6, 128, 128, 128, 14, 128, 14, 128, 14, 128, 128, 128,
+    ])
+    let a_one = std.simd.i16x16.from_array([
+        0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1,
+    ])
+    let bias = std.simd.i16x16.from_array([
+        -32768, -32768, -32768, 0, -32768, -32768, -32768, 0,
+        -32768, -32768, -32768, 0, -32768, -32768, -32768, 0,
+    ])
+    let am = u8x32_to_i16x16(std.simd.u8x32.swizzle(i16x16_to_u8x32(w), a_shuf)) | a_one
+    vi16_mul16(w, am) ^ bias
+}
+
+/// Fold two `[lo4, hi4]` 8-lane accumulators into `[px0 (4 ch), px1 (4 ch)]`.
+@inline
+@overflow(wrap)
+priv fn fold_pair8(acc0: simd<i32, 8>, acc1: simd<i32, 8>) -> simd<i32, 8> {
+    tr8_lo3(acc0, acc1) + tr8_hi3(acc0, acc1)
+}
+
+@inline
+priv fn clamp_u8_i32(v: i32) -> u8 {
+    if v <= 0 { 0u8 } else if v >= 255 { 255u8 } else { v.to_u8() }
+}
+
+@inline
+@overflow(wrap)
+priv fn unpremul_rgba_word(r: i32, g: i32, b: i32, a: i32) -> u32 {
+    let ua = clamp_u8_i32(a)
+    let k = RECIP_ALPHA_Q24[ua.to_u64()]
+    let half = (ua >> 1).to_u32()
+    let lim = ua.to_i32() * 255
+    let rp = (if r <= 0 { 0i32 } else if r >= lim { lim } else { r }).to_u32()
+    let gp = (if g <= 0 { 0i32 } else if g >= lim { lim } else { g }).to_u32()
+    let bp = (if b <= 0 { 0i32 } else if b >= lim { lim } else { b }).to_u32()
+    let rb = ((rp + half) * k) >> 24
+    let gb = ((gp + half) * k) >> 24
+    let bb = ((bp + half) * k) >> 24
+    rb | (gb << 8) | (bb << 16) | (ua.to_u32() << 24)
+}
+
+/// Broadcast lane 3 across `[0..4]` and lane 7 across `[4..8]` (in-lane `vpshufd $0xff`).
+@inline
+priv fn bcast_alpha8(v: simd<i32, 8>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([a[3], a[3], a[3], a[3], a[7], a[7], a[7], a[7]])
+}
+
+/// Branchless exact 2-pixel unpremultiplication via `f32x8` FMA and `1.5 * 2^23` bias.
+/// Exhaustively verified 0 mismatches across all `a in 0..=255` and `c in -10..=66000` plus `std.i32.MAX`:
+/// `(a == 0) => 0`, else `min((c + (a >> 1)) / a, 255)` equals
+/// `round_even(fma(min(max(c, 0), 255 * a) + (a >> 1), inv, -0.498f32))`.
+/// Clamping numerator to `255 * a` in integer avoids float min/blend and yields `num == 0` when `a == 0`,
+/// so `inv = 1.0f32 / max(a, 1)` stays exact for `a == 0` too without dividing by zero.
+@inline
+@overflow(wrap)
+pub fn unpremul_lanes8(v: simd<i32, 8>, inv: simd<f32, 8>, ac: simd<i32, 8>) -> simd<i32, 8> {
+    let a = std.simd.i32x8.clamp(ac, 0, 255)
+    let pos = std.simd.i32x8.max(v, std.simd.i32x8.splat(0))
+    let lim = (a << std.simd.i32x8.splat(8)) - a
+    let half = a >> std.simd.i32x8.splat(1)
+    let num = std.simd.i32x8.min(pos, lim) + half
+    let qf = std.simd.f32x8.fma(i32x8_to_f32(num), inv, std.simd.f32x8.splat(-0.498f32))
+    let q = f32x8_to_i32_bias(qf)
+    let amask = std.simd.boolx8.from_array([false, false, false, true, false, false, false, true])
+    std.simd.i32x8.select(amask, a, q)
+}
+
+/// Raw variant of `unpremul_lanes8` for callers with pre-clamped `a in 0..=255` feeding byte packers:
+/// keeps the `0x4b40_0000` bias in the upper halfword (low 16 bits are exact) to save one `vpaddd` and one register.
+@inline(always)
+@overflow(wrap)
+priv fn unpremul_lanes8_raw(v: simd<i32, 8>, inv: simd<f32, 8>, a: simd<i32, 8>) -> simd<i32, 8> {
+    let pos = std.simd.i32x8.max(v, std.simd.i32x8.splat(0))
+    let lim = (a << std.simd.i32x8.splat(8)) - a
+    let half = a >> std.simd.i32x8.splat(1)
+    let num = std.simd.i32x8.min(pos, lim) + half
+    let q = f32x8_to_i32_bias_raw(std.simd.f32x8.fma(i32x8_to_f32(num), inv, std.simd.f32x8.splat(-0.498f32)))
+    let amask = std.simd.boolx8.from_array([false, false, false, true, false, false, false, true])
+    std.simd.i32x8.select(amask, a, q)
+}
+
+/// Branchless exact 2-pixel unpremultiplication (zero scalar extracts, zero LUT, zero div-by-zero).
+@inline
+@overflow(wrap)
+priv fn store_unpremul2(v: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let ac = std.simd.i32x8.clamp(bcast_alpha8(v), 0, 255)
+    let af = i32x8_to_f32(std.simd.i32x8.max(ac, std.simd.i32x8.splat(1)))
+    let inv = std.simd.f32x8.splat(1.0f32) / af
+    let q = unpremul_lanes8_raw(v, inv, ac)
+    let buf = [0u8; 32]
+    std.simd.i32x8.store(q, mut buf, 0)
+    let sh0 = std.simd.u8x16.from_array([0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16])
+    let sh1 = std.simd.u8x16.from_array([16, 16, 16, 16, 0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16])
+    let packed = std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), sh0)
+        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), sh1)
+    packed.store(mut buf, 0)
+    let w = std.simd.u32x4.load(buf, 0).to_array()
+    std.bytes.store_u64_le_slice(mut dst, at, w[0].to_u64() | (w[1].to_u64() << 32))
+}
+
+/// Branchless exact 4-pixel unpremultiplication sharing one 4-lane `vdivps` (never divides by zero) and one 16-byte store.
+@inline
+priv fn store_unpremul4(v0: simd<i32, 8>, v1: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let ac0 = std.simd.i32x8.clamp(bcast_alpha8(v0), 0, 255)
+    let ac1 = std.simd.i32x8.clamp(bcast_alpha8(v1), 0, 255)
+    let a0 = ac0.to_array()
+    let a1 = ac1.to_array()
+    let a4 = std.simd.i32x4.from_array([a0[3], a0[7], a1[3], a1[7]])
+    let af4 = i32x4_to_f32(std.simd.i32x4.max(a4, std.simd.i32x4.splat(1)))
+    let inv4 = (std.simd.f32x4.splat(1.0f32) / af4).to_array()
+    let inv0 = std.simd.f32x8.from_array([inv4[0], inv4[0], inv4[0], inv4[0], inv4[1], inv4[1], inv4[1], inv4[1]])
+    let inv1 = std.simd.f32x8.from_array([inv4[2], inv4[2], inv4[2], inv4[2], inv4[3], inv4[3], inv4[3], inv4[3]])
+    store_u8lanes16(unpremul_lanes8_raw(v0, inv0, ac0), unpremul_lanes8_raw(v1, inv1, ac1), mut dst, at, false)
+}
+
+/// Zero-cost bitcast of 32 bytes (`u8x32`) to `i16x16` (LLVM SROA removes the staging array).
+@inline
+pub fn u8x32_to_i16x16(v: simd<u8, 32>) -> simd<i16, 16> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.i16x16.load(buf, 0)
+}
+
+/// Concatenate two 16-byte vectors into one `u8x32` (`vinserti128`; total, LLVM SROA eliminates `buf`).
+@inline
+pub fn pair_u8x16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 32> {
+    let buf = [0u8; 32]
+    a.store(mut buf, 0)
+    b.store(mut buf, 16)
+    std.simd.u8x32.load(buf, 0)
+}
+
+/// Duplicate a 16-byte `i16x8` into both 128-bit lanes of `i16x16` (`vbroadcasti128`; total).
+@inline
+pub fn dup_i16x8(v: simd<i16, 8>) -> simd<i16, 16> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    v.store(mut buf, 16)
+    std.simd.i16x16.load(buf, 0)
+}
+
+/// Pack two `i32x8` vectors already in `0..=255` into 16 contiguous bytes (total).
+@inline
+@overflow(wrap)
+pub fn pack_u8lanes16(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<u8, 16> {
+    let ab = a | (b << std.simd.i32x8.splat(8))
+    let buf: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(ab, mut buf, 0)
+    let m0 = std.simd.u8x16.from_array([0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13, 16, 16, 16, 16])
+    let m1 = std.simd.u8x16.from_array([16, 16, 16, 16, 0, 4, 8, 12, 16, 16, 16, 16, 1, 5, 9, 13])
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 0), m0)
+        | std.simd.u8x16.swizzle(std.simd.u8x16.load(buf, 16), m1)
+}
+
+/// Unpremultiply `ng8` groups of 8 linear RGBA `i32` pixels (`32` `i32`s each) into `dst`,
+/// gathering alphas in 256-bit in-lane order `[a0, a2, a4, a6 | a1, a3, a5, a7]` so each
+/// reciprocal broadcasts with one `vpshufd` (zero `vpermps` / mask loads) and one 32-byte store.
+pub fn emit_unpremul_i32_strip(src: [i32], ng8: u64, mut dst: [u8]) {
+    if ng8 == 0 || ng8 > src.len() / 32 || ng8 > dst.len() / 32 { return }
+    let n = ng8 * 32
+    if src.len() < n || dst.len() < n { return }
+    let s = src[0..n]
+    let one_i = std.simd.i32x8.splat(1)
+    let one_f = std.simd.f32x8.splat(1.0f32)
+    for g in 0..ng8 {
+        let x = g * 32
+        let v0 = std.simd.i32x8.load_slice(s, x)
+        let v1 = std.simd.i32x8.load_slice(s, x + 8)
+        let v2 = std.simd.i32x8.load_slice(s, x + 16)
+        let v3 = std.simd.i32x8.load_slice(s, x + 24)
+        let ac0 = std.simd.i32x8.clamp(bcast_alpha8(v0), 0, 255)
+        let ac1 = std.simd.i32x8.clamp(bcast_alpha8(v1), 0, 255)
+        let ac2 = std.simd.i32x8.clamp(bcast_alpha8(v2), 0, 255)
+        let ac3 = std.simd.i32x8.clamp(bcast_alpha8(v3), 0, 255)
+        let a0 = ac0.to_array(); let a1 = ac1.to_array()
+        let a2 = ac2.to_array(); let a3 = ac3.to_array()
+        let a8 = std.simd.i32x8.from_array([a0[3], a1[3], a2[3], a3[3], a0[7], a1[7], a2[7], a3[7]])
+        let inv8 = (one_f / i32x8_to_f32(std.simd.i32x8.max(a8, one_i))).to_array()
+        let inv0 = std.simd.f32x8.from_array([inv8[0], inv8[0], inv8[0], inv8[0], inv8[4], inv8[4], inv8[4], inv8[4]])
+        let inv1 = std.simd.f32x8.from_array([inv8[1], inv8[1], inv8[1], inv8[1], inv8[5], inv8[5], inv8[5], inv8[5]])
+        let inv2 = std.simd.f32x8.from_array([inv8[2], inv8[2], inv8[2], inv8[2], inv8[6], inv8[6], inv8[6], inv8[6]])
+        let inv3 = std.simd.f32x8.from_array([inv8[3], inv8[3], inv8[3], inv8[3], inv8[7], inv8[7], inv8[7], inv8[7]])
+        let p01 = pack_u8lanes16(unpremul_lanes8_raw(v0, inv0, ac0), unpremul_lanes8_raw(v1, inv1, ac1))
+        let p23 = pack_u8lanes16(unpremul_lanes8_raw(v2, inv2, ac2), unpremul_lanes8_raw(v3, inv3, ac3))
+        pair_u8x16(p01, p23).store(mut dst, x)
+    }
+}
+
+/// Unpremultiply 8 planar `i32` RGBA pixels into 8 packed RGBA8 `u32` lanes (1 `vdivps`, zero gathers).
+@inline(always)
+@overflow(wrap)
+priv fn unpremul_planar8_rgba(rv: simd<i32, 8>, gv: simd<i32, 8>, bv: simd<i32, 8>, av: simd<i32, 8>) -> simd<i32, 8> {
+    let z = std.simd.i32x8.splat(0)
+    let a = std.simd.i32x8.clamp(av, 0, 255)
+    let inv = std.simd.f32x8.splat(1.0f32) / i32x8_to_f32(std.simd.i32x8.max(a, std.simd.i32x8.splat(1)))
+    let lim = (a << std.simd.i32x8.splat(8)) - a
+    let half = a >> std.simd.i32x8.splat(1)
+    let neg = std.simd.f32x8.splat(-0.498f32)
+    let m = std.simd.i32x8.splat(0xff)
+    let rq = f32x8_to_i32_bias_raw(std.simd.f32x8.fma(i32x8_to_f32(std.simd.i32x8.min(std.simd.i32x8.max(rv, z), lim) + half), inv, neg))
+    let gq = f32x8_to_i32_bias_raw(std.simd.f32x8.fma(i32x8_to_f32(std.simd.i32x8.min(std.simd.i32x8.max(gv, z), lim) + half), inv, neg))
+    let bq = f32x8_to_i32_bias_raw(std.simd.f32x8.fma(i32x8_to_f32(std.simd.i32x8.min(std.simd.i32x8.max(bv, z), lim) + half), inv, neg))
+    (rq & m) | ((gq & m) << std.simd.i32x8.splat(8)) | ((bq & m) << std.simd.i32x8.splat(16)) | (a << std.simd.i32x8.splat(24))
+}
+
+@inline(always)
+priv fn perm_0213(v: simd<i32, 8>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([a[0], a[1], a[4], a[5], a[2], a[3], a[6], a[7]])
+}
+
+/// Unpremultiply `ng8` groups of 8 planar `i32` RGBA pixels into packed RGBA8 `dst` (1 `vdivps`/8 px).
+pub fn emit_unpremul_planar_row(
+    cr: [i32], cg: [i32], cb: [i32], ca: [i32], ng8: u64, mut dst: [u8],
+) {
+    if ng8 == 0 || ng8 > cr.len() / 8 || ng8 > cg.len() / 8 || ng8 > cb.len() / 8 || ng8 > ca.len() / 8 || ng8 > dst.len() / 32 { return }
+    let n = ng8 * 8
+    let dn = ng8 * 32
+    if dst.len() < dn { return }
+    let rs = cr[0..n]; let gs = cg[0..n]; let bs = cb[0..n]; let als = ca[0..n]
+    for g in 0..ng8 {
+        let i = g * 8
+        let px = unpremul_planar8_rgba(
+            std.simd.i32x8.load_slice(rs, i),
+            std.simd.i32x8.load_slice(gs, i),
+            std.simd.i32x8.load_slice(bs, i),
+            std.simd.i32x8.load_slice(als, i),
+        )
+        std.simd.i32x8.store(px, mut dst, g * 32)
+    }
+}

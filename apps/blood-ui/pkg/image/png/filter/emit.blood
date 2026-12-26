@@ -1,0 +1,308 @@
+/// Bulk RGBA and RGB PNG scanline filter emission loops.
+namespace image.png
+
+@inline
+@overflow(wrap)
+priv fn emit_rgba(residual: simd<u8, 16>, mut out: [u8], at: u64) {
+    if at + 16 <= out.len() {
+        std.simd.u8x16.store(residual, mut out, at)
+    } else {
+        let bytes = std.simd.u8x16.to_array(residual)
+        let n = out.len() - at
+        for j in 0..n { out[at + j] = bytes[j] }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn emit_rgb(residual: simd<u8, 16>, mut out: [u8], at: u64) {
+    let packed = image.pack_rgb4(residual)
+    if at + 16 <= out.len() {
+        std.simd.u8x16.store(packed, mut out, at)
+    } else {
+        let bytes = std.simd.u8x16.to_array(packed)
+        let n = std.num.min<u64>(12, out.len() - at)
+        for j in 0..n { out[at + j] = bytes[j] }
+    }
+}
+
+/// Non-wrapping bulk 32-byte RGBA filter loops (prover eliminates bounds checks).
+priv fn filter_rgba_bulk0(src: [u8], mut dst: [u8]) requires src.len() == dst.len() {
+    let n = src.len()
+    if n < 32 { return }
+    let lim = n - 32
+    let i: u64 = 0
+    while i <= lim {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, i), mut dst, i)
+        i += 32
+    }
+}
+
+priv fn filter_rgba_bulk_sub(rc: [u8], rp: [u8], mut dst: [u8])
+    requires rc.len() == rp.len() && rc.len() == dst.len()
+{
+    let n = rc.len()
+    if n < 32 { return }
+    let lim = n - 32
+    let i: u64 = 0
+    while i <= lim {
+        std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(std.simd.u8x32.load(rc, i), std.simd.u8x32.load(rp, i)), mut dst, i)
+        i += 32
+    }
+}
+
+priv fn filter_rgba_bulk_avg(rc: [u8], rp: [u8], ac: [u8], mut dst: [u8])
+    requires rc.len() == rp.len() && rc.len() == ac.len() && rc.len() == dst.len()
+{
+    let n = rc.len()
+    if n < 32 { return }
+    let lim = n - 32
+    let i: u64 = 0
+    while i <= lim {
+        let x = std.simd.u8x32.load(rc, i)
+        let left = std.simd.u8x32.load(rp, i)
+        let up = std.simd.u8x32.load(ac, i)
+        std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(x, average32(left, up)), mut dst, i)
+        i += 32
+    }
+}
+
+priv fn filter_rgba_bulk_paeth(rc: [u8], rp: [u8], ac: [u8], ap: [u8], mut dst: [u8])
+    requires rc.len() == rp.len() && rc.len() == ac.len() && rc.len() == ap.len() && rc.len() == dst.len()
+{
+    let n = rc.len()
+    if n < 32 { return }
+    let lim = n - 32
+    let i: u64 = 0
+    while i <= lim {
+        let x = std.simd.u8x32.load(rc, i)
+        let left = std.simd.u8x32.load(rp, i)
+        let up = std.simd.u8x32.load(ac, i)
+        let diag = std.simd.u8x32.load(ap, i)
+        std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(x, paeth32(left, up, diag)), mut dst, i)
+        i += 32
+    }
+}
+
+@overflow(wrap)
+priv fn filter_rgba(row: [u8], above: [u8], filter: u8, mut out: [u8]) {
+    filter_row_simd(row, above, filter, mut out, false)
+}
+
+/// Non-wrapping bulk 2x16-byte (8 RGBA -> 24 RGB) filter loops (4-byte trailing
+/// slack in `dst` so each 12-byte packed output stores via one 16-byte write).
+pub fn filter_rgb_bulk0(src: [u8], mut dst: [u8], blocks: u64) {
+    let si: u64 = 0
+    let di: u64 = 0
+    let k: u64 = 0
+    if blocks == 0 || blocks > (std.u64.MAX - 4) / 32 || src.len() < blocks * 32 || dst.len() < blocks * 24 + 4 { return }
+    let dlim = dst.len() - 16
+    while k < blocks && si + 32 <= src.len() && di + 12 <= dlim {
+        std.simd.u8x16.store(image.pack_rgb4(std.simd.u8x16.load(src, si)), mut dst, di)
+        std.simd.u8x16.store(image.pack_rgb4(std.simd.u8x16.load(src, si + 16)), mut dst, di + 12)
+        si += 32; di += 24; k += 1
+    }
+}
+
+pub fn filter_rgb_bulk_sub(rc: [u8], rp: [u8], mut dst: [u8], blocks: u64) {
+    let si: u64 = 0
+    let di: u64 = 0
+    let k: u64 = 0
+    if blocks == 0 || blocks > (std.u64.MAX - 4) / 32 || rc.len() < blocks * 32 || rp.len() < blocks * 32 || dst.len() < blocks * 24 + 4 { return }
+    let dlim = dst.len() - 16
+    while k < blocks && si + 32 <= rc.len() && si + 32 <= rp.len() && di + 12 <= dlim {
+        let r0 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.load(rc, si), std.simd.u8x16.load(rp, si))
+        let r1 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.load(rc, si + 16), std.simd.u8x16.load(rp, si + 16))
+        std.simd.u8x16.store(image.pack_rgb4(r0), mut dst, di)
+        std.simd.u8x16.store(image.pack_rgb4(r1), mut dst, di + 12)
+        si += 32; di += 24; k += 1
+    }
+}
+
+pub fn filter_rgb_bulk_avg(rc: [u8], rp: [u8], ac: [u8], mut dst: [u8], blocks: u64) {
+    let si: u64 = 0
+    let di: u64 = 0
+    let k: u64 = 0
+    if blocks == 0 || blocks > (std.u64.MAX - 4) / 32 || rc.len() < blocks * 32 || rp.len() < blocks * 32 || ac.len() < blocks * 32 || dst.len() < blocks * 24 + 4 { return }
+    let dlim = dst.len() - 16
+    while k < blocks && si + 32 <= rc.len() && si + 32 <= rp.len() && si + 32 <= ac.len() && di + 12 <= dlim {
+        let r0 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.load(rc, si), average16(std.simd.u8x16.load(rp, si), std.simd.u8x16.load(ac, si)))
+        let r1 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.load(rc, si + 16), average16(std.simd.u8x16.load(rp, si + 16), std.simd.u8x16.load(ac, si + 16)))
+        std.simd.u8x16.store(image.pack_rgb4(r0), mut dst, di)
+        std.simd.u8x16.store(image.pack_rgb4(r1), mut dst, di + 12)
+        si += 32; di += 24; k += 1
+    }
+}
+
+pub fn filter_rgb_bulk_paeth(rc: [u8], rp: [u8], ac: [u8], ap: [u8], mut dst: [u8], blocks: u64) {
+    let si: u64 = 0
+    let di: u64 = 0
+    let k: u64 = 0
+    if blocks == 0 || blocks > (std.u64.MAX - 4) / 32 || rc.len() < blocks * 32 || rp.len() < blocks * 32 || ac.len() < blocks * 32 || ap.len() < blocks * 32 || dst.len() < blocks * 24 + 4 { return }
+    let dlim = dst.len() - 16
+    while k < blocks && si + 32 <= rc.len() && si + 32 <= rp.len() && si + 32 <= ac.len() && si + 32 <= ap.len() && di + 12 <= dlim {
+        let r0 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.load(rc, si), paeth16(std.simd.u8x16.load(rp, si), std.simd.u8x16.load(ac, si), std.simd.u8x16.load(ap, si)))
+        let r1 = std.simd.u8x16.wrapping_sub(std.simd.u8x16.load(rc, si + 16), paeth16(std.simd.u8x16.load(rp, si + 16), std.simd.u8x16.load(ac, si + 16), std.simd.u8x16.load(ap, si + 16)))
+        std.simd.u8x16.store(image.pack_rgb4(r0), mut dst, di)
+        std.simd.u8x16.store(image.pack_rgb4(r1), mut dst, di + 12)
+        si += 32; di += 24; k += 1
+    }
+}
+
+@inline(always)
+priv fn filter_bulk_blocks(rem: u64, out_len: u64, out_off: u64, rgb: bool) -> u64 {
+    if rem < 32 { return 0 }
+    if rgb {
+        if out_len < out_off + 28 { return 0 }
+        std.num.min<u64>(rem / 32, (out_len - (out_off + 4)) / 24)
+    } else {
+        rem / 32
+    }
+}
+
+/// Shared RGBA (`rgb = false`) and packed-RGB (`rgb = true`) PNG scanline filter emitter.
+/// Always inlined into `filter_rgba` and `filter_rgb` so `rgb` folds away at compile time.
+@inline(always)
+@overflow(wrap)
+priv fn filter_row_simd(row: [u8], above: [u8], filter: u8, mut out: [u8], rgb: bool) {
+    let zero = std.simd.u8x16.splat(0)
+    let prev = zero
+    let prev_up = zero
+    let i: u64 = 0
+    let at: u64 = 1
+    let n = row.len()
+    let has_up = above.len() >= n
+    let out_len = out.len()
+    let lead_ok = if rgb { out_len >= 17 } else { out_len >= n + 1 }
+    let step_out: u64 = if rgb { 12 } else { 16 }
+    match filter {
+        0 => {
+            let blocks = if rgb || lead_ok { filter_bulk_blocks(n, out_len, 1, rgb) } else { 0 }
+            if blocks > 0 {
+                let sbulk = blocks * 32
+                if rgb {
+                    filter_rgb_bulk0(row[0..sbulk], mut out[1..1 + blocks * 24 + 4], blocks)
+                    at = 1 + blocks * 24
+                } else {
+                    filter_rgba_bulk0(row[0..sbulk], mut out[1..1 + sbulk])
+                    at = 1 + sbulk
+                }
+                i = sbulk
+            }
+            while i < n {
+                let v = read16(row, i)
+                if rgb { emit_rgb(v, mut out, at) } else { emit_rgba(v, mut out, at) }
+                i += 16; at += step_out
+            }
+        },
+        1 => {
+            if lead_ok && n >= 16 {
+                let x0 = std.simd.u8x16.load(row, 0)
+                let r0 = x0 - std.simd.u8x16.alignr(zero, x0, 12)
+                std.simd.u8x16.store(if rgb { image.pack_rgb4(r0) } else { r0 }, mut out, 1)
+                prev = x0; i = 16; at = 1 + step_out
+                let blocks = filter_bulk_blocks(n - 16, out_len, at, rgb)
+                if blocks > 0 {
+                    let sbulk = blocks * 32
+                    if rgb {
+                        filter_rgb_bulk_sub(row[16..16 + sbulk], row[12..12 + sbulk], mut out[13..13 + blocks * 24 + 4], blocks)
+                        at = 13 + blocks * 24
+                    } else {
+                        filter_rgba_bulk_sub(row[16..16 + sbulk], row[12..12 + sbulk], mut out[17..17 + sbulk])
+                        at = 17 + sbulk
+                    }
+                    i = 16 + sbulk
+                    prev = std.simd.u8x16.load(row, i - 16)
+                }
+            }
+            while i < n {
+                let x = read16(row, i)
+                let v = x - std.simd.u8x16.alignr(prev, x, 12)
+                if rgb { emit_rgb(v, mut out, at) } else { emit_rgba(v, mut out, at) }
+                prev = x; i += 16; at += step_out
+            }
+        },
+        2 => {
+            let blocks = if has_up && (rgb || lead_ok) { filter_bulk_blocks(n, out_len, 1, rgb) } else { 0 }
+            if blocks > 0 {
+                let sbulk = blocks * 32
+                if rgb {
+                    filter_rgb_bulk_sub(row[0..sbulk], above[0..sbulk], mut out[1..1 + blocks * 24 + 4], blocks)
+                    at = 1 + blocks * 24
+                } else {
+                    filter_rgba_bulk_sub(row[0..sbulk], above[0..sbulk], mut out[1..1 + sbulk])
+                    at = 1 + sbulk
+                }
+                i = sbulk
+            }
+            while i < n {
+                let v = read16(row, i) - read16(above, i)
+                if rgb { emit_rgb(v, mut out, at) } else { emit_rgba(v, mut out, at) }
+                i += 16; at += step_out
+            }
+        },
+        3 => {
+            if lead_ok && has_up && n >= 16 {
+                let x0 = std.simd.u8x16.load(row, 0)
+                let u0 = std.simd.u8x16.load(above, 0)
+                let r0 = x0 - average16(std.simd.u8x16.alignr(zero, x0, 12), u0)
+                std.simd.u8x16.store(if rgb { image.pack_rgb4(r0) } else { r0 }, mut out, 1)
+                prev = x0; i = 16; at = 1 + step_out
+                let blocks = filter_bulk_blocks(n - 16, out_len, at, rgb)
+                if blocks > 0 {
+                    let sbulk = blocks * 32
+                    if rgb {
+                        filter_rgb_bulk_avg(row[16..16 + sbulk], row[12..12 + sbulk], above[16..16 + sbulk], mut out[13..13 + blocks * 24 + 4], blocks)
+                        at = 13 + blocks * 24
+                    } else {
+                        filter_rgba_bulk_avg(row[16..16 + sbulk], row[12..12 + sbulk], above[16..16 + sbulk], mut out[17..17 + sbulk])
+                        at = 17 + sbulk
+                    }
+                    i = 16 + sbulk
+                    prev = std.simd.u8x16.load(row, i - 16)
+                }
+            }
+            while i < n {
+                let x = read16(row, i)
+                let v = x - average16(std.simd.u8x16.alignr(prev, x, 12), read16(above, i))
+                if rgb { emit_rgb(v, mut out, at) } else { emit_rgba(v, mut out, at) }
+                prev = x; i += 16; at += step_out
+            }
+        },
+        _ => {
+            if lead_ok && has_up && n >= 16 {
+                let x0 = std.simd.u8x16.load(row, 0)
+                let u0 = std.simd.u8x16.load(above, 0)
+                let r0 = x0 - paeth16(std.simd.u8x16.alignr(zero, x0, 12), u0, std.simd.u8x16.alignr(zero, u0, 12))
+                std.simd.u8x16.store(if rgb { image.pack_rgb4(r0) } else { r0 }, mut out, 1)
+                prev = x0; prev_up = u0; i = 16; at = 1 + step_out
+                let blocks = filter_bulk_blocks(n - 16, out_len, at, rgb)
+                if blocks > 0 {
+                    let sbulk = blocks * 32
+                    if rgb {
+                        filter_rgb_bulk_paeth(row[16..16 + sbulk], row[12..12 + sbulk], above[16..16 + sbulk], above[12..12 + sbulk], mut out[13..13 + blocks * 24 + 4], blocks)
+                        at = 13 + blocks * 24
+                    } else {
+                        filter_rgba_bulk_paeth(row[16..16 + sbulk], row[12..12 + sbulk], above[16..16 + sbulk], above[12..12 + sbulk], mut out[17..17 + sbulk])
+                        at = 17 + sbulk
+                    }
+                    i = 16 + sbulk
+                    prev = std.simd.u8x16.load(row, i - 16)
+                    prev_up = std.simd.u8x16.load(above, i - 16)
+                }
+            }
+            while i < n {
+                let x = read16(row, i)
+                let up = read16(above, i)
+                let v = x - paeth16(std.simd.u8x16.alignr(prev, x, 12), up, std.simd.u8x16.alignr(prev_up, up, 12))
+                if rgb { emit_rgb(v, mut out, at) } else { emit_rgba(v, mut out, at) }
+                prev = x; prev_up = up; i += 16; at += step_out
+            }
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn filter_rgb(row: [u8], above: [u8], filter: u8, mut out: [u8]) {
+    filter_row_simd(row, above, filter, mut out, true)
+}

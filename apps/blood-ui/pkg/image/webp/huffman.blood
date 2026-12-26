@@ -1,0 +1,479 @@
+namespace image
+
+/// LSB-first bit reservoir. Only actual bytes contribute to `fill`; bits
+/// above the buffered fragment are zero even after a short final refill.
+@derive(Copy)
+priv struct WebpBits {
+    byte: u64 = 0,
+    acc: u64 = 0,
+    fill: u32 = 0,
+}
+
+@inline
+@overflow(wrap)
+priv fn webp_refill(data: [u8], mut bits: WebpBits) {
+    if bits.byte + 4 <= data.len() {
+        bits.acc |= std.bytes.load_u32_le(data, bits.byte).to_u64() << bits.fill
+        bits.byte += 4
+        bits.fill += 32
+    } else {
+        while bits.fill <= 56 && bits.byte < data.len() {
+            bits.acc |= data[bits.byte].to_u64() << bits.fill
+            bits.byte += 1
+            bits.fill += 8
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn webp_skip(mut bits: WebpBits, count: u32) {
+    bits.acc >>= count
+    bits.fill -= count
+}
+
+@inline
+@overflow(wrap)
+priv fn webp_bits(data: [u8], mut bits: WebpBits, count: u32) -> u32 fails { Error } {
+    if bits.fill < count {
+        webp_refill(data, mut bits)
+        if bits.fill < count { fail Error.Malformed }
+    }
+    let value = bits.acc & ((1u64 << count) - 1)
+    webp_skip(mut bits, count)
+    value.to_u32()
+}
+
+/// VP8L decode tree. The 8-bit root table is fixed-size so its lookup needs
+/// no bounds check; longer codes follow one subtable slice.
+priv struct WebpHuffTree {
+    root: [u32; 256] = [0u32; 256],
+    sub: Vec<u32> = [],
+    simple: u32 = 0,
+}
+
+/// Combined literal tables for the low 10 stream bits. When alpha is simple,
+/// `triple` packs `(rgb << 4) | total_bits` and `pair` packs
+/// `alpha | (green << 8) | (red << 16) | total_bits` (bit 4 marks a green-only
+/// entry). When alpha varies, `pair` packs `(red << 16) | (green << 8) | total_bits`
+/// and `triple` packs `(alpha << 24) | (blue << 8) | total_bits` (bit 6 marks a
+/// single-channel fallback sentinel).
+/// `mode`: 0 = direct compact u16 roots, 1 = pair, 2 = triple.
+@derive(Copy)
+priv struct WebpCombo {
+    triple: [u32; 1024] = [0u32; 1024],
+    pair: [u32; 1024] = [0u32; 1024],
+    mode: u8 = 0,
+}
+
+priv struct WebpHuffScratch {
+    lengths: Vec<u32> = [],
+    codes: Vec<u32> = [],
+    code_table: WebpHuffTree = WebpHuffTree {},
+}
+
+priv const WEBP_REV8: [u8; 256] = [
+    0, 128, 64, 192, 32, 160, 96, 224, 16, 144, 80, 208, 48, 176, 112, 240,
+    8, 136, 72, 200, 40, 168, 104, 232, 24, 152, 88, 216, 56, 184, 120, 248,
+    4, 132, 68, 196, 36, 164, 100, 228, 20, 148, 84, 212, 52, 180, 116, 244,
+    12, 140, 76, 204, 44, 172, 108, 236, 28, 156, 92, 220, 60, 188, 124, 252,
+    2, 130, 66, 194, 34, 162, 98, 226, 18, 146, 82, 210, 50, 178, 114, 242,
+    10, 138, 74, 202, 42, 170, 106, 234, 26, 154, 90, 218, 58, 186, 122, 250,
+    6, 134, 70, 198, 38, 166, 102, 230, 22, 150, 86, 214, 54, 182, 118, 246,
+    14, 142, 78, 206, 46, 174, 110, 238, 30, 158, 94, 222, 62, 190, 126, 254,
+    1, 129, 65, 193, 33, 161, 97, 225, 17, 145, 81, 209, 49, 177, 113, 241,
+    9, 137, 73, 201, 41, 169, 105, 233, 25, 153, 89, 217, 57, 185, 121, 249,
+    5, 133, 69, 197, 37, 165, 101, 229, 21, 149, 85, 213, 53, 181, 117, 245,
+    13, 141, 77, 205, 45, 173, 109, 237, 29, 157, 93, 221, 61, 189, 125, 253,
+    3, 131, 67, 195, 35, 163, 99, 227, 19, 147, 83, 211, 51, 179, 115, 243,
+    11, 139, 75, 203, 43, 171, 107, 235, 27, 155, 91, 219, 59, 187, 123, 251,
+    7, 135, 71, 199, 39, 167, 103, 231, 23, 151, 87, 215, 55, 183, 119, 247,
+    15, 143, 79, 207, 47, 175, 111, 239, 31, 159, 95, 223, 63, 191, 127, 255,
+]
+
+@inline
+@overflow(wrap)
+priv fn webp_rev_code(forward: u32, len: u32) -> u32 {
+    let rev = (WEBP_REV8[(forward & 255).to_u64()].to_u32() << 8) | WEBP_REV8[((forward >> 8) & 255).to_u64()].to_u32()
+    rev >> (16 - len)
+}
+
+@overflow(wrap)
+@inline
+priv fn webp_huff_leaf_root(mut root: [u32], symbol: u32) {
+    let entry = symbol << 8
+    let v = std.simd.u32x4.splat(entry)
+    let i: u64 = 0
+    while i < 256 {
+        std.simd.u32x4.store_slice(v, mut root, i)
+        i += 4
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn webp_huff_leaf_into(mut tree: WebpHuffTree, symbol: u32) {
+    webp_huff_leaf_root(mut tree.root, symbol)
+    tree.sub.clear()
+    tree.simple = symbol + 1
+}
+
+/// Builds canonical reversed codes into `codes`. Returns `symbols` (or `1` with
+/// the sole symbol returned as the second tuple element when singleton).
+@overflow(wrap)
+priv fn webp_build_codes(lengths: [u32], mut codes: Vec<u32>) -> (u32, u32) fails { Error } {
+    let counts = [0u32; 16]
+    let symbols: u32 = 0
+    let sole: u32 = 0
+    for i in 0..lengths.len {
+        let len = lengths[i]
+        if len > 15 { fail Error.Malformed }
+        if len > 0 {
+            counts[len] += 1
+            symbols += 1
+            sole = i.to_u32()
+        }
+    }
+    if symbols == 0 { fail Error.Malformed }
+    if symbols == 1 { return (1, sole) }
+    let remaining: i32 = 1
+    for len in 1..16u32 {
+        remaining = (remaining << 1) - counts[len].to_i32()
+        if remaining < 0 { fail Error.Malformed }
+    }
+    if remaining != 0 { fail Error.Malformed }
+    let next = [0u32; 16]
+    let code: u32 = 0
+    for len in 1..16u32 {
+        code = (code + counts[len - 1]) << 1
+        next[len] = code
+    }
+    codes.clear()
+    codes.reserve(symbols.to_u64())
+    for i in 0..lengths.len {
+        let len = lengths[i]
+        if len > 0 {
+            let forward = next[len]
+            next[len] += 1
+            codes.push(webp_rev_code(forward, len) | (len << 16) | (i.to_u32() << 20))
+        }
+    }
+    (symbols, 0)
+}
+
+/// Builds decode tables from packed `rev | (len << 16) | (symbol << 20)` codes
+/// into `root` (length 256), appending any subtable entries to `sub_pool`.
+/// Returns the number of subtable entries appended.
+@overflow(wrap)
+priv fn webp_huff_table_flat(codes: [u32], mut root: [u32], mut sub_pool: Vec<u32>) -> u64 {
+    let root_max: [u8; 256] = [0u8; 256]
+    let has_long = false
+    for packed in codes {
+        let len = (packed >> 16) & 15
+        if len > 8 {
+            has_long = true
+            let r = (packed & 255).to_u64()
+            let lb = len.to_u8()
+            if lb > root_max[r] { root_max[r] = lb }
+        }
+    }
+    let total: u64 = 0
+    if has_long {
+        for i in 0..256u64 {
+            let rm = root_max[i]
+            if rm != 0 { total += 1u64 << (rm.to_u32() - 8) }
+        }
+    }
+    let sub_base = sub_pool.len()
+    if total != 0 {
+        sub_pool.reserve(total)
+        for _ in 0..total { sub_pool.push(0) }
+    }
+    if has_long {
+        let cursor: u32 = sub_base.to_u32()
+        for i in 0..256u64 {
+            let longest = root_max[i]
+            if longest != 0 {
+                let extra = longest.to_u32() - 8
+                root[i] = (cursor << 8) | 0x80 | extra
+                cursor += 1u32 << extra
+            }
+        }
+    }
+    let sub = sub_pool.view_of_mut()
+    for packed in codes {
+        let len = (packed >> 16) & 15
+        let rev = packed & 0xffff
+        let symbol = packed >> 20
+        let entry = (symbol << 8) | len
+        if len <= 8 {
+            let step = 1u64 << len
+            let idx = rev.to_u64()
+            while idx < 256 {
+                root[idx] = entry
+                idx += step
+            }
+        } else {
+            let span = root[(rev & 255).to_u64()]
+            let extra = span & 0x7f
+            let off = (span >> 8).to_u64()
+            let base = (rev >> 8).to_u64()
+            let inner = len - 8
+            let span_len = 1u64 << extra
+            let step = 1u64 << inner
+            let idx = base
+            while idx < span_len {
+                sub[off + idx] = entry
+                idx += step
+            }
+        }
+    }
+    total
+}
+
+priv fn webp_huff_table_into(codes: [u32], mut tree: WebpHuffTree) {
+    tree.sub.clear()
+    let _ = webp_huff_table_flat(codes, mut tree.root, mut tree.sub)
+    tree.simple = 0
+}
+
+@overflow(wrap)
+priv fn webp_huff_tree_into(lengths: [u32], mut tree: WebpHuffTree, mut codes: Vec<u32>) fails { Error } {
+    let (symbols, sole) = webp_build_codes(lengths, mut codes)?
+    if symbols == 1 { webp_huff_leaf_into(mut tree, sole); return }
+    webp_huff_table_into(codes.view_of(), mut tree)
+}
+
+priv fn webp_huff_tree(lengths: [u32]) -> WebpHuffTree fails { Error } {
+    let tree = WebpHuffTree {}
+    let codes: Vec<u32> = []
+    webp_huff_tree_into(lengths, mut tree, mut codes)?
+    tree
+}
+
+/// Return the symbol and bit count together, without advancing. Every
+/// suffix of a short code has the same entry. Callers check the bit count
+/// against the real reservoir before consuming a zero-extended lookup.
+@inline
+@overflow(wrap)
+priv fn webp_lookup(tree: view WebpHuffTree, acc: u64) -> u32 {
+    let entry = tree.root[acc & 255u64]
+    if entry & 0x80 == 0 { return entry }
+    let mask = (1u64 << (entry & 0x7f)) - 1
+    tree.sub[(entry >> 8).to_u64() + ((acc >> 8) & mask)]
+}
+
+@inline
+@overflow(wrap)
+priv fn webp_lookup_flat(root: [u32], sub_pool: [u32], acc: u64) -> u32 {
+    let entry = root[acc & 255u64]
+    if entry & 0x80 == 0 { return entry }
+    let mask = (1u64 << (entry & 0x7f)) - 1
+    sub_pool[(entry >> 8).to_u64() + ((acc >> 8) & mask)]
+}
+
+@inline
+@overflow(wrap)
+priv fn webp_huff_read(tree: view WebpHuffTree, data: [u8], mut bits: WebpBits) -> u32 fails { Error } {
+    if bits.fill < 15 { webp_refill(data, mut bits) }
+    let entry = webp_lookup(tree, bits.acc)
+    let len = entry & 15
+    if len > bits.fill { fail Error.Malformed }
+    webp_skip(mut bits, len)
+    entry >> 8
+}
+
+@inline
+@overflow(wrap)
+priv fn webp_huff_read_flat(root: [u32], sub_pool: [u32], data: [u8], mut bits: WebpBits) -> u32 fails { Error } {
+    if bits.fill < 15 { webp_refill(data, mut bits) }
+    let entry = webp_lookup_flat(root, sub_pool, bits.acc)
+    let len = entry & 15
+    if len > bits.fill { fail Error.Malformed }
+    webp_skip(mut bits, len)
+    entry >> 8
+}
+
+priv const WEBP_CODE_ORDER: [u32; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+@overflow(wrap)
+priv fn webp_read_huff_lengths_into(data: [u8], mut bits: WebpBits, code_lengths: [u32], num_symbols: u32, mut lengths: Vec<u32>, mut codes: Vec<u32>, mut table: WebpHuffTree) fails { Error } {
+    webp_huff_tree_into(code_lengths, mut table, mut codes)?
+    let max_symbol = if webp_bits(data, mut bits, 1)? == 1 {
+        let nbits = 2 + 2 * webp_bits(data, mut bits, 3)?
+        2 + webp_bits(data, mut bits, nbits)?
+    } else { num_symbols }
+    if max_symbol > num_symbols { fail Error.Malformed }
+    let need = num_symbols.to_u64()
+    if lengths.len() < need { lengths.reserve(need - lengths.len()); while lengths.len() < need { lengths.push(0) } }
+    else { lengths.truncate(need) }
+    let lv = lengths.view_of_mut()
+    let z = std.simd.u32x4.splat(0)
+    let zi: u64 = 0
+    while zi + 4 <= need { std.simd.u32x4.store_slice(z, mut lv, zi); zi += 4 }
+    while zi < need { lv[zi] = 0; zi += 1 }
+    let previous: u32 = 8
+    let symbol: u32 = 0
+    while symbol < num_symbols && max_symbol > 0 {
+        max_symbol -= 1
+        let len = webp_huff_read(table, data, mut bits)?
+        if len < 16 {
+            lv[symbol.to_u64()] = len
+            symbol += 1
+            if len != 0 { previous = len }
+            continue
+        }
+        let slot = len - 16
+        if slot > 2 { fail Error.Malformed }
+        let extra = if slot == 0 { 2 } else if slot == 1 { 3 } else { 7 }
+        let base = if slot == 2 { 11 } else { 3 }
+        let repeat = webp_bits(data, mut bits, extra)? + base
+        if repeat > num_symbols - symbol { fail Error.Malformed }
+        let value = if slot == 0 { previous } else { 0 }
+        let end_sym = (symbol + repeat).to_u64()
+        let si = symbol.to_u64()
+        while si < end_sym {
+            lv[si] = value
+            si += 1
+        }
+        symbol += repeat
+    }
+}
+
+priv fn webp_read_huffman_into(data: [u8], mut bits: WebpBits, alphabet_size: u32, mut tree: WebpHuffTree, mut scratch: WebpHuffScratch) fails { Error } {
+    let simple = webp_bits(data, mut bits, 1)?
+    if simple == 1 {
+        let count = webp_bits(data, mut bits, 1)? + 1
+        let wide = webp_bits(data, mut bits, 1)?
+        let first = webp_bits(data, mut bits, 1 + 7 * wide)?
+        if first >= alphabet_size { fail Error.Malformed }
+        if count == 1 { webp_huff_leaf_into(mut tree, first); return }
+        webp_simple_second_into(data, mut bits, alphabet_size, first, mut tree)?; return
+    }
+    let code_lengths = [0u32; 19]
+    let count = 4 + webp_bits(data, mut bits, 4)?
+    if count > 19 { fail Error.Malformed }
+    for i in 0..count { code_lengths[WEBP_CODE_ORDER[i]] = webp_bits(data, mut bits, 3)? }
+    webp_read_huff_lengths_into(data, mut bits, code_lengths, alphabet_size, mut scratch.lengths, mut scratch.codes, mut scratch.code_table)?
+    webp_huff_tree_into(scratch.lengths.view_of(), mut tree, mut scratch.codes)?
+}
+
+/// Read one Huffman tree directly into a 256-entry slice `root`, appending any
+/// subtable entries to `sub_pool`. Returns `(simple, sub_entries_added)`.
+@overflow(wrap)
+priv fn webp_read_huffman_flat(
+    data: [u8],
+    mut bits: WebpBits,
+    alphabet_size: u32,
+    mut root: [u32],
+    mut sub_pool: Vec<u32>,
+    mut scratch: WebpHuffScratch,
+) -> (u32, u64) fails { Error } {
+    let simple = webp_bits(data, mut bits, 1)?
+    if simple == 1 {
+        let count = webp_bits(data, mut bits, 1)? + 1
+        let wide = webp_bits(data, mut bits, 1)?
+        let first = webp_bits(data, mut bits, 1 + 7 * wide)?
+        if first >= alphabet_size { fail Error.Malformed }
+        if count == 1 {
+            webp_huff_leaf_root(mut root, first)
+            return (first + 1, 0)
+        }
+        let second = webp_bits(data, mut bits, 8)?
+        if second >= alphabet_size { fail Error.Malformed }
+        if second == first {
+            webp_huff_leaf_root(mut root, first)
+            return (first + 1, 0)
+        }
+        let e0 = ((if first < second { first } else { second }) << 8) | 1
+        let e1 = ((if first < second { second } else { first }) << 8) | 1
+        let pair_v = std.simd.u32x4.from_array([e0, e1, e0, e1])
+        let i: u64 = 0
+        while i < 256 { std.simd.u32x4.store_slice(pair_v, mut root, i); i += 4 }
+        return (0, 0)
+    }
+    let code_lengths = [0u32; 19]
+    let count = 4 + webp_bits(data, mut bits, 4)?
+    if count > 19 { fail Error.Malformed }
+    for i in 0..count { code_lengths[WEBP_CODE_ORDER[i]] = webp_bits(data, mut bits, 3)? }
+    webp_read_huff_lengths_into(data, mut bits, code_lengths, alphabet_size, mut scratch.lengths, mut scratch.codes, mut scratch.code_table)?
+    let (symbols, sole) = webp_build_codes(scratch.lengths.view_of(), mut scratch.codes)?
+    if symbols == 1 {
+        webp_huff_leaf_root(mut root, sole)
+        return (sole + 1, 0)
+    }
+    let added = webp_huff_table_flat(scratch.codes.view_of(), mut root, mut sub_pool)
+    (0, added)
+}
+
+/// Skip and validate an unreferenced Huffman tree without retaining its tables.
+@overflow(wrap)
+priv fn webp_skip_huffman(data: [u8], mut bits: WebpBits, alphabet_size: u32, mut scratch: WebpHuffScratch) fails { Error } {
+    let simple = webp_bits(data, mut bits, 1)?
+    if simple == 1 {
+        let count = webp_bits(data, mut bits, 1)? + 1
+        let wide = webp_bits(data, mut bits, 1)?
+        let first = webp_bits(data, mut bits, 1 + 7 * wide)?
+        if first >= alphabet_size { fail Error.Malformed }
+        if count == 2 {
+            let second = webp_bits(data, mut bits, 8)?
+            if second >= alphabet_size { fail Error.Malformed }
+        }
+        return
+    }
+    let code_lengths = [0u32; 19]
+    let count = 4 + webp_bits(data, mut bits, 4)?
+    if count > 19 { fail Error.Malformed }
+    for i in 0..count { code_lengths[WEBP_CODE_ORDER[i]] = webp_bits(data, mut bits, 3)? }
+    webp_read_huff_lengths_into(data, mut bits, code_lengths, alphabet_size, mut scratch.lengths, mut scratch.codes, mut scratch.code_table)?
+    let _ = webp_build_codes(scratch.lengths.view_of(), mut scratch.codes)?
+}
+
+/// Pack a 256-entry `u32` root slice into compact `u16` entries using `sub_base`
+/// as the relative origin in `sub_pool`. Returns `false` if any non-green
+/// subtable offset exceeds the 11-bit relative range (maximally skewed 15-bit
+/// trees fall back cleanly via `fast_ok`).
+@overflow(wrap)
+priv fn webp_pack_fast_root(src: [u32], sub_base: u32, is_green: bool, mut dst: [u16]) -> bool {
+    for i in 0..256u64 {
+        let e = src[i]
+        if e & 0x80 == 0 {
+            let sym = e >> 8
+            if is_green && sym >= 256 {
+                dst[i] = 0x0010u16
+            } else {
+                dst[i] = ((sym << 8) | (e & 15)).to_u16()
+            }
+        } else {
+            let rel = (e >> 8) - sub_base
+            let extra = e & 0x7f
+            if rel < 2047 {
+                dst[i] = (((rel + 1) << 5) | 0x10 | (extra - 1)).to_u16()
+            } else if is_green {
+                dst[i] = 0x0010u16
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn webp_read_huffman(data: [u8], mut bits: WebpBits, alphabet_size: u32) -> WebpHuffTree fails { Error } {
+    let tree = WebpHuffTree {}
+    let scratch = WebpHuffScratch {}
+    webp_read_huffman_into(data, mut bits, alphabet_size, mut tree, mut scratch)?
+    tree
+}
+
+@overflow(wrap)
+priv fn webp_simple_second_into(data: [u8], mut bits: WebpBits, alphabet_size: u32, first: u32, mut tree: WebpHuffTree) fails { Error } {
+    let second = webp_bits(data, mut bits, 8)?
+    if second >= alphabet_size { fail Error.Malformed }
+    if second == first { webp_huff_leaf_into(mut tree, first); return }
+    let e0 = ((if first < second { first } else { second }) << 8) | 1
+    let e1 = ((if first < second { second } else { first }) << 8) | 1
+    let i: u64 = 0
+    while i < 256 { tree.root[i] = e0; tree.root[i + 1] = e1; i += 2 }
+    tree.sub.clear(); tree.simple = 0
+}

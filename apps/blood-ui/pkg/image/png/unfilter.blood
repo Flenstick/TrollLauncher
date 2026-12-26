@@ -1,0 +1,630 @@
+/// Per-row Sub, Up, Average, and Paeth PNG unfilters plus palette/RGB helpers.
+namespace image
+
+/// Branchless scalar Paeth predictor (no short-circuit `&&`, compiles to pure `cmov`).
+@inline(always)
+@overflow(wrap)
+priv fn paeth_u8_branchless(a: i32, b: i32, c: i32) -> i32 {
+    let pa = b - c
+    let pb = a - c
+    let pc = pa + pb
+    let da = if pa < 0 { 0 - pa } else { pa }
+    let db = if pb < 0 { 0 - pb } else { pb }
+    let dc = if pc < 0 { 0 - pc } else { pc }
+    let bc = if db <= dc { b } else { c }
+    let dm = if db <= dc { db } else { dc }
+    if da <= dm { a } else { bc }
+}
+
+/// Fast single-row `bpp == 2` (GrayAlpha8 / Gray16) Paeth unfilter using
+/// 8-byte (4-pixel) batched loads and branchless `i16x8` `paeth_step_i16`
+/// (handles alternating-filter rows where multi-row strips break).
+pub fn png_paeth2(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64) {
+    let n = raw.len()
+    if data > n || src > n || prev > n || row_bytes > n - data || row_bytes > n - src || row_bytes > n - prev { return }
+    let m255 = std.simd.i16x8.splat(255i16)
+    let left = std.simd.i16x8.splat(0i16)
+    let diag = std.simd.i16x8.splat(0i16)
+    let i: u64 = 0u64
+    if row_bytes >= 16u64 && n >= 16u64 {
+        let lim = row_bytes - 16u64
+        let rlim = n - 16u64
+        let di = data; let si = src; let pi = prev
+        while i <= lim && di <= rlim && si <= rlim && pi <= rlim {
+            let rv = std.simd.u8x16.load(raw, si)
+            let uv = std.simd.u8x16.load(raw, pi)
+            let ra = std.simd.u8x16.to_array(rv)
+            let ua = std.simd.u8x16.to_array(uv)
+            let r0 = std.simd.i16x8.from_array([ra[0].to_i16(), ra[1].to_i16(), 0, 0, 0, 0, 0, 0])
+            let u0 = std.simd.i16x8.from_array([ua[0].to_i16(), ua[1].to_i16(), 0, 0, 0, 0, 0, 0])
+            let r1 = std.simd.i16x8.from_array([ra[2].to_i16(), ra[3].to_i16(), 0, 0, 0, 0, 0, 0])
+            let u1 = std.simd.i16x8.from_array([ua[2].to_i16(), ua[3].to_i16(), 0, 0, 0, 0, 0, 0])
+            let r2 = std.simd.i16x8.from_array([ra[4].to_i16(), ra[5].to_i16(), 0, 0, 0, 0, 0, 0])
+            let u2 = std.simd.i16x8.from_array([ua[4].to_i16(), ua[5].to_i16(), 0, 0, 0, 0, 0, 0])
+            let r3 = std.simd.i16x8.from_array([ra[6].to_i16(), ra[7].to_i16(), 0, 0, 0, 0, 0, 0])
+            let u3 = std.simd.i16x8.from_array([ua[6].to_i16(), ua[7].to_i16(), 0, 0, 0, 0, 0, 0])
+            let pa0 = std.simd.i16x8.wrapping_sub(u0, diag)
+            let pa1 = std.simd.i16x8.wrapping_sub(u1, u0)
+            let pa2 = std.simd.i16x8.wrapping_sub(u2, u1)
+            let pa3 = std.simd.i16x8.wrapping_sub(u3, u2)
+            let p0 = paeth_step_i16(left, diag, std.simd.i16x8.wrapping_sub(pa0, diag), abs_i16x8(pa0), r0, std.simd.i16x8.wrapping_add(u0, r0) & m255, std.simd.i16x8.wrapping_add(diag, r0) & m255, m255)
+            let p1 = paeth_step_i16(p0, u0, std.simd.i16x8.wrapping_sub(pa1, u0), abs_i16x8(pa1), r1, std.simd.i16x8.wrapping_add(u1, r1) & m255, std.simd.i16x8.wrapping_add(u0, r1) & m255, m255)
+            let p2 = paeth_step_i16(p1, u1, std.simd.i16x8.wrapping_sub(pa2, u1), abs_i16x8(pa2), r2, std.simd.i16x8.wrapping_add(u2, r2) & m255, std.simd.i16x8.wrapping_add(u1, r2) & m255, m255)
+            let p3 = paeth_step_i16(p2, u2, std.simd.i16x8.wrapping_sub(pa3, u2), abs_i16x8(pa3), r3, std.simd.i16x8.wrapping_add(u3, r3) & m255, std.simd.i16x8.wrapping_add(u2, r3) & m255, m255)
+            let r4 = std.simd.i16x8.from_array([ra[8].to_i16(), ra[9].to_i16(), 0, 0, 0, 0, 0, 0])
+            let u4 = std.simd.i16x8.from_array([ua[8].to_i16(), ua[9].to_i16(), 0, 0, 0, 0, 0, 0])
+            let r5 = std.simd.i16x8.from_array([ra[10].to_i16(), ra[11].to_i16(), 0, 0, 0, 0, 0, 0])
+            let u5 = std.simd.i16x8.from_array([ua[10].to_i16(), ua[11].to_i16(), 0, 0, 0, 0, 0, 0])
+            let r6 = std.simd.i16x8.from_array([ra[12].to_i16(), ra[13].to_i16(), 0, 0, 0, 0, 0, 0])
+            let u6 = std.simd.i16x8.from_array([ua[12].to_i16(), ua[13].to_i16(), 0, 0, 0, 0, 0, 0])
+            let r7 = std.simd.i16x8.from_array([ra[14].to_i16(), ra[15].to_i16(), 0, 0, 0, 0, 0, 0])
+            let u7 = std.simd.i16x8.from_array([ua[14].to_i16(), ua[15].to_i16(), 0, 0, 0, 0, 0, 0])
+            let pa4 = std.simd.i16x8.wrapping_sub(u4, u3)
+            let pa5 = std.simd.i16x8.wrapping_sub(u5, u4)
+            let pa6 = std.simd.i16x8.wrapping_sub(u6, u5)
+            let pa7 = std.simd.i16x8.wrapping_sub(u7, u6)
+            let p4 = paeth_step_i16(p3, u3, std.simd.i16x8.wrapping_sub(pa4, u3), abs_i16x8(pa4), r4, std.simd.i16x8.wrapping_add(u4, r4) & m255, std.simd.i16x8.wrapping_add(u3, r4) & m255, m255)
+            let p5 = paeth_step_i16(p4, u4, std.simd.i16x8.wrapping_sub(pa5, u4), abs_i16x8(pa5), r5, std.simd.i16x8.wrapping_add(u5, r5) & m255, std.simd.i16x8.wrapping_add(u4, r5) & m255, m255)
+            let p6 = paeth_step_i16(p5, u5, std.simd.i16x8.wrapping_sub(pa6, u5), abs_i16x8(pa6), r6, std.simd.i16x8.wrapping_add(u6, r6) & m255, std.simd.i16x8.wrapping_add(u5, r6) & m255, m255)
+            let p7 = paeth_step_i16(p6, u6, std.simd.i16x8.wrapping_sub(pa7, u6), abs_i16x8(pa7), r7, std.simd.i16x8.wrapping_add(u7, r7) & m255, std.simd.i16x8.wrapping_add(u6, r7) & m255, m255)
+            left = p7; diag = u7
+            let q0 = std.simd.i16x8.to_array(p0); let q1 = std.simd.i16x8.to_array(p1)
+            let q2 = std.simd.i16x8.to_array(p2); let q3 = std.simd.i16x8.to_array(p3)
+            let q4 = std.simd.i16x8.to_array(p4); let q5 = std.simd.i16x8.to_array(p5)
+            let q6 = std.simd.i16x8.to_array(p6); let q7 = std.simd.i16x8.to_array(p7)
+            std.simd.u8x16.store(std.simd.u8x16.from_array([
+                q0[0].to_u8(), q0[1].to_u8(), q1[0].to_u8(), q1[1].to_u8(),
+                q2[0].to_u8(), q2[1].to_u8(), q3[0].to_u8(), q3[1].to_u8(),
+                q4[0].to_u8(), q4[1].to_u8(), q5[0].to_u8(), q5[1].to_u8(),
+                q6[0].to_u8(), q6[1].to_u8(), q7[0].to_u8(), q7[1].to_u8(),
+            ]), mut raw, di)
+            i += 16u64; di += 16u64; si += 16u64; pi += 16u64
+        }
+    }
+    let la = std.simd.i16x8.to_array(left)
+    let da = std.simd.i16x8.to_array(diag)
+    let a0 = la[0].to_i32(); let a1 = la[1].to_i32()
+    let c0 = da[0].to_i32(); let c1 = da[1].to_i32()
+    while i < row_bytes {
+        let b = raw[prev + i].to_i32()
+        let v = if (i & 1u64) == 0u64 {
+            let p = (raw[src + i].to_i32().wrapping_add(paeth_u8_branchless(a0, b, c0))) & 255i32
+            a0 = p; c0 = b; p
+        } else {
+            let p = (raw[src + i].to_i32().wrapping_add(paeth_u8_branchless(a1, b, c1))) & 255i32
+            a1 = p; c1 = b; p
+        }
+        raw[data + i] = v.to_u8()
+        i += 1u64
+    }
+}
+
+/// Fast single-row `bpp == 2` Average unfilter with 8-byte batched loads/stores
+/// and register-carried `a0, a1` channels.
+pub fn png_average2(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64) {
+    let n = raw.len()
+    if data > n || src > n || prev > n || row_bytes > n - data || row_bytes > n - src || row_bytes > n - prev { return }
+    let a0: u32 = 0u32; let a1: u32 = 0u32
+    let i: u64 = 0u64
+    if row_bytes >= 8u64 && n >= 8u64 {
+        let lim = row_bytes - 8u64
+        let rlim = n - 8u64
+        let di = data; let si = src; let pi = prev
+        while i <= lim && di <= rlim && si <= rlim && pi <= rlim {
+            let rv = std.bytes.load_u64_le(raw, si)
+            let uv = std.bytes.load_u64_le(raw, pi)
+            let p0 = ((rv & 255u64).to_u32().wrapping_add((a0.wrapping_add((uv & 255u64).to_u32())) >> 1u32)) & 255u32
+            let p1 = (((rv >> 8u64) & 255u64).to_u32().wrapping_add((a1.wrapping_add(((uv >> 8u64) & 255u64).to_u32())) >> 1u32)) & 255u32
+            let p2 = (((rv >> 16u64) & 255u64).to_u32().wrapping_add((p0.wrapping_add(((uv >> 16u64) & 255u64).to_u32())) >> 1u32)) & 255u32
+            let p3 = (((rv >> 24u64) & 255u64).to_u32().wrapping_add((p1.wrapping_add(((uv >> 24u64) & 255u64).to_u32())) >> 1u32)) & 255u32
+            let p4 = (((rv >> 32u64) & 255u64).to_u32().wrapping_add((p2.wrapping_add(((uv >> 32u64) & 255u64).to_u32())) >> 1u32)) & 255u32
+            let p5 = (((rv >> 40u64) & 255u64).to_u32().wrapping_add((p3.wrapping_add(((uv >> 40u64) & 255u64).to_u32())) >> 1u32)) & 255u32
+            let p6 = (((rv >> 48u64) & 255u64).to_u32().wrapping_add((p4.wrapping_add(((uv >> 48u64) & 255u64).to_u32())) >> 1u32)) & 255u32
+            let p7 = ((rv >> 56u64).to_u32().wrapping_add((p5.wrapping_add((uv >> 56u64).to_u32())) >> 1u32)) & 255u32
+            a0 = p6; a1 = p7
+            let out = p0.to_u64() | (p1.to_u64() << 8u64) | (p2.to_u64() << 16u64) | (p3.to_u64() << 24u64)
+                | (p4.to_u64() << 32u64) | (p5.to_u64() << 40u64) | (p6.to_u64() << 48u64) | (p7.to_u64() << 56u64)
+            std.bytes.store_u64_le_slice(mut raw, di, out)
+            i += 8u64; di += 8u64; si += 8u64; pi += 8u64
+        }
+    }
+    while i < row_bytes {
+        let b = raw[prev + i].to_u32()
+        let v = if (i & 1u64) == 0u64 {
+            let p = (raw[src + i].to_u32().wrapping_add((a0.wrapping_add(b)) >> 1u32)) & 255u32
+            a0 = p; p
+        } else {
+            let p = (raw[src + i].to_u32().wrapping_add((a1.wrapping_add(b)) >> 1u32)) & 255u32
+            a1 = p; p
+        }
+        raw[data + i] = v.to_u8()
+        i += 1u64
+    }
+}
+
+/// Fast single-row `bpp == 1` (Gray8 / Palette8) Paeth unfilter with 8-byte
+/// batched loads/stores and register-carried `a, c` (for alternating rows).
+pub fn png_paeth1(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64) {
+    let n = raw.len()
+    if data > n || src > n || prev > n || row_bytes > n - data || row_bytes > n - src || row_bytes > n - prev { return }
+    let a: i32 = 0; let c: i32 = 0
+    let i: u64 = 0u64
+    if row_bytes >= 8u64 && n >= 8u64 {
+        let lim = row_bytes - 8u64
+        let rlim = n - 8u64
+        let di = data; let si = src; let pi = prev
+        while i <= lim && di <= rlim && si <= rlim && pi <= rlim {
+            let rv = std.bytes.load_u64_le(raw, si)
+            let uv = std.bytes.load_u64_le(raw, pi)
+            let b0 = (uv & 255u64).to_i32(); let p0 = ((rv & 255u64).to_i32().wrapping_add(paeth_u8_branchless(a, b0, c))) & 255i32
+            let b1 = ((uv >> 8u64) & 255u64).to_i32(); let p1 = (((rv >> 8u64) & 255u64).to_i32().wrapping_add(paeth_u8_branchless(p0, b1, b0))) & 255i32
+            let b2 = ((uv >> 16u64) & 255u64).to_i32(); let p2 = (((rv >> 16u64) & 255u64).to_i32().wrapping_add(paeth_u8_branchless(p1, b2, b1))) & 255i32
+            let b3 = ((uv >> 24u64) & 255u64).to_i32(); let p3 = (((rv >> 24u64) & 255u64).to_i32().wrapping_add(paeth_u8_branchless(p2, b3, b2))) & 255i32
+            let b4 = ((uv >> 32u64) & 255u64).to_i32(); let p4 = (((rv >> 32u64) & 255u64).to_i32().wrapping_add(paeth_u8_branchless(p3, b4, b3))) & 255i32
+            let b5 = ((uv >> 40u64) & 255u64).to_i32(); let p5 = (((rv >> 40u64) & 255u64).to_i32().wrapping_add(paeth_u8_branchless(p4, b5, b4))) & 255i32
+            let b6 = ((uv >> 48u64) & 255u64).to_i32(); let p6 = (((rv >> 48u64) & 255u64).to_i32().wrapping_add(paeth_u8_branchless(p5, b6, b5))) & 255i32
+            let b7 = (uv >> 56u64).to_i32(); let p7 = ((rv >> 56u64).to_i32().wrapping_add(paeth_u8_branchless(p6, b7, b6))) & 255i32
+            a = p7; c = b7
+            let out = p0.to_u64() | (p1.to_u64() << 8u64) | (p2.to_u64() << 16u64) | (p3.to_u64() << 24u64)
+                | (p4.to_u64() << 32u64) | (p5.to_u64() << 40u64) | (p6.to_u64() << 48u64) | (p7.to_u64() << 56u64)
+            std.bytes.store_u64_le_slice(mut raw, di, out)
+            i += 8u64; di += 8u64; si += 8u64; pi += 8u64
+        }
+    }
+    while i < row_bytes {
+        let b = raw[prev + i].to_i32()
+        let p = (raw[src + i].to_i32().wrapping_add(paeth_u8_branchless(a, b, c))) & 255i32
+        a = p; c = b
+        raw[data + i] = p.to_u8()
+        i += 1u64
+    }
+}
+
+/// Expand one 8-bit palette row (`step == 4`) using a pre-copied 256-entry
+/// palette slice so `& 255` eliminates per-pixel palette bounds checks.
+pub fn png_emit_pal8_checked(row: [u8], width: u64, pal: [u32], plen: u64, mut rgba: [u8], at: u64) -> bool {
+    if plen == 0u64 || pal.len() < 256u64 || width > row.len() || at > rgba.len() || width > (rgba.len() - at) >> 2u64 {
+        return false
+    }
+    if plen < 256u64 {
+        let pv = std.simd.u8x32.splat(plen.to_u8())
+        let cx: u64 = 0u64
+        if width >= 32u64 {
+            let clim = width - 32u64
+            while cx <= clim {
+                if (std.simd.u8x32.load(row, cx) < pv).bitmask() != 0xffff_ffffu32 { return false }
+                cx += 32u64
+            }
+        }
+        while cx < width {
+            if row[cx].to_u64() >= plen { return false }
+            cx += 1u64
+        }
+    }
+    let out = at
+    let x: u64 = 0u64
+    if width >= 16u64 && rgba.len() >= 64u64 {
+        let xlim = width - 16u64
+        let dlim = rgba.len() - 64u64
+        while x <= xlim && out <= dlim {
+            let w0 = std.bytes.load_u32_le(row, x)
+            let w1 = std.bytes.load_u32_le(row, x + 4u64)
+            let w2 = std.bytes.load_u32_le(row, x + 8u64)
+            let w3 = std.bytes.load_u32_le(row, x + 12u64)
+            std.bytes.store_u64_le_slice(mut rgba, out, pal[(w0 & 255u32).to_u64()].to_u64() | (pal[((w0 >> 8u32) & 255u32).to_u64()].to_u64() << 32u64))
+            std.bytes.store_u64_le_slice(mut rgba, out + 8u64, pal[((w0 >> 16u32) & 255u32).to_u64()].to_u64() | (pal[(w0 >> 24u32).to_u64()].to_u64() << 32u64))
+            std.bytes.store_u64_le_slice(mut rgba, out + 16u64, pal[(w1 & 255u32).to_u64()].to_u64() | (pal[((w1 >> 8u32) & 255u32).to_u64()].to_u64() << 32u64))
+            std.bytes.store_u64_le_slice(mut rgba, out + 24u64, pal[((w1 >> 16u32) & 255u32).to_u64()].to_u64() | (pal[(w1 >> 24u32).to_u64()].to_u64() << 32u64))
+            std.bytes.store_u64_le_slice(mut rgba, out + 32u64, pal[(w2 & 255u32).to_u64()].to_u64() | (pal[((w2 >> 8u32) & 255u32).to_u64()].to_u64() << 32u64))
+            std.bytes.store_u64_le_slice(mut rgba, out + 40u64, pal[((w2 >> 16u32) & 255u32).to_u64()].to_u64() | (pal[(w2 >> 24u32).to_u64()].to_u64() << 32u64))
+            std.bytes.store_u64_le_slice(mut rgba, out + 48u64, pal[(w3 & 255u32).to_u64()].to_u64() | (pal[((w3 >> 8u32) & 255u32).to_u64()].to_u64() << 32u64))
+            std.bytes.store_u64_le_slice(mut rgba, out + 56u64, pal[((w3 >> 16u32) & 255u32).to_u64()].to_u64() | (pal[(w3 >> 24u32).to_u64()].to_u64() << 32u64))
+            x += 16u64; out += 64u64
+        }
+    }
+    while x < width {
+        std.bytes.store_u32_le_slice(mut rgba, out, pal[row[x].to_u64()])
+        x += 1u64; out += 4u64
+    }
+    true
+}
+/// 2-row diagonal-wavefront in-place Average/Paeth unfilter for `bpp == 8`
+/// (RGBA16). `filter` must be `3` (Average) or `4` (Paeth).
+pub fn png_wave2_bpp8(mut raw: [u8], r0: u64, prev: u64, stride: u64, row_bytes: u64, filter: u8) {
+    let n = raw.len()
+    if (filter != 3u8 && filter != 4u8) || row_bytes < 16u64 || (row_bytes & 7u64) != 0u64 || stride < row_bytes { return }
+    if r0 > n || prev > n || row_bytes > n - prev || row_bytes > n - r0 { return }
+    if stride > n - r0 - row_bytes { return }
+    let r1 = r0 + stride
+    wave_scalar_span(mut raw, r0, prev, 0u64, 8u64, 8u64, filter)
+    let tmp0 = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut tmp0, 0u64, std.bytes.load_u64_le(raw, r0))
+    let cur = std.simd.u8x16.load(tmp0, 0u64)
+    let tmpd = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut tmpd, 0u64, std.bytes.load_u64_le(raw, prev))
+    let up_prev = std.simd.u8x16.load(tmpd, 0u64)
+    let x: u64 = 8u64
+    let lim = row_bytes - 8u64
+    if filter == 3u8 {
+        while x <= lim {
+            let ub = load_pair_u64_u8x16(raw, prev + x, prev + x)
+            let d = load_pair_u64_u8x16(raw, r0 + x, r1 + x - 8u64)
+            let up = std.simd.u8x16.alignr(ub, cur, 8u32)
+            cur = std.simd.u8x16.wrapping_add(png.average16(cur, up), d)
+            store_pair_u64_u8x16(mut raw, r0 + x, r1 + x - 8u64, cur)
+            x += 8u64
+        }
+    } else {
+        while x <= lim {
+            let ub = load_pair_u64_u8x16(raw, prev + x, prev + x)
+            let d = load_pair_u64_u8x16(raw, r0 + x, r1 + x - 8u64)
+            let up = std.simd.u8x16.alignr(ub, cur, 8u32)
+            cur = std.simd.u8x16.wrapping_add(png.paeth16(cur, up, up_prev), d)
+            up_prev = up
+            store_pair_u64_u8x16(mut raw, r0 + x, r1 + x - 8u64, cur)
+            x += 8u64
+        }
+    }
+    wave_scalar_span(mut raw, r0, prev, x, row_bytes, 8u64, filter)
+    wave_scalar_span(mut raw, r1, r0, x - 8u64, row_bytes, 8u64, filter)
+}
+
+/// Expand `h` RGB8 rows stored uncompacted at `y * (3 * w + 1) + 1` in `b`
+/// directly into tightly packed RGBA8 at `y * (4 * w)` from bottom to top,
+/// eliminating the intermediate compaction pass for `w >= 8`.
+pub fn png_expand_rgb_rows_inplace(mut b: [u8], w: u64, h: u64) {
+    let n = b.len()
+    if w < 8u64 || h == 0u64 || w > (std.u64.MAX >> 2u64) || h > n / (w * 4u64) { return }
+    let row3 = w * 3u64
+    let row4 = w * 4u64
+    let stride = row3 + 1u64
+    let alpha = alpha_ff_mask()
+    let lim = n - 16u64
+    let y = h
+    while y > 0u64 {
+        y -= 1u64
+        let sbase = y * stride + 1u64
+        let dbase = y * row4
+        let q = w
+        if q >= 20u64 {
+            let si = sbase + q * 3u64
+            let di = dbase + q * 4u64
+            while q >= 20u64 && si >= sbase + 48u64 && di >= dbase + 64u64 {
+                let s0 = si - 12u64; let s1 = si - 24u64; let s2 = si - 36u64; let s3 = si - 48u64
+                let d0 = di - 16u64; let d1 = di - 32u64; let d2 = di - 48u64; let d3 = di - 64u64
+                if s0 > lim || d0 > lim { break }
+                let v0 = std.simd.u8x16.load(b, s0)
+                let v1 = std.simd.u8x16.load(b, s1)
+                let v2 = std.simd.u8x16.load(b, s2)
+                let v3 = std.simd.u8x16.load(b, s3)
+                std.simd.u8x16.store(rgb4_to_rgba0(v0) | alpha, mut b, d0)
+                std.simd.u8x16.store(rgb4_to_rgba0(v1) | alpha, mut b, d1)
+                std.simd.u8x16.store(rgb4_to_rgba0(v2) | alpha, mut b, d2)
+                std.simd.u8x16.store(rgb4_to_rgba0(v3) | alpha, mut b, d3)
+                q -= 16u64; si -= 48u64; di -= 64u64
+            }
+        }
+        while q >= 8u64 {
+            let s0 = sbase + (q - 4u64) * 3u64
+            let d0 = dbase + (q - 4u64) * 4u64
+            if s0 > lim || d0 > lim { break }
+            let v = std.simd.u8x16.load(b, s0)
+            std.simd.u8x16.store(rgb4_to_rgba0(v) | alpha, mut b, d0)
+            q -= 4u64
+        }
+        while q > 0u64 {
+            q -= 1u64
+            let si = sbase + q * 3u64
+            let di = dbase + q * 4u64
+            if di + 3u64 < n && si + 2u64 < n {
+                let r = b[si]; let g = b[si + 1u64]; let bl = b[si + 2u64]
+                b[di] = r; b[di + 1u64] = g; b[di + 2u64] = bl; b[di + 3u64] = 255u8
+            }
+        }
+    }
+}
+/// Shared 4-pixel `i16x8` PNG unfilter loop for Average and Paeth (`bpp` 3 or 4).
+/// `mode`: `0` = avg4, `1` = avg_left4 (no `prev`), `2` = avg3, `3` = paeth3, `4` = paeth4.
+/// Always inlined into its five wrappers so all mode branches fold away at compile time.
+@inline(always)
+priv fn png_unfilter_4px(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64, mode: u8) {
+    let has_prev = mode != 1u8
+    let is_rgb = mode == 2u8 || mode == 3u8
+    let is_paeth = mode >= 3u8
+    let bpp: u64 = if is_rgb { 3 } else { 4 }
+    let step: u64 = if is_rgb { 12 } else { 16 }
+    let n = raw.len()
+    if data > n || src > n || (has_prev && prev > n)
+        || row_bytes > n - data || row_bytes > n - src || (has_prev && row_bytes > n - prev) {
+        return
+    }
+    let m255 = std.simd.i16x8.splat(255)
+    let one = std.simd.i16x8.splat(1)
+    let left = std.simd.i16x8.splat(0)
+    let diag = std.simd.i16x8.splat(0)
+    let i: u64 = 0
+    if row_bytes >= 16 && n >= 16 {
+        let lim = row_bytes - 16
+        let rlim = n - 16
+        let di = data; let si = src; let pi = prev
+        while i <= lim && di <= rlim && si <= rlim && (!has_prev || pi <= rlim) {
+            let rv = std.simd.u8x16.load(raw, si)
+            let ra = std.simd.u8x16.to_array(if is_rgb { rgb4_to_rgba0(rv) } else { rv })
+            let r0 = px_from_u8(ra, 0); let r1 = px_from_u8(ra, 4); let r2 = px_from_u8(ra, 8); let r3 = px_from_u8(ra, 12)
+            let p0 = left; let p1 = left; let p2 = left; let p3 = left
+            if is_paeth {
+                let uv = std.simd.u8x16.load(raw, pi)
+                let ua = std.simd.u8x16.to_array(if is_rgb { rgb4_to_rgba0(uv) } else { uv })
+                let u0 = px_from_u8(ua, 0); let u1 = px_from_u8(ua, 4); let u2 = px_from_u8(ua, 8); let u3 = px_from_u8(ua, 12)
+                let pa0 = std.simd.i16x8.wrapping_sub(u0, diag); let pa1 = std.simd.i16x8.wrapping_sub(u1, u0)
+                let pa2 = std.simd.i16x8.wrapping_sub(u2, u1); let pa3 = std.simd.i16x8.wrapping_sub(u3, u2)
+                p0 = paeth_step_i16(left, diag, std.simd.i16x8.wrapping_sub(pa0, diag), abs_i16x8(pa0), r0, std.simd.i16x8.wrapping_add(u0, r0) & m255, std.simd.i16x8.wrapping_add(diag, r0) & m255, m255)
+                p1 = paeth_step_i16(p0, u0, std.simd.i16x8.wrapping_sub(pa1, u0), abs_i16x8(pa1), r1, std.simd.i16x8.wrapping_add(u1, r1) & m255, std.simd.i16x8.wrapping_add(u0, r1) & m255, m255)
+                p2 = paeth_step_i16(p1, u1, std.simd.i16x8.wrapping_sub(pa2, u1), abs_i16x8(pa2), r2, std.simd.i16x8.wrapping_add(u2, r2) & m255, std.simd.i16x8.wrapping_add(u1, r2) & m255, m255)
+                p3 = paeth_step_i16(p2, u2, std.simd.i16x8.wrapping_sub(pa3, u2), abs_i16x8(pa3), r3, std.simd.i16x8.wrapping_add(u3, r3) & m255, std.simd.i16x8.wrapping_add(u2, r3) & m255, m255)
+                diag = u3
+            } else {
+                let ur0 = r0 << one; let ur1 = r1 << one; let ur2 = r2 << one; let ur3 = r3 << one
+                if has_prev {
+                    let uv = std.simd.u8x16.load(raw, pi)
+                    let ua = std.simd.u8x16.to_array(if is_rgb { rgb4_to_rgba0(uv) } else { uv })
+                    ur0 = avg_ur_i16(px_from_u8(ua, 0), r0); ur1 = avg_ur_i16(px_from_u8(ua, 4), r1)
+                    ur2 = avg_ur_i16(px_from_u8(ua, 8), r2); ur3 = avg_ur_i16(px_from_u8(ua, 12), r3)
+                }
+                p0 = (std.simd.i16x8.wrapping_add(left, ur0) >> one) & m255
+                p1 = (std.simd.i16x8.wrapping_add(p0, ur1) >> one) & m255
+                p2 = (std.simd.i16x8.wrapping_add(p1, ur2) >> one) & m255
+                p3 = (std.simd.i16x8.wrapping_add(p2, ur3) >> one) & m255
+            }
+            left = p3
+            let packed = pack_4px_i16(p0, p1, p2, p3)
+            if is_rgb { store_12_bytes(mut raw, di, pack_rgb4(packed)) } else { std.simd.u8x16.store(packed, mut raw, di) }
+            i += step; di += step; si += step
+            if has_prev { pi += step }
+        }
+    }
+    while i < row_bytes {
+        if is_paeth {
+            let a = if i >= bpp { raw[data + i - bpp].to_i32() } else { 0 }
+            let b = raw[prev + i].to_i32()
+            let c = if i >= bpp { raw[prev + i - bpp].to_i32() } else { 0 }
+            raw[data + i] = raw[src + i].wrapping_add(paeth(a, b, c).to_u8())
+        } else {
+            let a: u32 = if i >= bpp { raw[data + i - bpp].to_u32() } else { 0 }
+            let up: u32 = if has_prev { raw[prev + i].to_u32() } else { 0 }
+            raw[data + i] = raw[src + i].wrapping_add(((a + up) >> 1).to_u8())
+        }
+        i += 1
+    }
+}
+
+/// Four-byte RGBA Average via 3-cycle `i16x8` recurrence:
+/// `floor((left + u)/2) + r = ((left + (u + 2*r)) >> 1) & 0xff`.
+priv fn png_average4(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64) { png_unfilter_4px(mut raw, data, src, prev, row_bytes, 0u8) }
+
+priv fn png_average_left4(mut raw: [u8], data: u64, src: u64, row_bytes: u64) { png_unfilter_4px(mut raw, data, src, src, row_bytes, 1u8) }
+
+/// Three-byte RGB Average in place via 3-cycle `i16x8` recurrence (safe when `data <= src`).
+priv fn png_average3(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64) { png_unfilter_4px(mut raw, data, src, prev, row_bytes, 2u8) }
+
+/// Three-byte RGB Paeth in place using 4-pixel `i16x8` batches (safe when `data <= src`).
+priv fn png_paeth3(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64) { png_unfilter_4px(mut raw, data, src, prev, row_bytes, 3u8) }
+
+/// Four-byte RGBA Paeth using 4-pixel `i16x8` batches (5-cycle dependency chain).
+priv fn png_paeth4(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64) { png_unfilter_4px(mut raw, data, src, prev, row_bytes, 4u8) }
+
+/// Only the low bpp lanes are independent. Carry the reconstructed pixel
+/// forward in a register; rereading a just-written partial vector stalls.
+@overflow(wrap)
+priv fn png_predict_block(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64, bpp: u64, predictor: PngPredictor) {
+    let i = bpp
+    if i + 16 <= row_bytes && bpp >= 6 {
+        let left = std.simd.u8x16.load(raw, data)
+        let diag = std.simd.u8x16.load(raw, prev)
+        if predictor == .Paeth {
+            while i + 16 <= row_bytes {
+                let up = std.simd.u8x16.load(raw, prev + i)
+                left = png.paeth16(left, up, diag) + std.simd.u8x16.load(raw, src + i)
+                diag = up
+                png_store_low(mut raw, data + i, std.simd.u8x16.to_array(left), bpp)
+                i += bpp
+            }
+        } else {
+            while i + 16 <= row_bytes {
+                left = png.average16(left, std.simd.u8x16.load(raw, prev + i)) + std.simd.u8x16.load(raw, src + i)
+                png_store_low(mut raw, data + i, std.simd.u8x16.to_array(left), bpp)
+                i += bpp
+            }
+        }
+    }
+    while i < row_bytes {
+        let left = raw[data + i - bpp].to_i32()
+        let up = raw[prev + i].to_i32()
+        let upper_left = raw[prev + i - bpp].to_i32()
+        let pred = if predictor == .Paeth { paeth(left, up, upper_left) } else { (left + up) >> 1 }
+        raw[data + i] = raw[src + i] + pred.to_u8()
+        i += 1
+    }
+}
+
+/// Sub is a prefix sum along each channel. Shift by bpp, 2*bpp, …
+/// inside a vector, then broadcast the preceding vector's final pixel.
+/// The zero carry also handles the first pixel of the row.
+priv fn png_sub_row(mut raw: [u8], data: u64, src: u64, row_bytes: u64, bpp: u64) {
+    let n = raw.len()
+    if data > n || src > n || row_bytes > n - data || row_bytes > n - src { return }
+    let i: u64 = 0
+    if row_bytes >= 16 && n >= 16 {
+        let lim = row_bytes - 16
+        let rlim = n - 16
+        let di = data; let si = src
+        if bpp == 4 {
+            let zero = std.simd.u8x16.splat(0)
+            let carry = std.simd.u8x16.from_array([12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15])
+            let prev = zero
+            while i <= lim && di <= rlim && si <= rlim {
+                let r = std.simd.u8x16.load(raw, si)
+                let s1 = std.simd.u8x16.wrapping_add(r, std.simd.u8x16.alignr(zero, r, 12))
+                let sum = std.simd.u8x16.wrapping_add(s1, std.simd.u8x16.alignr(zero, s1, 8))
+                prev = std.simd.u8x16.wrapping_add(sum, std.simd.u8x16.swizzle(prev, carry))
+                std.simd.u8x16.store(prev, mut raw, di)
+                i += 16; di += 16; si += 16
+            }
+        } else if bpp == 3 {
+            let zero = std.simd.u8x16.splat(0)
+            let carry = std.simd.u8x16.from_array([13, 14, 15, 13, 14, 15, 13, 14, 15, 13, 14, 15, 13, 14, 15, 13])
+            let prev = zero
+            while i <= lim && di <= rlim && si <= rlim {
+                let r = std.simd.u8x16.load(raw, si)
+                let s1 = std.simd.u8x16.wrapping_add(r, std.simd.u8x16.alignr(zero, r, 13))
+                let s2 = std.simd.u8x16.wrapping_add(s1, std.simd.u8x16.alignr(zero, s1, 10))
+                let sum = std.simd.u8x16.wrapping_add(s2, std.simd.u8x16.alignr(zero, s2, 4))
+                prev = std.simd.u8x16.wrapping_add(sum, std.simd.u8x16.swizzle(prev, carry))
+                std.simd.u8x16.store(prev, mut raw, di)
+                i += 16; di += 16; si += 16
+            }
+        } else if bpp == 2 {
+            let zero = std.simd.u8x16.splat(0)
+            let carry = std.simd.u8x16.from_array([14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15])
+            let prev = zero
+            while i <= lim && di <= rlim && si <= rlim {
+                let r = std.simd.u8x16.load(raw, si)
+                let s1 = std.simd.u8x16.wrapping_add(r, std.simd.u8x16.alignr(zero, r, 14))
+                let s2 = std.simd.u8x16.wrapping_add(s1, std.simd.u8x16.alignr(zero, s1, 12))
+                let sum = std.simd.u8x16.wrapping_add(s2, std.simd.u8x16.alignr(zero, s2, 8))
+                prev = std.simd.u8x16.wrapping_add(sum, std.simd.u8x16.swizzle(prev, carry))
+                std.simd.u8x16.store(prev, mut raw, di)
+                i += 16; di += 16; si += 16
+            }
+        } else if bpp == 1 {
+            let zero = std.simd.u8x16.splat(0)
+            let carry = std.simd.u8x16.splat(15u8)
+            let prev = zero
+            while i <= lim && di <= rlim && si <= rlim {
+                let r = std.simd.u8x16.load(raw, si)
+                let s1 = std.simd.u8x16.wrapping_add(r, std.simd.u8x16.alignr(zero, r, 15))
+                let s2 = std.simd.u8x16.wrapping_add(s1, std.simd.u8x16.alignr(zero, s1, 14))
+                let s3 = std.simd.u8x16.wrapping_add(s2, std.simd.u8x16.alignr(zero, s2, 12))
+                let sum = std.simd.u8x16.wrapping_add(s3, std.simd.u8x16.alignr(zero, s3, 8))
+                prev = std.simd.u8x16.wrapping_add(sum, std.simd.u8x16.swizzle(prev, carry))
+                std.simd.u8x16.store(prev, mut raw, di)
+                i += 16; di += 16; si += 16
+            }
+        }
+    }
+    if i == 0 {
+        if data != src { for k in 0..bpp { raw[data + k] = raw[src + k] } }
+        i = bpp
+    }
+    while i < row_bytes {
+        raw[data + i] = raw[src + i].wrapping_add(raw[data + i - bpp])
+        i += 1
+    }
+}
+
+priv fn png_copy_left(mut raw: [u8], data: u64, src: u64, row_bytes: u64) {
+    let n = raw.len()
+    if data > n || src > n || row_bytes > n - data || row_bytes > n - src { return }
+    let i: u64 = 0
+    if row_bytes >= 64 && n >= 64 {
+        let lim = row_bytes - 64
+        let rlim = n - 64
+        let di = data; let si = src
+        while i <= lim && di <= rlim && si <= rlim {
+            let c0 = std.simd.u8x32.load(raw, si)
+            let c1 = std.simd.u8x32.load(raw, si + 32)
+            std.simd.u8x32.store(c0, mut raw, di)
+            std.simd.u8x32.store(c1, mut raw, di + 32)
+            i += 64; di += 64; si += 64
+        }
+    }
+    if row_bytes >= 16 && n >= 16 {
+        let lim = row_bytes - 16
+        let rlim = n - 16
+        let di = data + i; let si = src + i
+        while i <= lim && di <= rlim && si <= rlim {
+            std.simd.u8x16.store(std.simd.u8x16.load(raw, si), mut raw, di)
+            i += 16; di += 16; si += 16
+        }
+    }
+    while i < row_bytes { raw[data + i] = raw[src + i]; i += 1 }
+}
+
+priv fn png_up_row(mut raw: [u8], data: u64, src: u64, prev: u64, row_bytes: u64) {
+    let n = raw.len()
+    if data > n || src > n || prev > n || row_bytes > n - data || row_bytes > n - src || row_bytes > n - prev { return }
+    let i: u64 = 0
+    if row_bytes >= 64 && n >= 64 {
+        let lim = row_bytes - 64
+        let rlim = n - 64
+        let di = data; let si = src; let pi = prev
+        while i <= lim && di <= rlim && si <= rlim && pi <= rlim {
+            let a0 = std.simd.u8x32.load(raw, pi); let a1 = std.simd.u8x32.load(raw, pi + 32)
+            let c0 = std.simd.u8x32.load(raw, si); let c1 = std.simd.u8x32.load(raw, si + 32)
+            std.simd.u8x32.store(std.simd.u8x32.wrapping_add(c0, a0), mut raw, di)
+            std.simd.u8x32.store(std.simd.u8x32.wrapping_add(c1, a1), mut raw, di + 32)
+            i += 64; di += 64; si += 64; pi += 64
+        }
+    }
+    if row_bytes >= 16 && n >= 16 {
+        let lim = row_bytes - 16
+        let rlim = n - 16
+        let di = data + i; let si = src + i; let pi = prev + i
+        while i <= lim && di <= rlim && si <= rlim && pi <= rlim {
+            let above = std.simd.u8x16.load(raw, pi)
+            let current = std.simd.u8x16.load(raw, si)
+            std.simd.u8x16.store(std.simd.u8x16.wrapping_add(current, above), mut raw, di)
+            i += 16; di += 16; si += 16; pi += 16
+        }
+    }
+    while i < row_bytes {
+        raw[data + i] = raw[src + i].wrapping_add(raw[prev + i])
+        i += 1
+    }
+}
+
+/// Reconstructs one filtered scanline from `src` into `data` (`data <= src`, scanning left
+/// to right so in-place compaction is overlap-safe), reading the already-reconstructed row
+/// above from `prev` (disjoint from `[data, data + row_bytes)` when `has_up`).
+@overflow(wrap)
+priv fn png_unfilter_row(mut raw: [u8], filter: u8, data: u64, src: u64, prev: u64, row_bytes: u64, bpp: u64, has_up: bool) fails { Error } {
+    match filter {
+        0 => { if data != src { png_copy_left(mut raw, data, src, row_bytes) } },
+        1 => png_sub_row(mut raw, data, src, row_bytes, bpp),
+        2 => {
+            if has_up { png_up_row(mut raw, data, src, prev, row_bytes) }
+            else if data != src { png_copy_left(mut raw, data, src, row_bytes) }
+        },
+        3 => {
+            if has_up {
+                if bpp == 4 { png_average4(mut raw, data, src, prev, row_bytes) }
+                else if bpp == 3 { png_average3(mut raw, data, src, prev, row_bytes) }
+                else if bpp == 2 { png_average2(mut raw, data, src, prev, row_bytes) }
+                else {
+                    for i in 0..bpp { raw[data + i] = raw[src + i] + (raw[prev + i] >> 1) }
+                    png_predict_block(mut raw, data, src, prev, row_bytes, bpp, .Average)
+                }
+            } else if bpp == 4 {
+                png_average_left4(mut raw, data, src, row_bytes)
+            } else {
+                if data != src { for i in 0..bpp { raw[data + i] = raw[src + i] } }
+                for i in bpp..row_bytes { raw[data + i] = raw[src + i] + (raw[data + i - bpp] >> 1) }
+            }
+        },
+        4 => {
+            if has_up {
+                if bpp == 4 { png_paeth4(mut raw, data, src, prev, row_bytes) }
+                else if bpp == 3 { png_paeth3(mut raw, data, src, prev, row_bytes) }
+                else if bpp == 2 { png_paeth2(mut raw, data, src, prev, row_bytes) }
+                else if bpp == 1 { png_paeth1(mut raw, data, src, prev, row_bytes) }
+                else {
+                    for i in 0..bpp { raw[data + i] = raw[src + i] + raw[prev + i] }
+                    png_predict_block(mut raw, data, src, prev, row_bytes, bpp, .Paeth)
+                }
+            } else {
+                png_sub_row(mut raw, data, src, row_bytes, bpp)
+            }
+        },
+        _ => fail Error.Malformed,
+    }
+}

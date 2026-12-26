@@ -1,0 +1,552 @@
+/// Страницы. Координаты — от левого верхнего угла области страницы (в окне это 64, 52).
+namespace trolllauncher_blood.view
+
+/// Сдвиг блока при другой плотности (n промежутков по 8) и другом шрифте (px — сумма размеров строк выше).
+fn gp(v: ui.View<Msg>, n: f32, px: f32) -> f32 { std.f32.round(8.0 * (v.look.dense - 1.0) * n + px * (v.look.line - LINE)) }
+
+priv fn vname(i: trolllauncher_blood.core.Instance) -> str { "${i.game} · ${trolllauncher_blood.core.loader_name(i.loader)}" }
+
+/// Картинка по ключу; если ещё не готова — плашка.
+priv fn pic(s: State, mut v: ui.View<Msg>, key: str, name: str, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    match img(s, name) {
+        .Some(id) => at(mut v, key, x, y) { mut v => v.image("p", ui.Size { w, h }, id) }
+        .None => fill(mut v, key, x, y, w, h, s.t.raised, r)
+    }
+}
+
+
+/// Сообщение кнопки запуска: «Играть» или «Остановить».
+pub fn play_msg(s: State, id: str) -> Msg { match live(s, id) { 0 => tell("play", [("id", id.clone())]), 1 => .Nothing, _ => tell("stop", [("id", id.clone())]) } }
+
+/// Кнопка запуска сборки: «Играть» / «Запуск…» / «Остановить».
+priv fn play_button(s: State, mut v: ui.View<Msg>, right: f32, left: f32, y: f32, i: u64, label: str) -> f32 {
+    let on = live(s, s.list[i].id)
+    let msg = play_msg(s, s.list[i].id)
+    let (name, ic, look) = if on == 2 { ("Остановить", Ic.Stop, Look.Danger) } else if on == 1 { ("Запуск…", Ic.Play, Look.Secondary) } else if s.list[i].busy { ("Установка…", Ic.Download, Look.Secondary) } else { (label.clone(), Ic.Play, Look.Primary) }
+    if right > 0.0 { button_r(mut v, s.t, "play", right, y, 42.0, name, .Some(ic), look, msg) }
+    else { button(mut v, s.t, "play", left, y, 42.0, name, .Some(ic), look, msg) }
+}
+
+priv fn heading(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, title: str, sub: str) {
+    let lx = v.look.edge
+    top(mut v, "h1", lx, 26.2 + gp(v, 0.0, 13.0), title, t.text, 26.0, BOLD)
+    if sub != "" { top(mut v, "h2", lx, 62.5 + gp(v, 0.0, 33.0), sub, t.dim, 14.0, REGULAR) }
+}
+
+pub fn home(s: State, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let t = pal(s, v)
+    let lx = v.look.edge
+    let r = w - lx
+    heading(mut v, t, "С возвращением.", "Твои сборки. Твои миры.")
+    let _ = button_r(mut v, t, "acc", r, 35.0, 36.0, if s.nick == "" { "Войти" } else { s.nick }, .Some(.User), .Secondary, .Section(4))
+
+    let hw = r - lx
+    let y = 111.0 + gp(v, 2.0, 40.0)
+    let edge = mix(t.border, t.accent, 0.18)
+    box(mut v, "hero", lx, y, hw, 232.0, ui.Style { radius: 16.0, border: col(edge), border_w: 1.0, gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(mix(t.panel, t.accent, 0.25), 1.0), to: ui.Color.from_rgb(t.panel, 1.0) }) })
+    // три повёрнутых квадрата справа: при появлении страницы чуть отстают
+    let late = pulse(mut v, "deco", s.page_n, ui.motion.TRAIL)
+    if img(s, "deco") is .Some(id) { veil(mut v, "deco", r - 228.0, y + 1.0, 1.0 - late) { mut v => v.image("p", ui.Size { w: 214.0, h: 230.0 }, id) } }
+    if s.list.len() == 0 {
+        top(mut v, "none", lx + 30.0, y + 48.0, if !s.ready { "Загружаю сборки…" } else { "Сборок пока нет" }, t.text, 30.0, BOLD)
+        top(mut v, "none2", lx + 30.0, y + 101.0, if s.error != "" { s.error } else if s.ready { "Создай первую — это пара нажатий" } else { "" }, t.dim, 15.0, REGULAR)
+        if s.ready { let _ = button(mut v, t, "first", lx + 30.0, y + 150.0, 42.0, "Создать сборку", .Some(.Plus), .Primary, tell("new", [])) }
+        return 480.0
+    }
+    top(mut v, "k", lx + 30.0, y + 29.2, "ПРОДОЛЖИТЬ ИГРУ", mix(t.dim, t.blue, 0.25), 11.5, MEDIUM)
+    let name = fit(mut v, s.list[0].name, 30.0, BOLD, hw * 0.62)
+    top(mut v, "n", lx + 30.0, y + 59.2, name, t.text, 30.0, BOLD)
+    top(mut v, "g", lx + 30.0, y + 112.2, "Minecraft ${vname(s.list[0])}", t.dim, 15.0, REGULAR)
+    let bw = play_button(s, mut v, 0.0, lx + 30.0, y + 164.0, 0, "Играть")
+    let _ = button(mut v, t, "cfg", lx + 40.0 + bw, y + 164.0, 42.0, "Настроить сборку", .None, .Secondary, .Open { id: s.list[0].id.clone() })
+
+    let y2 = 425.0 + gp(v, 4.0, 40.0)
+    mid(mut v, "rec", lx, y2 - 36.7 - gp(v, 0.5, 0.0), "Недавние сборки", t.text, 18.0, SEMI)
+    let _ = button_r(mut v, t, "all", r, y2 - 52.0 - gp(v, 1.0, 0.0), 34.0, "Все сборки →", .None, .Secondary, .Go(1))
+    let cw = (hw - 24.0) / 3.0
+    let n: u64 = 0
+    for i in 1..s.list.len() {
+        if n == 3 || s.list[i].horizon { continue }
+        let x = lx + n.to_f32() * (cw + 12.0)
+        let k = std.f32.max(hov(mut v, "c${n}"), hov(mut v, "cp${n}"))
+        let _ = hit(mut v, "c${n}", x, y2, cw, 84.0, ui.Style { bg: col(mix(t.panel, t.raised, k)), border: col(mix(t.border, t.hover, k)), border_w: 1.0, radius: 12.0 }, .Open { id: s.list[i].id.clone() })
+        pic(s, mut v, "ci${n}", "i46/${s.list[i].id}", x + 15.0, y2 + 19.0, 46.0, 46.0, 10.0)
+        let nm = fit(mut v, s.list[i].name, 14.5, SEMI, cw - 124.0)
+        top(mut v, "cn${n}", x + 74.0, y2 + 18.0, nm, t.text, 14.5, SEMI)
+        top(mut v, "cg${n}", x + 74.0, y2 + 44.2, vname(s.list[i]), t.dim, 12.5, REGULAR)
+        let pk = hit(mut v, "cp${n}", x + cw - 42.0, y2 + 25.0, 34.0, 34.0, ui.Style { hover_bg: col(t.hover), radius: 17.0 }, play_msg(s, s.list[i].id))
+        icon_at(mut v, "cq${n}", if live(s, s.list[i].id) == 2 { .Stop } else { .Play }, x + cw - 25.0, y2 + 42.0, 16.0 + 2.0 * pk, t.blue)
+        n += 1
+    }
+    y2 + 124.0
+}
+
+priv const SORTS: [str; 3] = ["Недавние", "По названию", "По времени в игре"]
+priv const LOADERS: [str; 6] = ["Все", "Fabric", "Forge", "NeoForge", "Vanilla", "Horizon"]
+
+priv fn group(i: trolllauncher_blood.core.Instance) -> str { if i.horizon { "Horizon" } else { trolllauncher_blood.core.loader_name(i.loader) } }
+
+pub fn library(s: State, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let t = pal(s, v)
+    let lx = v.look.edge
+    let r = w - lx
+    heading(mut v, t, "Библиотека", "")
+    let x = r - button_r(mut v, t, "new", r, 27.0, 34.0, "Создать", .Some(.Plus), .Primary, tell("new", [])) - 8.0
+    x -= button_r(mut v, t, "imp", x, 27.0, 34.0, "Импорт", .Some(.Folder), .Secondary, tell("import", [])) + 8.0
+    let _ = button_r(mut v, t, "packs", x, 27.0, 34.0, "Сборки Modrinth", .Some(.Browse), .Secondary, .Do { line: cmd_with("find", [], [("src", "0"), ("kind", "1")]) })
+    let d1 = gp(v, 2.0, 26.0)
+    let d2 = gp(v, 5.0, 26.0)
+    combo(mut v, t, "sort", lx, 79.0 + d1, 170.0, SORTS[s.lib_sort])
+    search(mut v, t, "find", lx + 178.0, 79.0 + d1, 230.0, "Поиск сборок", s.lib_find) { move q => Msg.LibFind { text: move q } }
+    let names: Vec<str> = []
+    for l in 0..6u64 {
+        let n: u64 = 0
+        for i in s.list { if l == 0 || group(i) == LOADERS[l] { n += 1 } }
+        names.push("${LOADERS[l]}  $n")
+    }
+    tabs(mut v, t, "tabs", lx, 131.0 + d2, names, s.lib_tab) { i => Msg.LibTab(i) }
+    fill(mut v, "line", lx, 167.0 + d2, r - lx, 1.0, t.border, 0.0)
+
+    let q = s.lib_find.lower()
+    let order: Vec<u64> = []
+    for i in 0..s.list.len() { if (s.lib_tab == 0 || group(s.list[i]) == LOADERS[s.lib_tab]) && (q == "" || s.list[i].name.lower().contains(q)) { order.push(i) } }
+    if s.lib_sort == 1 { order.sort_by { (a: u64, b: u64) -> Ordering => s.list[a].name.lower().cmp(s.list[b].name.lower()) } }
+    if s.lib_sort == 2 { order.sort_by { (a: u64, b: u64) -> Ordering => s.list[b].seconds.cmp(s.list[a].seconds) } }
+    if order.len() == 0 {
+        let m = if s.error != "" { s.error.clone() } else if s.list.len() == 0 { "Сборок пока нет" } else { "Ничего не найдено" }
+        let mw = width(mut v, m, 16.0, SEMI)
+        top(mut v, "none", (w - mw) / 2.0, 245.0, m, t.dim, 16.0, SEMI)
+    }
+    let gap: f32 = 14.0
+    let cols = std.num.max(std.f32.floor((r - lx + gap) / (250.0 + gap)).to_u64(), 1u64)
+    let cw = (r - lx - gap * (cols - 1).to_f32()) / cols.to_f32()
+    let bottom: f32 = 185.0 + d2
+    // новая вкладка или порядок: карточки мягко проступают
+    let fresh = pulse(mut v, "sub", s.sub_n, ui.motion.SETTLE)
+    for k in 0..order.len() {
+        let i = order[k]
+        let x = lx + (k % cols).to_f32() * (cw + gap)
+        let y0 = 185.0 + d2 + 8.0 * fresh + (k / cols).to_f32() * 160.0
+        let hovered = v.hover_within(v.id_at("card", i))
+        let o = ease(mut v, "card~${i}", hovered, HOV)
+        let y = y0 - 2.0 * o
+        let shown = v.style(ui.Style { opacity: 1.0 - fresh })
+        let on = live(s, s.list[i].id)
+        v.col_at("card", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(cw), h: .Fixed(146.0), style: shown }) { mut v =>
+                let _ = hit_with(mut v, "bg", 0.0, 0.0, cw, 146.0, ui.Style { bg: col(mix(t.panel, t.raised, o)), border: col(mix(t.border, t.hover, o)), border_w: 1.0, radius: 12.0 }, .Open { id: s.list[i].id.clone() }) { mut v => mouse(mut v, .Nothing, pop("inst", s.list[i].id)) }
+                pic(s, mut v, "i", "i58/${s.list[i].id}", 14.0, 14.0, 58.0, 58.0, 11.0)
+                let nm = wrap(mut v, s.list[i].name, 15.0, SEMI, cw - 96.0, 2)
+                lines(mut v, "n", 84.0, 15.0, nm, t.text, 15.0, SEMI)
+                mid(mut v, "g", 84.0, 64.0, vname(s.list[i]), t.dim, 13.0, REGULAR)
+                fill(mut v, "l", 14.0, 98.0, cw - 28.0, 1.0, t.border, 0.0)
+                if on > 0 || s.list[i].busy {
+                    let c = if on == 2 { t.green } else { t.accent }
+                    fill(mut v, "dot", 15.0, 118.0, 8.0, 8.0, c, 4.0)
+                    mid(mut v, "st", 30.0, 122.0, if on == 2 { "Запущена" } else if on == 1 { "Запуск…" } else { "Установка…" }, c, 13.0, SEMI)
+                } else {
+                    icon_at(mut v, "ck", .Clock, 20.0, 122.0, 13.0, t.faint)
+                    mid(mut v, "st", 32.0, 122.0, "${s.list[i].played} · ${s.list[i].ago}", t.dim, 12.5, REGULAR)
+                }
+                let stop = on == 2
+                let full = if stop { t.danger } else { t.accent }
+                let lit = if stop { 1.0 } else { 0.35 + 0.65 * o }
+                let base = mix(mix(t.panel, t.raised, o), full, lit)
+                let _ = hit(mut v, "pl", cw - 49.0, 105.0, 34.0, 34.0, ui.Style { bg: col(base), hover_bg: col(lighten(full, 0.14)), radius: 17.0 }, play_msg(s, s.list[i].id))
+                icon_at(mut v, "pi", if stop { .Stop } else { .Play }, cw - (if stop { 32.0 } else { 31.0 }), 122.0, 15.0, mix(base, on_color(t.accent), 0.6 + 0.4 * lit))
+            }
+        }
+        bottom = y0 + 146.0
+    }
+    bottom + 40.0
+}
+
+pub fn instance(s: State, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let t = pal(s, v)
+    let lx = v.look.edge
+    let r = w - lx
+    let c = at_id(s, s.cur)
+    if c >= s.list.len() { mid(mut v, "gone", lx, 60.0, if s.ready { "Сборка не найдена" } else { "Загружаю…" }, t.dim, 16.0, SEMI); return 200.0 }
+    let i = s.list[c]
+    let _ = hit_with(mut v, "avh", lx, 27.0, 96.0, 96.0, ui.Style { radius: 18.0 }, .Nothing) { mut v => mouse(mut v, pop("avatar", i.id), pop("avatar", i.id)) }
+    let ak = hov(mut v, "avh")
+    veil(mut v, "avv", 0.0, 0.0, 1.0 - 0.25 * ak) { mut v => pic(s, mut v, "ava", "i96/${i.id}", lx, 27.0, 96.0, 96.0, 18.0) }
+    let name = fit(mut v, i.name, 28.0, BOLD, w - 560.0)
+    mid(mut v, "n", lx + 116.0, 49.2, name, t.text, 28.0, BOLD)
+    let mods: u64 = 0
+    for m in s.mods { if m.kind == 0 { mods += 1 } }
+    let x: f32 = lx + 116.0
+    x += chip(mut v, "c1", x, 79.5, i.game, t.raised, t.text) + 6.0
+    x += chip(mut v, "c2", x, 79.5, trolllauncher_blood.core.loader_name(i.loader), t.raised, t.text) + 6.0
+    if s.mods_of == i.id { x += chip(mut v, "c3", x, 79.5, trolllauncher_blood.core.plural(mods, "мод", "мода", "модов"), t.raised, t.dim) + 6.0 }
+    let _ = chip(mut v, "c4", x, 79.5, "${i.played} в игре", t.raised, t.dim)
+    mid(mut v, "last", lx + 116.0, 121.5, "Последний запуск: ${i.ago}", t.faint, 13.0, REGULAR)
+    menu_button(mut v, t, "more", r - 20.0, 78.0, 40.0, .More, pop("inst", i.id))
+    icon_button(mut v, t, "dir", r - 66.0, 78.0, 40.0, .Folder, true, tell("inst", [("k", "folder"), ("id", i.id.clone())]))
+    icon_button(mut v, t, "cfg", r - 112.0, 78.0, 40.0, .Settings, true, tell("inst", [("k", "set"), ("id", i.id.clone())]))
+    let _ = play_button(s, mut v, r - 144.0, 0.0, 57.0, c, "  Играть  ")
+
+    let d = gp(v, 5.0, 0.0)
+    tabs(mut v, t, "tabs", lx, 155.0 + d, ["Контент  ${s.mods.len()}", "Скриншоты", "Журнал"], s.tab) { i => Msg.Tab(i) }
+    fill(mut v, "line", lx, 191.0 + d, r - lx, 1.0, t.border, 0.0)
+    let k = pulse(mut v, "sub", s.sub_n, ui.motion.GLIDE)
+    let end: f32 = 0.0
+    veil(mut v, "tab${s.tab}", 0.0, 0.0, 1.0 - k) { mut v => end = if s.tab == 0 { content(s, mut v, r, d + 8.0 * k) } else if s.tab == 1 { shots(s, mut v, r, d + 8.0 * k) } else { journal(s, mut v, r, d + 8.0 * k) } }
+    end
+}
+
+priv fn mod_cmd(k: str, of: Vec<(str, str)>, v: str) -> Msg {
+    let a: Vec<(str, str)> = [("k", k.clone())]
+    for x in of { a.push((x.0.clone(), x.1.clone())) }
+    .Do { line: cmd_with("mod", a, [("v", v.clone())]) }
+}
+
+priv fn content(s: State, mut v: ui.View<Msg>, r: f32, d: f32) -> f32 {
+    let t = pal(s, v)
+    let lx = v.look.edge
+    let names: Vec<str> = ["Всё", "Моды", "Ресурспаки", "Шейдеры", "Датапаки"]
+    let fresh: u64 = 0
+    for m in s.mods { if m.fresh { fresh += 1 } }
+    // в узком окне поиск сжимается, чтобы кнопки справа не налезали на фильтр
+    let need = seg_w(mut v, names) + button_w(mut v, "Добавить", .Some(.Plus), 34.0) + 60.0
+    if fresh > 0 { need += button_w(mut v, "Обновить всё  $fresh", .Some(.Download), 34.0) + 8.0 }
+    let fw = std.num.clamp<f32>(r - lx - need, 90.0, 250.0)
+    search(mut v, t, "find", lx, 211.0 + d, fw, "Поиск по модам", s.mod_find) { move q => Msg.ModFind { text: move q } }
+    let _ = segmented(mut v, t, "kind", lx + fw + 8.0, 212.0 + d, names, s.kind, 9999.0) { i => Msg.Kind(i) }
+    let x = r - button_r(mut v, t, "add", r, 211.0 + d, 34.0, "Добавить", .Some(.Plus), .Primary, .Go(6)) - 8.0
+    if fresh > 0 { x -= button_r(mut v, t, "upd", x, 211.0 + d, 34.0, "Обновить всё  $fresh", .Some(.Download), .Secondary, tell("inst", [("k", "updates"), ("id", s.cur.clone())])) + 8.0 }
+    icon_button(mut v, t, "ref", x - 17.0, 228.0 + d, 34.0, .Refresh, true, tell("inst", [("k", "reload"), ("id", s.cur.clone())]))
+
+    let q = s.mod_find.lower()
+    let list: Vec<u64> = []
+    for i in 0..s.mods.len() {
+        if (s.kind == 0 || s.mods[i].kind + 1 == s.kind) && (q == "" || s.mods[i].name.lower().contains(q) || s.mods[i].file.lower().contains(q)) { list.push(i) }
+    }
+    if list.len() == 0 {
+        let m = if s.mods_of == "" { "Читаю список модов…" } else if s.mods.len() == 0 { "Здесь пока пусто" } else { "Ничего не найдено" }
+        let mw = width(mut v, m, 15.0, SEMI)
+        mid(mut v, "none", (r + lx - mw) / 2.0, 300.0 + d, m, t.dim, 15.0, SEMI)
+        return 400.0
+    }
+    let iw = r - lx - 14.0
+    let il = lx + 7.0
+    let vx = il + iw * 0.52
+    let h = list.len().to_f32() * 54.0 + 46.0
+    box(mut v, "tbl", lx, 265.0 + d, r - lx, h, ui.Style { bg: col(t.panel), border: col(t.border), border_w: 1.0, radius: 12.0 })
+    mid(mut v, "h1", il + 14.0, 288.5 + d, "Название", t.faint, 12.0, SEMI)
+    mid(mut v, "h2", vx, 288.5 + d, "Версия", t.faint, 12.0, SEMI)
+    let ew = width(mut v, "Вкл.", 12.0, SEMI)
+    mid(mut v, "h3", il + iw - 70.0 - ew, 288.5 + d, "Вкл.", t.faint, 12.0, SEMI)
+    let nst = v.style(ink(t.text, 14.0, SEMI))
+    let off = v.style(ink(t.faint, 14.0, SEMI))
+    let ast = v.style(ink(t.dim, 12.5, REGULAR))
+    let vst = v.style(ink(t.dim, 12.5, MONO))
+    at(mut v, "rows", il, 304.0 + d) { mut v =>
+        v.col("c", ui.Box { w: .Fixed(iw) }) { mut v =>
+            for i in list {
+                v.stack_ix(i, ui.Box { w: .Fixed(iw), h: .Fixed(54.0) }) { mut v =>
+                    let over = v.hover_within(v.scope_id())
+                    let o = ease(mut v, "o", over, HOV)
+                    let of: Vec<(str, str)> = [("id", s.mods_of.clone()), ("f", s.mods[i].file.clone())]
+                    let menu_msg = Msg.Pop { line: cmd("menu", [("m", "mod"), ("id", s.mods_of.clone()), ("f", s.mods[i].file.clone())]), x: 0.0, y: 0.0 }
+                    let _ = hit_with(mut v, "bg", 0.0, 0.0, iw, 54.0, ui.Style { bg: tint(t.raised, o), radius: 8.0 }, mod_cmd("info", of, "null")) { mut v => mouse(mut v, .Nothing, menu_msg) }
+                    pic(s, mut v, "i", if s.mods[i].icon != "" { "m34/${s.mods[i].icon}" } else { "p34/${s.mods[i].name}" }, 12.0, 10.0, 34.0, 34.0, 8.0)
+                    let nm = fit(mut v, s.mods[i].name, 14.0, SEMI, iw * 0.52 - 70.0)
+                    at(mut v, "n", 58.0, ty(v, 9.5, 14.0, SEMI)) { mut v => v.text("t", nm, if s.mods[i].enabled { nst } else { off }) }
+                    if s.mods[i].author != "" { at(mut v, "a", 58.0, ty(v, 29.0, 12.5, REGULAR)) { mut v => v.text("t", "от ${s.mods[i].author}", ast) } }
+                    let vv = fit(mut v, s.mods[i].version, 12.5, MONO, iw * 0.30)
+                    at(mut v, "v", iw * 0.52, 18.5) { mut v => v.text("t", vv, vst) }
+                    if s.mods[i].fresh {
+                        let vw = width(mut v, vv, 12.5, MONO)
+                        let uw = width(mut v, "↑ обновить", 12.0, MEDIUM) + 14.0
+                        let _ = hit(mut v, "ub", iw * 0.52 + vw + 10.0, 16.0, uw, 22.0, ui.Style { bg: col(mix(t.panel, t.accent, 0.14)), hover_bg: col(mix(t.panel, t.accent, 0.28)), radius: 6.0 }, mod_cmd("up", of, "null"))
+                        mid(mut v, "ut", iw * 0.52 + vw + 17.0, 27.0, "↑ обновить", t.accent, 12.0, MEDIUM)
+                    }
+                    toggle(mut v, t, "on", iw - 108.0, 27.0, s.mods[i].enabled, mod_cmd("on", of, if s.mods[i].enabled { "false" } else { "true" }))
+                    menu_button(mut v, t, "m", iw - 30.0, 27.0, 28.0, .More, menu_msg)
+                }
+            }
+        }
+    }
+    265.0 + d + h + 40.0
+}
+
+/// Имя файла без папки.
+priv fn file_name(p: str) -> str { let i = p.len(); while i > 0 && p.byte(i - 1) != 47u8 { i -= 1 }; p[i..p.len()].clone() }
+
+priv fn shots(s: State, mut v: ui.View<Msg>, r: f32, d: f32) -> f32 {
+    let t = pal(s, v)
+    let lx = v.look.edge
+    if s.shots.len() == 0 {
+        let m = if s.shots_of == "" { "Ищу скриншоты…" } else { "Скриншотов пока нет — в игре нажмите F2" }
+        let mw = width(mut v, m, 15.0, SEMI)
+        mid(mut v, "none", (r + lx - mw) / 2.0, 250.0 + d, m, t.dim, 15.0, SEMI)
+        return 400.0
+    }
+    let gap: f32 = 10.0
+    let cols = std.num.max(std.f32.floor((r - lx + gap) / (260.0 + gap)).to_u64(), 1u64)
+    let cw = (r - lx - gap * (cols - 1).to_f32()) / cols.to_f32()
+    let ch = cw * 9.0 / 16.0
+    let cap = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.45)), radii: .Some(ui.CornerRadii { br: rr(v, 10.0, 999.0, 99.0), bl: rr(v, 10.0, 999.0, 99.0) }) })
+    for i in 0..s.shots.len() {
+        let x = lx + (i % cols).to_f32() * (cw + gap)
+        let y = 211.0 + d + (i / cols).to_f32() * (ch + gap)
+        let hovered = v.hover_within(v.id_at("shot", i))
+        let o = ease(mut v, "shot~${i}", hovered, HOV)
+        let grow = v.style(ui.Style { scale: 1.0 + 0.02 * o })
+        v.col_at("shot", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(cw), h: .Fixed(ch), style: grow }) { mut v =>
+                v.on_click(tell("url", [("u", s.shots[i].clone())]))
+                fill(mut v, "bg", 0.0, 0.0, cw, ch, t.raised, 10.0)
+                pic(s, mut v, "p", "shot/${s.shots[i]}", 0.0, 0.0, cw, ch, 10.0)
+                at(mut v, "cap", 0.0, ch - 26.0) { mut v => v.rect("r", ui.Box { w: .Fixed(cw), h: .Fixed(26.0), style: cap }) }
+                mid(mut v, "n", 10.0, ch - 13.0, file_name(s.shots[i]).replace(".png", ""), 0xffffff, 11.5, MEDIUM)
+            }
+        }
+    }
+    let rows = (s.shots.len() + cols - 1) / cols
+    211.0 + d + rows.to_f32() * (ch + gap) + 40.0
+}
+
+priv fn journal(s: State, mut v: ui.View<Msg>, r: f32, d: f32) -> f32 {
+    let t = pal(s, v)
+    let lx = v.look.edge
+    mid(mut v, "f", lx, 228.0 + d, "logs/latest.log", t.dim, 12.5, MONO)
+    let x = r - button_r(mut v, t, "copy", r, 211.0 + d, 34.0, "Копировать", .Some(.Copy), .Secondary, .Copy) - 8.0
+    let _ = button_r(mut v, t, "ref", x, 211.0 + d, 34.0, "Обновить", .Some(.Refresh), .Secondary, tell("inst", [("k", "log"), ("id", s.cur.clone())]))
+    let n = std.num.max(s.log.len(), 1u64)
+    let h = n.to_f32() * 16.0 + 32.0
+    box(mut v, "bg", lx, 257.0 + d, r - lx, h, ui.Style { bg: col(t.input), border: col(t.border), border_w: 1.0, radius: 12.0 })
+    if s.log.len() == 0 { mid(mut v, "none", lx + 16.0, 281.0 + d, if s.log_of != s.cur { "Читаю журнал…" } else { "Журнал пуст — сборка ещё не запускалась" }, t.dim, 13.0, REGULAR) }
+    let bad = v.style(ink(lighten(t.danger, 0.45), 12.0, MONO))
+    let warn = v.style(ink(lighten(t.yellow, 0.35), 12.0, MONO))
+    let ok = v.style(ink(mix(t.input, t.text, 0.82), 12.0, MONO))
+    at(mut v, "rows", lx + 16.0, 273.0 + d) { mut v =>
+        v.col("c", ui.Box { w: .Fixed(r - lx - 32.0) }) { mut v =>
+            for i in 0..s.log.len() {
+                let st = if s.log[i].contains("/ERROR]") || s.log[i].contains("Exception") { bad } else if s.log[i].contains("/WARN]") { warn } else { ok }
+                let cut = fit(mut v, s.log[i].replace("\t", "    "), 12.0, MONO, r - lx - 32.0)
+                v.row_ix(i, ui.Box { h: .Fixed(16.0) }) { mut v => v.text("t", cut, st) }
+            }
+        }
+    }
+    257.0 + d + h + 40.0
+}
+
+priv const ORDER_NAMES: [str; 5] = ["По релевантности", "По загрузкам", "По подпискам", "Недавно обновлённые", "Новые"]
+
+priv fn target_name(s: State) -> str {
+    let i = at_id(s, s.target)
+    if i >= s.list.len() { return "Выберите сборку" }
+    "${s.list[i].name} · ${trolllauncher_blood.core.loader_name(s.list[i].loader)} ${s.list[i].game}"
+}
+priv fn find(k: str, v: str) -> Msg { .Do { line: cmd_with("find", [], [(k.clone(), v.clone())]) } }
+
+pub fn browse(s: State, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let t = pal(s, v)
+    let lx = v.look.edge
+    let r = w - lx
+    let title = if s.b_src == 1 { "Обзор CurseForge" } else { "Обзор Modrinth" }
+    heading(mut v, t, title, "")
+    let d1 = gp(v, 4.0, 26.0)
+    let d2 = gp(v, 5.0, 26.0)
+    let d3 = gp(v, 6.0, 40.0)
+    let _ = segmented(mut v, t, "src", lx + 20.0 + width(mut v, title, 26.0, BOLD), 27.0, ["Modrinth", "CurseForge"], s.b_src, 9999.0) { i => find("src", "$i") }
+    combo(mut v, t, "target", r - 260.0, 28.0, 260.0, target_name(s))
+    let lw = width(mut v, "Ставить в", 13.0, REGULAR)
+    mid(mut v, "to", r - 267.0 - lw, 43.0, "Ставить в", t.dim, 13.0, REGULAR)
+    tabs(mut v, t, "tabs", lx, 77.0 + d1, ["Моды", "Сборки", "Ресурспаки", "Шейдеры", "Датапаки"], s.b_kind) { i => find("kind", "$i") }
+    fill(mut v, "line", lx, 113.0 + d1, r - lx, 1.0, t.border, 0.0)
+    // без ключа CurseForge вместо списка — где его взять и поле для него
+    if size_of(s.cf) > 0 {
+        at(mut v, "cf", lx, 135.0 + d1) { mut v => sheet(s, mut v, "cf", s.cf, std.f32.min(r - lx, 640.0), 10.0) }
+        return 640.0 + d1
+    }
+    let cw = r - lx - 250.0
+    search(mut v, t, "find", lx, 135.0 + d1, cw - 470.0, if s.b_src == 1 { "Искать на CurseForge" } else { "Искать на Modrinth" }, s.b_find) { move q => Msg.BFind { text: move q } }
+    combo(mut v, t, "order", lx + cw - 462.0, 137.0 + d1, 196.0, ORDER_NAMES[s.b_sort])
+    toggle(mut v, t, "match", lx + cw - 250.0, 152.0 + d1, s.b_match, find("match", if s.b_match { "false" } else { "true" }))
+    mid(mut v, "ml", lx + cw - 204.0, 152.0 + d1, "Только подходящие к сборке", t.dim, 13.0, REGULAR)
+    let found = if s.find_error != "" { "Ошибка поиска: ${s.find_error}" } else if s.b_wait { "Ищу…" } else { "Найдено ${trolllauncher_blood.core.short_num(s.total)}" }
+    mid(mut v, "n", lx, 198.5 + d2, found, if s.find_error != "" { lighten(t.danger, 0.3) } else { t.faint }, 13.0, REGULAR)
+    let bottom: f32 = 225.0 + d3
+    // пока идёт новый поиск, старые строки бледнеют
+    let wait = ease(mut v, "wait", s.b_wait, ui.motion.SETTLE)
+    let shown = v.style(ui.Style { opacity: 1.0 - 0.55 * wait })
+    for i in 0..s.hits.len() {
+        let y = 225.0 + d3 + i.to_f32() * 126.0
+        v.col_at("hit", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: lx, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(cw), h: .Fixed(116.0), style: shown }) { mut v => hit_row(s, mut v, i, cw) }
+        }
+        bottom = y + 116.0
+    }
+    if s.hits.len() < s.total && s.hits.len() > 0 {
+        let label = if s.b_wait { "Загрузка…" } else { "Показать ещё" }
+        let bw = button_w(mut v, label, .None, 36.0)
+        let _ = button(mut v, t, "next", lx + (cw - bw) / 2.0, bottom + 10.0, 36.0, label, .None, .Secondary, find("more", "true"))
+        bottom += 46.0
+    }
+    // фильтры
+    let cats = s.cats
+    let fx = r - 222.0
+    let groups: f32 = 0.0
+    for i in 1..cats.len() { if cats[i].2 != cats[i - 1].2 { groups += 22.0 } }
+    let fh = 82.0 + groups + cats.len().to_f32() * 28.0 + 18.0
+    box(mut v, "fb", fx, 135.0 + d1, 230.0, fh, ui.Style { bg: col(t.panel), border: col(t.border), border_w: 1.0, radius: 12.0 })
+    mid(mut v, "f1", fx + 19.0, 169.0 + d1, "Фильтры", t.text, 15.0, SEMI)
+    if s.b_on.len() > 0 {
+        let rw = width(mut v, "Сбросить", 12.5, MEDIUM)
+        mid(mut v, "fr", fx + 211.0 - rw, 169.0 + d1, "Сбросить", t.accent, 12.5, MEDIUM)
+        let _ = hit(mut v, "frh", fx + 205.0 - rw, 157.0 + d1, rw + 12.0, 24.0, ui.Style {}, find("reset", "true"))
+    }
+    // у CurseForge и Modrinth бывает несколько групп: заголовок ставится перед каждой
+    let y = 217.0 + d1
+    for i in 0..cats.len() {
+        if i == 0 || cats[i].2 != cats[i - 1].2 {
+            if i > 0 { y += 12.0 }
+            mid(mut v, "g$i", fx + 19.0, y - 10.0, if cats[i].2 == "" { "КАТЕГОРИИ" } else { cats[i].2.upper() }, t.faint, 11.0, SEMI)
+            if i > 0 { y += 10.0 }
+        }
+        let sel = s.b_on.contains(cats[i].0)
+        let c = ease(mut v, "cat~${s.b_src}.${s.b_kind}.$i", sel, HOV)
+        let over = v.hover_within(v.id_at("cat", i))
+        let o = ease(mut v, "cath$i", over, HOV)
+        let bx = v.style(ui.Style { bg: col(mix(mix(t.raised, t.hover, o), t.accent, c)), border: col(mix(t.border, t.accent, c)), border_w: 1.0, radius: rr(v, 5.0, 18.0, 18.0) })
+        let tx = v.style(ink(mix(t.dim, t.text, std.f32.max(c, o)), 13.5, REGULAR))
+        let name = fit(mut v, cats[i].1, 13.5, REGULAR, 160.0)
+        v.col_at("cat", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: fx + 19.0, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("c", ui.Box { w: .Fixed(190.0), h: .Fixed(26.0), gap: 10.0, align: .Center }) { mut v =>
+                v.on_click(find("cat", quoted(cats[i].0)))
+                v.stack("b", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: bx }) { mut v => if c > 0.02 { veil(mut v, "k", 2.0, 2.0, c) { mut v => icon(mut v, "i", .Check, 14.0, on_color(t.accent)) } } }
+                v.text("t", name, tx)
+            }
+        }
+        y += 28.0
+    }
+    std.f32.max(bottom, 135.0 + d1 + fh) + 40.0
+}
+
+priv fn hit_row(s: State, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let t = pal(s, v)
+    let h = s.hits[i]
+    let _ = hit(mut v, "bg", 0.0, 0.0, w, 116.0, ui.Style { bg: col(t.panel), hover_bg: col(t.raised), border: col(t.border), hover_border: col(t.hover), border_w: 1.0, radius: 12.0 }, tell("hit", [("k", "open"), ("id", h.id.clone())]))
+    pic(s, mut v, "i", if h.icon != "" { "m80/${h.icon}" } else { "" }, 16.0, 18.0, 80.0, 80.0, 14.0)
+    let tw = w - 170.0 - 112.0
+    let name = fit(mut v, h.title, 17.0, BOLD, tw * 0.7)
+    top(mut v, "n", 112.0, 16.0, name, t.text, 17.0, BOLD)
+    let nw = width(mut v, name, 17.0, BOLD)
+    mid(mut v, "a", 120.0 + nw, 28.1, "от ${h.author}", t.dim, 13.0, REGULAR)
+    let about = wrap(mut v, h.about, 13.5, REGULAR, tw, 2)
+    lines(mut v, "d", 112.0, 42.0, about, t.dim, 13.5, REGULAR)
+    let x: f32 = 112.0
+    let n: u64 = 0
+    for tag in h.tags {
+        let gw = width(mut v, tag, 11.5, MEDIUM) + 14.0
+        if n == 5 || x + gw > w - 170.0 { break }
+        fill(mut v, "tb${n}", x, 86.0, gw, 20.0, t.hover, 5.0)
+        mid(mut v, "tt${n}", x + 7.0, 95.3, tag, t.dim, 11.5, MEDIUM)
+        x += gw + 6.0
+        n += 1
+    }
+    let sx = w - 160.0
+    icon_at(mut v, "s1", .Download, sx + 7.0, 22.0, 13.0, t.faint)
+    mid(mut v, "t1", sx + 20.0, 22.0, trolllauncher_blood.core.short_num(h.down), t.text, 13.0, SEMI)
+    icon_at(mut v, "s2", .Heart, sx + 7.0, 41.0, 13.0, t.faint)
+    mid(mut v, "t2", sx + 20.0, 41.0, trolllauncher_blood.core.short_num(h.follow), t.dim, 12.5, REGULAR)
+    icon_at(mut v, "s3", .Clock, sx + 7.0, 60.0, 13.0, t.faint)
+    mid(mut v, "t3", sx + 20.0, 60.0, h.updated, t.dim, 12.5, REGULAR)
+    let have = h.st == 2
+    let label = if have { "Установлен" } else if h.st == 1 { "Ставлю…" } else { "Установить" }
+    let lw = width(mut v, label, 13.0, SEMI)
+    let fg = if have { t.green } else { on_color(t.accent) }
+    let _ = hit(mut v, "ib", sx, 72.0, 144.0, 30.0, ui.Style { bg: col(if have { mix(t.panel, t.green, 0.14) } else { t.accent }), hover_bg: col(if have { mix(t.panel, t.green, 0.14) } else { lighten(t.accent, 0.14) }), radius: 8.0 }, if h.st > 0 { .Nothing } else { tell("hit", [("k", "install"), ("id", h.id.clone())]) })
+    let cx = sx + 72.0 - (lw + 22.0) / 2.0
+    icon_at(mut v, "ii", if have { .Check } else { .Download }, cx + 7.0, 87.0, 15.0, fg)
+    mid(mut v, "il", cx + 22.0, 87.0, label, fg, 13.0, SEMI)
+}
+
+priv fn skin_cmd(what: str, id: str) -> Msg { tell("skin", [("k", what.clone()), ("id", id.clone())]) }
+
+pub fn skins(s: State, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let t = pal(s, v)
+    let lx = v.look.edge
+    let r = w - lx
+    heading(mut v, t, "Скины", if s.nick != "" { "Аккаунт ${s.nick} · ${s.nick_kind}" } else { "Войдите в аккаунт, чтобы надевать скины" })
+    let d1 = gp(v, 2.0, 40.0)
+    let d2 = gp(v, 6.0, 60.0)
+    let d3 = gp(v, 8.0, 60.0)
+    let d4 = gp(v, 10.0, 60.0)
+    let px = lx + 19.0
+    box(mut v, "card", lx, 105.0 + d1, 322.0, if s.skins.len() > 0 { 590.0 + d4 - d1 } else { 418.0 }, ui.Style { bg: col(t.panel), border: col(t.border), border_w: 1.0, radius: 12.0 })
+    fill(mut v, "pv", px, 124.0 + d1, 284.0, 380.0, t.input, 10.0)
+    if img(s, "big") is .Some(id) { at(mut v, "big", px + 18.0, 142.0 + d1) { mut v => v.image("p", ui.Size { w: 248.0, h: 344.0 }, id) } }
+    let grab = v.style(ui.Style {})
+    at(mut v, "grab", px, 124.0 + d1) { mut v =>
+        v.stack("g", ui.Box { w: .Fixed(284.0), h: .Fixed(380.0), style: grab }) { mut v => v.on_drag { ev => .Some(Msg.Turn { dx: ev.dx, end: ev.kind is .End | .Cancel }) } }
+    }
+    if s.skin < s.skins.len() {
+        let k = s.skins[s.skin]
+        let name = fit(mut v, k.name, 19.0, BOLD, 200.0)
+        mid(mut v, "n", px, 529.0 + (d1 + d2) / 2.0, name, t.text, 19.0, BOLD)
+        let worn = k.id == s.worn
+        if worn { let nw = width(mut v, name, 19.0, BOLD); let _ = chip(mut v, "worn", px + 8.0 + nw, 518.0 + (d1 + d2) / 2.0, "Надет", mix(t.panel, t.green, 0.15), t.green) }
+        let sw = segmented(mut v, t, "model", px, 554.0 + d2, ["Classic", "Slim"], if k.slim { 1 } else { 0 }, 9999.0) { i => Msg.Do { line: cmd_with("skin", [("k", "slim"), ("id", k.id.clone())], [("v", if i == 1 { "true" } else { "false" })]) } }
+        toggle(mut v, t, "walk", px + 14.0 + sw, 570.0 + d2, s.walk, .Walk)
+        mid(mut v, "wl", px + 60.0 + sw, 570.0 + d2, "Ходьба", t.dim, 13.0, REGULAR)
+        let bw = if worn { button(mut v, t, "wear", px, 596.0 + d3, 36.0, "Сейчас надет", .Some(.Check), .Secondary, .Nothing) }
+            else { button(mut v, t, "wear", px, 596.0 + d3, 36.0, "Надеть", .Some(.Skins), .Primary, skin_cmd("wear", k.id)) }
+        let _ = button(mut v, t, "star", px + 8.0 + bw, 596.0 + d3, 36.0, "", .Some(.Star), if k.fav { .Primary } else { .Secondary }, skin_cmd("fav", k.id))
+        let ew = button(mut v, t, "edit", px, 640.0 + d4, 36.0, "Редактировать", .None, .Secondary, skin_cmd("edit", k.id))
+        fill(mut v, "moreb", px + 8.0 + ew, 640.0 + d4, 36.0, 36.0, t.raised, 9.0)
+        menu_button(mut v, t, "more", px + 26.0 + ew, 658.0 + d4, 36.0, .More, pop("skin-more", k.id))
+    }
+    // в узком окне превью стоит над сеткой, а не рядом
+    let narrow = r - lx < 860.0
+    let gx: f32 = if narrow { lx } else { lx + 352.0 }
+    let dy: f32 = d1 + if narrow { 606.0 + d4 - d1 } else { 0.0 }
+    let gd = gp(v, 2.0, 0.0)
+    let favs: u64 = 0
+    for k in s.skins { if k.fav { favs += 1 } }
+    tabs(mut v, t, "tabs", gx, 105.0 + dy, ["Все  ${s.skins.len()}", "Избранное  $favs"], s.skin_tab) { i => Msg.SkinTab(i) }
+    // не хватает места до вкладок — кнопки слева направо остаются без подписей
+    let names: Vec<str> = ["Из sfatm", "По нику", "Нарисовать", "PNG-файл"]
+    let icons: [Ic; 4] = [.Download, .User, .Image, .Plus]
+    let room = r - gx - width(mut v, "Все  ${s.skins.len()}Избранное  $favs", 14.0, SEMI) - 60.0
+    let need: f32 = 0.0
+    for i in 0..4u64 { need += button_w(mut v, names[i], .Some(icons[i].clone()), 34.0) + 8.0 }
+    for i in 0..4u64 { if need > room { need -= button_w(mut v, names[i], .Some(icons[i].clone()), 34.0) - 34.0; names[i] = "" } }
+    let x = r
+    for k in 0..4u64 {
+        let i = 3 - k
+        x -= button_r(mut v, t, "sb$i", x, 106.0 + dy, 34.0, names[i], .Some(icons[i].clone()), if i == 3 { .Primary } else { .Secondary }, tell("skin", [("k", ["sfatm", "nick", "edit", "png"][i].clone())])) + 8.0
+    }
+    let gap: f32 = 12.0
+    let cols = std.num.max(std.f32.floor((r - gx + gap) / (150.0 + gap)).to_u64(), 1u64)
+    let cw = (r - gx - gap * (cols - 1).to_f32()) / cols.to_f32()
+    let n: u64 = 0
+    for i in 0..s.skins.len() {
+        if s.skin_tab == 1 && !s.skins[i].fav { continue }
+        let x = gx + (n % cols).to_f32() * (cw + gap)
+        let y = 161.0 + dy + gd + (n / cols).to_f32() * 226.0
+        let on = ease(mut v, "on${i}", i == s.skin, ui.motion.SNAP)
+        let k = hov(mut v, "s${i}")
+        box(mut v, "sb${i}", x, y, cw, 214.0, ui.Style { bg: col(mix(t.panel, t.raised, k)), border: col(mix(t.border, t.accent, on)), border_w: 1.0 + on, radius: 12.0 })
+        if img(s, "s/${s.skins[i].id}") is .Some(id) { at(mut v, "p${i}", x + (cw - 134.0) / 2.0, y + 10.0) { mut v => v.image("p", ui.Size { w: 134.0, h: 166.0 }, id) } }
+        let nm = fit(mut v, s.skins[i].name, 13.5, SEMI, cw - 40.0)
+        top(mut v, "n${i}", x + 12.0, y + 183.2, nm, t.text, 13.5, SEMI)
+        if s.skins[i].fav { icon_at(mut v, "f${i}", .Star, x + cw - 18.0, y + 18.0, 16.0, t.accent) }
+        if s.skins[i].id == s.worn { fill(mut v, "w${i}", x + cw - 20.0, y + 189.0, 8.0, 8.0, t.green, 4.0) }
+        // под мышью фигурка поворачивается: кадры рисует `run`. Зона лежит сверху: события мыши получает верхний узел
+        let here = s.over == i
+        let _ = hit_with(mut v, "s${i}", x, y, cw, 214.0, ui.Style {}, tell("skin", [("k", "sel"), ("id", s.skins[i].id.clone())])) { mut v =>
+            let menu_msg = pop("skin", s.skins[i].id)
+            v.on_input { move ev => match ev.kind { .Down { button, .. } => if button == ui.Button.Right { .Send(placed(menu_msg, ev, false)) } else { .Pass }, .Move => if here { .Pass } else { .Send(Msg.SkinOver(i)) }, .Leave => if here { .Send(Msg.SkinOver(9999)) } else { .Pass }, _ => .Pass } }
+        }
+        n += 1
+    }
+    if n == 0 {
+        top(mut v, "e1", gx, 201.0 + dy, "Скинов пока нет", t.dim, 15.0, SEMI)
+        top(mut v, "e2", gx, 227.0 + dy, "Добавьте PNG 64×64 или возьмите скин по нику игрока", t.faint, 13.0, REGULAR)
+    }
+    std.f32.max(695.0, 161.0 + dy + gd + ((n + cols - 1) / cols).to_f32() * 226.0) + 40.0
+}

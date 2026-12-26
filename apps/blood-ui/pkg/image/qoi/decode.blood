@@ -1,0 +1,632 @@
+/// Mode sampling and specialized SIMD/scalar QOI block decoding kernels.
+namespace image
+
+/// Peeks up to 64 upcoming opcodes (no pixel decoding) to pick the best block kernel.
+pub fn qoi_sample_mode(data: [u8], p_in: u64, chunks_end: u64, eager_only: bool, force_alpha: u32) -> u32 {
+    let sp = p_in
+    let i: u32 = 0
+    let rgb: u32 = 0
+    let rgba: u32 = 0
+    let luma: u32 = 0
+    let idx: u32 = 0
+    let nonrun: u32 = 0
+    while i < 64 && sp < chunks_end {
+        let op = data[sp].to_u64()
+        if op == 0xfe { rgb += 1; nonrun += 1; sp += 4 }
+        else if op == 0xff { rgba += 1; nonrun += 1; sp += 5 }
+        else if op >= 128 && op < 192 { luma += 1; nonrun += 1; sp += 2 }
+        else if op < 64 { idx += 1; nonrun += 1; sp += 1 }
+        else if op < 128 { nonrun += 1; sp += 1 }
+        else { sp += 1 }
+        i += 1
+    }
+    if nonrun < 32 { return QOI_MODE_DELTA }
+    if !eager_only && idx <= 4 {
+        if rgb * 25 >= nonrun * 24 && idx <= 1 { return QOI_MODE_RGB_PURE }
+        if force_alpha == 0 && rgba * 25 >= nonrun * 24 && idx <= 1 { return QOI_MODE_RGBA_PURE }
+        if rgb * 20 >= nonrun * 11 && idx <= 3 { return QOI_MODE_RGB_SPEC }
+        if luma * 5 >= nonrun * 3 && rgba == 0 { return QOI_MODE_LUMA_SPEC }
+    }
+    if force_alpha == 0 && idx <= 3 && (rgb + rgba) * 6 >= nonrun { QOI_MODE_MIXED }
+    else { QOI_MODE_DELTA }
+}
+
+/// Branchless single-pixel update for `DIFF`, `LUMA`, `RGB`, and (when `force_alpha == 0` or
+/// `op != 0xff`) `RGBA`, folding an optional zero-alpha `extra_delta` in the same step.
+/// Uses a `cmov` for `step` instead of a table load on the input-pointer critical path.
+@inline
+@overflow(wrap)
+priv fn qoi_apply_dlrr(px: u64, extra_delta: u64, w: u64, op: u64) -> (u64, u64) {
+    let extra = op >> 7
+    let pair = (w >> 8) & (0u64 - extra) & 255
+    let diff = QOI_DELTAS[op] + (pair >> 4) + ((pair & 15) << 16)
+    let raw = (w >> 8) & 0xffff_ffff
+    let mk = QOI_KEEP[op]
+    let lit = (raw | (raw << 24)) & (QOI_LANE_MASK ^ mk)
+    let dm = 0u64 - (mk & 1)
+    let step = if op >= 0xfe { 4 + (op & 1) } else { 1 + extra }
+    let npx = ((px & mk) + (((extra_delta + diff) & dm) | lit)) & QOI_LANE_MASK
+    (npx, step)
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_apply_delta(px: u64, op: u64, next_byte: u64) -> (u64, u64) {
+    let extra = op >> 7
+    let pair = next_byte & (0u64 - extra)
+    let npx = (px + QOI_DELTAS[op] + (pair >> 4) + ((pair & 15) << 16)) & QOI_LANE_MASK
+    (npx, extra)
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_luma4_prefix(
+    v: simd<u8, 16>,
+    sh_b: simd<u8, 16>,
+    sh_c: simd<u8, 16>,
+    sh_s4: simd<u8, 16>,
+    sh_s8: simd<u8, 16>,
+    bias: simd<u8, 16>,
+) -> simd<u8, 16> {
+    let bv = qoi_u8x16_to_u32x4(std.simd.u8x16.swizzle(v, sh_b)) & std.simd.u32x4.splat(0x003f_3f3f)
+    let cv = qoi_u8x16_to_u32x4(std.simd.u8x16.swizzle(v, sh_c))
+    let cr = (cv >> std.simd.u32x4.splat(4)) & std.simd.u32x4.splat(0x0000_000f)
+    let cb = cv & std.simd.u32x4.splat(0x000f_0000)
+    let d0 = qoi_u32x4_to_u8x16(bv + (cr | cb)) + bias
+    let d1 = d0 + std.simd.u8x16.swizzle(d0, sh_s4)
+    d1 + std.simd.u8x16.swizzle(d1, sh_s8)
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_add_u8x16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a + b
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_add_lanes(px: u64, dl: u64) -> u64 {
+    (px + dl) & QOI_LANE_MASK
+}
+
+/// Handles `INDEX`, `RUN`, or a 3-channel `0xff` RGBA literal inside a lazy block.
+/// Returns `QOI_RET_EAGER` when a 3-channel `0xff` carries non-255 alpha so `index` keeps
+/// the unforced alpha while `dst` stores forced 255 alpha.
+priv fn qoi_lazy_special(
+    data: [u8],
+    chunks_end: u64,
+    mut dst: [u8],
+    total: u64,
+    at_in: u64,
+    p_in: u64,
+    px_in: u64,
+    op: u64,
+    force_alpha: u32,
+    synced_in: u64,
+    mut index: [u32; 128],
+) -> (u32, u64, u64, u64, u64) {
+    let at = at_in
+    let p = p_in
+    let px = px_in
+    let synced = synced_in
+    if op < 64 {
+        if synced < at {
+            qoi_sync_index(mut index, dst, synced, at)
+            synced = at
+        }
+        let raw = index[op]
+        if force_alpha != 0 && (raw >> 24) != 255 {
+            return (QOI_RET_EAGER, at, p, px, synced)
+        }
+        px = qoi_lanes(raw)
+        p += 1
+    } else if op == 0xff {
+        if chunks_end < 5 || p > chunks_end - 5 { return (QOI_RET_ERR, at, p, px, synced) }
+        let raw = std.bytes.load_u32_le(data, p + 1)
+        if force_alpha != 0 && (raw >> 24) != 255 {
+            if synced < at {
+                qoi_sync_index(mut index, dst, synced, at)
+                synced = at
+            }
+            return (QOI_RET_EAGER, at, p, px, synced)
+        }
+        px = qoi_lanes(raw)
+        p += 5
+    } else if op == 0xfe {
+        if chunks_end < 4 || p > chunks_end - 4 { return (QOI_RET_ERR, at, p, px, synced) }
+        let raw = std.bytes.load_u32_le(data, p + 1)
+        px = (qoi_lanes(raw) & QOI_RGB_LANES) | (px & QOI_ALPHA_LANE)
+        p += 4
+    } else {
+        let count = op & 63
+        if count >= total - at { return (QOI_RET_ERR, at, p, px, synced) }
+        at = qoi_fill_run_px(mut dst, at, at + count, qoi_pack(px) | force_alpha)
+        p += 1
+    }
+    std.bytes.store_u32_le_slice(mut dst, at * 4, qoi_pack(px) | force_alpha)
+    (QOI_RET_OK, at + 1, p, px, synced)
+}
+
+/// Pure 8-pixel AVX2 `RGB` (`0xfe`) kernel with lazy index maintenance.
+priv fn qoi_decode_rgb_pure(
+    data: [u8],
+    mut dst: [u8],
+    total: u64,
+    at_in: u64,
+    limit_in: u64,
+    p_in: u64,
+    px_in: u64,
+    force_alpha: u32,
+    synced_in: u64,
+    mut index: [u32; 128],
+) -> (u32, u64, u64, u64, u64) {
+    if data.len() < QOI_END_LEN { return (QOI_RET_ERR, at_in, p_in, px_in, synced_in) }
+    let chunks_end = data.len() - QOI_END_LEN
+    let safe_total = dst.len() >> 2
+    let limit = if limit_in < safe_total { limit_in } else { safe_total }
+    let sh = std.simd.u8x32.from_array([
+        1, 2, 3, 16, 5, 6, 7, 16, 9, 10, 11, 16, 13, 14, 15, 16,
+        1, 2, 3, 16, 5, 6, 7, 16, 9, 10, 11, 16, 13, 14, 15, 16,
+    ])
+    let tag_fe = std.simd.u8x32.splat(0xfe)
+    let op_cap: u64 = if force_alpha == 0 { 255 } else { 254 }
+    let at = at_in
+    let p = p_in
+    let px = px_in
+    let synced = synced_in
+    if limit >= 8 && chunks_end >= 32 {
+        let at_end = limit - 8
+        let p_end = chunks_end - 32
+        while at <= at_end && p <= p_end {
+            let alpha_lane = px & QOI_ALPHA_LANE
+            let av = std.simd.u32x8.splat((alpha_lane >> 24).to_u32() | force_alpha)
+            let ran = false
+            while at <= at_end && p <= p_end {
+                let v = std.simd.u8x32.load(data, p)
+                let bad = (~(v == tag_fe).bitmask()) & 0x1111_1111
+                if bad != 0 {
+                    let k = (std.u32.trailing_zeros(bad) >> 2).to_u64()
+                    if k > 0 {
+                        let pxs = qoi_u8x32_to_u32x8(std.simd.u8x32.swizzle(v, sh)) | av
+                        std.simd.u32x8.store(pxs, mut dst, at * 4)
+                        p += k * 4
+                        at += k
+                        ran = true
+                    }
+                    break
+                }
+                let pxs = qoi_u8x32_to_u32x8(std.simd.u8x32.swizzle(v, sh)) | av
+                std.simd.u32x8.store(pxs, mut dst, at * 4)
+                p += 32
+                at += 8
+                ran = true
+            }
+            if ran {
+                let last_raw = std.bytes.load_u32_le(data, p - 3)
+                px = (qoi_lanes(last_raw) & QOI_RGB_LANES) | alpha_lane
+            }
+            if at >= limit || p >= chunks_end { break }
+            let w = std.bytes.load_u64_le(data, p)
+            let op = w & 255
+            if op >= 64 {
+                if !qoi_is_run(op) && op <= op_cap {
+                    let (npx, step) = qoi_apply_dlrr(px, 0, w, op)
+                    px = npx
+                    p += step
+                    std.bytes.store_u32_le_slice(mut dst, at * 4, qoi_pack(px) | force_alpha)
+                    at += 1
+                    continue
+                }
+            }
+            let (st, nat, np, npx, ns) = qoi_lazy_special(data, chunks_end, mut dst, total, at, p, px, op, force_alpha, synced, mut index)
+            at = nat; p = np; px = npx; synced = ns
+            if st != QOI_RET_OK { return (st, at, p, px, synced) }
+        }
+    }
+    while at < limit && p < chunks_end {
+        let w = std.bytes.load_u64_le(data, p)
+        let op = w & 255
+        if op >= 64 {
+            if !qoi_is_run(op) && op <= op_cap {
+                let (npx, step) = qoi_apply_dlrr(px, 0, w, op)
+                px = npx
+                p += step
+                std.bytes.store_u32_le_slice(mut dst, at * 4, qoi_pack(px) | force_alpha)
+                at += 1
+                continue
+            }
+        }
+        let (st, nat, np, npx, ns) = qoi_lazy_special(data, chunks_end, mut dst, total, at, p, px, op, force_alpha, synced, mut index)
+        at = nat; p = np; px = npx; synced = ns
+        if st != QOI_RET_OK { return (st, at, p, px, synced) }
+    }
+    (QOI_RET_OK, at, p, px, synced)
+}
+
+/// Call-free branchless speculative 8-pixel AVX2 `RGB` (`0xfe`) kernel with lazy index
+/// maintenance, returning `QOI_RET_SPECIAL` on `INDEX`, `RUN`, or 3-channel `0xff` so the hot
+/// loop keeps pointers and SIMD masks in registers without call spills.
+priv fn qoi_decode_rgb_spec(
+    data: [u8],
+    mut dst: [u8],
+    at_in: u64,
+    limit_in: u64,
+    p_in: u64,
+    px_in: u64,
+    force_alpha: u32,
+) -> (u32, u64, u64, u64) {
+    let data_len = data.len()
+    let dst_len = dst.len()
+    if data_len < QOI_END_LEN || dst_len < 4 { return (QOI_RET_ERR, at_in, p_in, px_in) }
+    let chunks_end = data_len - QOI_END_LEN
+    let safe_total = dst_len >> 2
+    let limit = if limit_in < safe_total { limit_in } else { safe_total }
+    let sh = std.simd.u8x32.from_array([
+        1, 2, 3, 16, 5, 6, 7, 16, 9, 10, 11, 16, 13, 14, 15, 16,
+        1, 2, 3, 16, 5, 6, 7, 16, 9, 10, 11, 16, 13, 14, 15, 16,
+    ])
+    let tag_fe = std.simd.u8x32.splat(0xfe)
+    let op_cap: u64 = if force_alpha == 0 { 255 } else { 254 }
+    let at_b = at_in * 4
+    let p = p_in
+    let px = px_in
+    if limit >= 9 && chunks_end > 32 {
+        let at_end_b = (limit - 9) * 4
+        let p_end = chunks_end - 32
+        while at_b <= at_end_b && p < p_end {
+            let v = std.simd.u8x32.load(data, p)
+            let bad = (~(v == tag_fe).bitmask()) & 0x1111_1111
+            let k: u64 = if bad == 0 { 8 } else { (std.u32.trailing_zeros(bad) >> 2).to_u64() }
+            let alpha_lane = px & QOI_ALPHA_LANE
+            let av = std.simd.u32x8.splat((alpha_lane >> 24).to_u32() | force_alpha)
+            let rgb = qoi_u8x32_to_u32x8(std.simd.u8x32.swizzle(v, sh))
+            std.simd.u32x8.store(rgb | av, mut dst, at_b)
+            let last_off = if k > 0 { p + (k - 1) * 4 + 1 } else { p }
+            let last_rgb = qoi_lanes(std.bytes.load_u32_le(data, last_off)) & QOI_RGB_LANES
+            px = if k > 0 { last_rgb | alpha_lane } else { px }
+            p += k * 4
+            at_b += k * 4
+            let w = std.bytes.load_u64_le(data, p)
+            let op = w & 255
+            if op < 64 || qoi_is_run(op) || op > op_cap {
+                return (QOI_RET_SPECIAL, at_b >> 2, p, px)
+            }
+            if op == 0xff {
+                px = qoi_lanes((w >> 8).to_u32())
+                p += 5
+            } else if op >= 64 && op < 192 {
+                let (npx, extra) = qoi_apply_delta(px, op, (w >> 8) & 255)
+                px = npx
+                p += 1 + extra
+            } else {
+                px = (qoi_lanes((w >> 8).to_u32()) & QOI_RGB_LANES) | (px & QOI_ALPHA_LANE)
+                p += 4
+            }
+            std.bytes.store_u32_le_slice(mut dst, at_b, qoi_pack(px) | force_alpha)
+            at_b += 4
+        }
+    }
+    let at = at_b >> 2
+    while at < limit && p < chunks_end {
+        let w = std.bytes.load_u64_le(data, p)
+        let op = w & 255
+        if op < 64 || qoi_is_run(op) || op > op_cap {
+            return (QOI_RET_SPECIAL, at, p, px)
+        }
+        if op == 0xff {
+            px = qoi_lanes((w >> 8).to_u32())
+            p += 5
+        } else if op >= 64 && op < 192 {
+            let (npx, extra) = qoi_apply_delta(px, op, (w >> 8) & 255)
+            px = npx
+            p += 1 + extra
+        } else {
+            px = (qoi_lanes((w >> 8).to_u32()) & QOI_RGB_LANES) | (px & QOI_ALPHA_LANE)
+            p += 4
+        }
+        std.bytes.store_u32_le_slice(mut dst, at * 4, qoi_pack(px) | force_alpha)
+        at += 1
+    }
+    (QOI_RET_OK, at, p, px)
+}
+
+/// Pure 4-pixel SSE `RGBA` (`0xff`) kernel with lazy index maintenance (4-channel only).
+priv fn qoi_decode_rgba_pure(
+    data: [u8],
+    mut dst: [u8],
+    total: u64,
+    at_in: u64,
+    limit_in: u64,
+    p_in: u64,
+    px_in: u64,
+    synced_in: u64,
+    mut index: [u32; 128],
+) -> (u32, u64, u64, u64, u64) {
+    if data.len() < QOI_END_LEN { return (QOI_RET_ERR, at_in, p_in, px_in, synced_in) }
+    let chunks_end = data.len() - QOI_END_LEN
+    let safe_total = dst.len() >> 2
+    let limit = if limit_in < safe_total { limit_in } else { safe_total }
+    let sh = std.simd.u8x16.from_array([1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 16, 16, 16])
+    let tag_ff = std.simd.u8x16.splat(0xff)
+    let at = at_in
+    let p = p_in
+    let px = px_in
+    let synced = synced_in
+    if limit >= 4 && chunks_end >= 20 {
+        let at_end = limit - 4
+        let p_end = chunks_end - 20
+        while at <= at_end && p <= p_end {
+            let ran = false
+            let last_p3: u32 = 0
+            while at <= at_end && p <= p_end {
+                let v = std.simd.u8x16.load(data, p)
+                let bad = (~(v == tag_ff).bitmask()) & 0x8421
+                if bad != 0 {
+                    let k = ((std.u32.trailing_zeros(bad) * 13) >> 6).to_u64()
+                    if k > 0 {
+                        let lo = qoi_u8x16_to_u32x4(std.simd.u8x16.swizzle(v, sh))
+                        std.simd.u32x4.store(lo, mut dst, at * 4)
+                        last_p3 = std.bytes.load_u32_le(data, p + (k - 1) * 5 + 1)
+                        p += k * 5
+                        at += k
+                        ran = true
+                    }
+                    break
+                }
+                let p3 = std.bytes.load_u32_le(data, p + 16)
+                let lo = qoi_u8x16_to_u32x4(std.simd.u8x16.swizzle(v, sh))
+                std.simd.u32x4.store(lo | std.simd.u32x4.from_array([0, 0, 0, p3]), mut dst, at * 4)
+                last_p3 = p3
+                p += 20
+                at += 4
+                ran = true
+            }
+            if ran { px = qoi_lanes(last_p3) }
+            if at >= limit || p >= chunks_end { break }
+            let w = std.bytes.load_u64_le(data, p)
+            let op = w & 255
+            if op >= 64 {
+                if !qoi_is_run(op) {
+                    let (npx, step) = qoi_apply_dlrr(px, 0, w, op)
+                    px = npx
+                    p += step
+                    std.bytes.store_u32_le_slice(mut dst, at * 4, qoi_pack(px))
+                    at += 1
+                    continue
+                }
+            }
+            let (st, nat, np, npx, ns) = qoi_lazy_special(data, chunks_end, mut dst, total, at, p, px, op, 0, synced, mut index)
+            at = nat; p = np; px = npx; synced = ns
+            if st != QOI_RET_OK { return (st, at, p, px, synced) }
+        }
+    }
+    while at < limit && p < chunks_end {
+        let w = std.bytes.load_u64_le(data, p)
+        let op = w & 255
+        if op >= 64 {
+            if !qoi_is_run(op) {
+                let (npx, step) = qoi_apply_dlrr(px, 0, w, op)
+                px = npx
+                p += step
+                std.bytes.store_u32_le_slice(mut dst, at * 4, qoi_pack(px))
+                at += 1
+                continue
+            }
+        }
+        let (st, nat, np, npx, ns) = qoi_lazy_special(data, chunks_end, mut dst, total, at, p, px, op, 0, synced, mut index)
+        at = nat; p = np; px = npx; synced = ns
+        if st != QOI_RET_OK { return (st, at, p, px, synced) }
+    }
+    (QOI_RET_OK, at, p, px, synced)
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_apply_delta_dl(px: u64, dl: u64, op: u64, next_byte: u64) -> (u64, u64) {
+    let extra = op >> 7
+    let pair = next_byte & (0u64 - extra)
+    let diff = dl + QOI_DELTAS[op] + (pair >> 4) + ((pair & 15) << 16)
+    ((px + diff) & QOI_RGB_LANES, extra)
+}
+
+/// Call-free speculative 4-pixel SSE `LUMA` (`10xxxxxx`) kernel for opaque-alpha spans with lazy
+/// index maintenance. Branches on the trailing `DIFF`/`LUMA` vs `RGB` opcode so the CPU can
+/// speculate `p` across predictable boundaries (faster than a 20-op branchless blend), and
+/// returns `QOI_RET_SPECIAL` on `INDEX`, `RUN`, or `0xff` so the hot loop stays spill-free.
+priv fn qoi_decode_luma_spec(
+    data: [u8],
+    mut dst: [u8],
+    at_in: u64,
+    limit_in: u64,
+    p_in: u64,
+    px_in: u64,
+) -> (u32, u64, u64, u64) {
+    let data_len = data.len()
+    let dst_len = dst.len()
+    if data_len < QOI_END_LEN || dst_len < 4 { return (QOI_RET_ERR, at_in, p_in, px_in) }
+    let chunks_end = data_len - QOI_END_LEN
+    let safe_total = dst_len >> 2
+    let limit = if limit_in < safe_total { limit_in } else { safe_total }
+    let sh_b = std.simd.u8x16.from_array([0, 0, 0, 16, 2, 2, 2, 16, 4, 4, 4, 16, 6, 6, 6, 16])
+    let sh_c = std.simd.u8x16.from_array([1, 16, 1, 16, 3, 16, 3, 16, 5, 16, 5, 16, 7, 16, 7, 16])
+    let sh_s4 = std.simd.u8x16.from_array([16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    let sh_s8 = std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7])
+    let bias = qoi_u32x4_to_u8x16(std.simd.u32x4.splat(0x00d8_e0d8))
+    let at_b = at_in * 4
+    let p = p_in
+    let px = px_in & QOI_RGB_LANES
+    if limit >= 5 && data_len > 16 {
+        let at_end_b = (limit - 5) * 4
+        let p_end = data_len - 16
+        while at_b <= at_end_b && p < p_end {
+            let wl = std.bytes.load_u64_le(data, p)
+            let badl = (wl ^ 0x0080_0080_0080_0080) & 0x00c0_00c0_00c0_00c0
+            let k: u64 = if badl == 0 { 4 } else { std.u64.trailing_zeros(badl) >> 4 }
+            let v = std.simd.u8x16.load(data, p)
+            let d2 = qoi_luma4_prefix(v, sh_b, sh_c, sh_s4, sh_s8, bias)
+            let base_pk = qoi_pack(px) | 0xff00_0000
+            std.simd.u8x16.store(qoi_add_u8x16(d2, qoi_u32x4_to_u8x16(std.simd.u32x4.splat(base_pk))), mut dst, at_b)
+            let pick = std.simd.u8x16.load(QOI_LUMA_PICK, k * 4)
+            let dsum = std.simd.u32x4.lane(qoi_u8x16_to_u32x4(std.simd.u8x16.swizzle(d2, pick)), 0)
+            let p2 = p + k * 2
+            let at2 = at_b + k * 4
+            let w = std.bytes.load_u64_le(data, p2)
+            let op = w & 255
+            if op >= 64 && op < 192 {
+                let (npx, extra) = qoi_apply_delta_dl(px, qoi_lanes(dsum), op, (w >> 8) & 255)
+                px = npx
+                p = p2 + 1 + extra
+            } else if op == 0xfe {
+                px = qoi_lanes((w >> 8).to_u32()) & QOI_RGB_LANES
+                p = p2 + 4
+            } else {
+                return (QOI_RET_SPECIAL, at2 >> 2, p2, qoi_add_lanes(px, qoi_lanes(dsum)) | QOI_ALPHA_LANE)
+            }
+            std.bytes.store_u32_le_slice(mut dst, at2, qoi_pack(px) | 0xff00_0000)
+            at_b = at2 + 4
+        }
+    }
+    let at = at_b >> 2
+    while at < limit && p < chunks_end {
+        let w = std.bytes.load_u64_le(data, p)
+        let op = w & 255
+        if op >= 64 && op < 192 {
+            let (npx, extra) = qoi_apply_delta_dl(px, 0, op, (w >> 8) & 255)
+            px = npx
+            p += 1 + extra
+        } else if op == 0xfe {
+            px = qoi_lanes((w >> 8).to_u32()) & QOI_RGB_LANES
+            p += 4
+        } else {
+            return (QOI_RET_SPECIAL, at, p, px | QOI_ALPHA_LANE)
+        }
+        std.bytes.store_u32_le_slice(mut dst, at * 4, qoi_pack(px) | 0xff00_0000)
+        at += 1
+    }
+    (QOI_RET_OK, at, p, px | QOI_ALPHA_LANE)
+}
+
+/// Call-free branchless eager kernel over `DIFF`/`LUMA`/`RGB`/`RGBA` for mixed 4-channel streams
+/// (e.g. `photo_rgba`). Updates `index` inline while `px` is already in 64-bit lanes (cheaper than
+/// re-loading `dst` in `qoi_sync_index`) and returns `QOI_RET_SPECIAL` on rare `RUN` chunks so
+/// the caller fills the run without adding loop register pressure.
+priv fn qoi_decode_mixed(
+    data: [u8],
+    mut dst: [u8],
+    at_in: u64,
+    limit_in: u64,
+    p_in: u64,
+    px_in: u64,
+    mut index: [u32; 128],
+) -> (u32, u64, u64, u64) {
+    let dst_len = dst.len()
+    if data.len() < QOI_END_LEN || dst_len < 4 { return (QOI_RET_ERR, at_in, p_in, px_in) }
+    let chunks_end = data.len() - QOI_END_LEN
+    let safe_total = dst_len >> 2
+    let limit = if limit_in < safe_total { limit_in } else { safe_total }
+    if limit == 0 { return (QOI_RET_OK, at_in, p_in, px_in) }
+    let last_b = (limit - 1) * 4
+    let at_b = at_in * 4
+    let p = p_in
+    let px = px_in
+    while at_b <= last_b && p < chunks_end {
+        let w = std.bytes.load_u64_le(data, p)
+        let op = w & 255
+        if op >= 64 {
+            if qoi_is_run(op) { return (QOI_RET_SPECIAL, at_b >> 2, p, px) }
+            let (npx, step) = qoi_apply_dlrr(px, 0, w, op)
+            px = npx
+            p += step
+        } else {
+            px = qoi_lanes(index[op])
+            p += 1
+        }
+        let raw_pk = qoi_pack(px)
+        index[qoi_slot(px)] = raw_pk
+        std.bytes.store_u32_le_slice(mut dst, at_b, raw_pk)
+        at_b += 4
+    }
+    (QOI_RET_OK, at_b >> 2, p, px)
+}
+
+/// Eager scalar kernel for `INDEX`/`RUN`-heavy blocks, small tails, and 3-channel streams with
+/// non-opaque `0xff` literals. Uses branchless overlapping 32-byte SIMD stores for runs of
+/// `1..16` pixels and unrolled 8-store fills for full 62-pixel runs.
+priv fn qoi_decode_delta(
+    data: [u8],
+    mut dst: [u8],
+    total: u64,
+    at_in: u64,
+    limit_in: u64,
+    p_in: u64,
+    px_in: u64,
+    force_alpha: u32,
+    mut index: [u32; 128],
+) -> (bool, u64, u64, u64) {
+    let dst_len = dst.len()
+    if data.len() < QOI_END_LEN || dst_len < 4 { return (false, at_in, p_in, px_in) }
+    let chunks_end = data.len() - QOI_END_LEN
+    let safe_total = dst_len >> 2
+    let limit = if limit_in < safe_total { limit_in } else { safe_total }
+    if limit == 0 { return (true, at_in, p_in, px_in) }
+    // Keep pre-unpacked 64-bit lane entries locally so `INDEX` hits avoid per-pixel `qoi_lanes`
+    // unpacks on `INDEX`/`RUN`-heavy blocks (e.g. UI screenshots).
+    let idx64: [u64; 64] = [0; 64]
+    for i in 0..64u64 { idx64[i] = qoi_lanes(index[i]) }
+    let last_b = (limit - 1) * 4
+    let at_b = at_in * 4
+    let p = p_in
+    let px = px_in
+    let ok = true
+    while at_b <= last_b && p < chunks_end {
+        let op = data[p].to_u64()
+        p += 1
+        if op >= 64 && op < 192 {
+            let (npx, extra) = qoi_apply_delta(px, op, data[p].to_u64())
+            p += extra
+            px = npx
+        } else if op < 64 {
+            px = idx64[op]
+        } else if op >= 0xfe {
+            let raw = std.bytes.load_u32_le(data, p)
+            if op == 0xfe {
+                px = (qoi_lanes(raw) & QOI_RGB_LANES) | (px & QOI_ALPHA_LANE)
+                p += 3
+            } else {
+                px = qoi_lanes(raw)
+                p += 4
+            }
+        } else {
+            let count = op & 63
+            let at = at_b >> 2
+            if count >= total - at { ok = false; break }
+            let packed = qoi_pack(px) | force_alpha
+            // For `at > 0`, the previous decoded pixel is already stored at `idx64[qoi_slot(px)]`.
+            if at_b == 0 { idx64[qoi_slot(px)] = px }
+            if count < 8 && at_b + 32 <= dst_len {
+                std.simd.u32x8.store(std.simd.u32x8.splat(packed), mut dst, at_b)
+                at_b += (count + 1) * 4
+            } else if count == 61 && at_b + 248 <= dst_len {
+                let v = std.simd.u32x8.splat(packed)
+                std.simd.u32x8.store(v, mut dst, at_b)
+                std.simd.u32x8.store(v, mut dst, at_b + 32)
+                std.simd.u32x8.store(v, mut dst, at_b + 64)
+                std.simd.u32x8.store(v, mut dst, at_b + 96)
+                std.simd.u32x8.store(v, mut dst, at_b + 128)
+                std.simd.u32x8.store(v, mut dst, at_b + 160)
+                std.simd.u32x8.store(v, mut dst, at_b + 192)
+                std.simd.u32x8.store(v, mut dst, at_b + 216)
+                at_b += 248
+            } else {
+                let nat = qoi_fill_run_wide(mut dst, at, at + count + 1, packed)
+                at_b = nat * 4
+            }
+            continue
+        }
+        idx64[qoi_slot(px)] = px
+        std.bytes.store_u32_le_slice(mut dst, at_b, qoi_pack(px) | force_alpha)
+        at_b += 4
+    }
+    for i in 0..64u64 { index[i] = qoi_pack(idx64[i]) }
+    (ok, at_b >> 2, p, px)
+}

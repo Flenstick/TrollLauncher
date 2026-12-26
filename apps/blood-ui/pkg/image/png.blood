@@ -1,0 +1,750 @@
+namespace image
+
+/// `Libpng` matches png_set_strip_16 + png_set_tRNS_to_alpha.
+/// `Pillow` matches Pillow 13's Image.convert("RGBA") for the same samples.
+@derive(Copy, Eq)
+pub enum PngConversion { Libpng, Pillow }
+
+@derive(Copy)
+priv struct PngLayout {
+    depth: u32,
+    color: u8,
+    channels: u32,
+    conversion: PngConversion,
+    transparent_gray: Option<u32>,
+    transparent_rgb: Option<[u32; 3]>,
+}
+
+@derive(Copy)
+priv struct PngPass { x0: u32, y0: u32, dx: u32, dy: u32, w: u32, h: u32 }
+
+priv const PNG_MAX_IDAT_BYTES: u64 = 268_435_456 + 1_048_576
+
+/// Sums payload lengths of consecutive `IDAT` chunks starting at `start`, capped at `cap` bytes
+/// and `max_extra` additional chunks (stopping at any non-`IDAT` or truncated/invalid header), so
+/// multi-`IDAT` staging does not reserve trailing ancillary chunks (such as large `tEXt` blocks).
+priv fn png_sum_idat_len(data: [u8], start: u64, initial: u64, cap: u64, max_extra: u64) -> u64 {
+    let total: u64 = initial
+    let pos: u64 = start
+    let seen: u64 = 0
+    while seen < max_extra && pos <= data.len() && data.len() - pos >= 12 {
+        let len: u64 = be32(data, pos).to_u64()
+        if len >= 0x8000_0000 || !data[pos + 4..pos + 8].eq(b"IDAT") || len > data.len() - pos - 12 { break }
+        if len >= cap - total { return cap }
+        total += len
+        pos += 12 + len
+        seen += 1
+    }
+    total
+}
+
+pub const ADAM7: [PngPass; 7] = [
+    PngPass { x0: 0, y0: 0, dx: 8, dy: 8, w: 0, h: 0 },
+    PngPass { x0: 4, y0: 0, dx: 8, dy: 8, w: 0, h: 0 },
+    PngPass { x0: 0, y0: 4, dx: 4, dy: 8, w: 0, h: 0 },
+    PngPass { x0: 2, y0: 0, dx: 4, dy: 4, w: 0, h: 0 },
+    PngPass { x0: 0, y0: 2, dx: 2, dy: 4, w: 0, h: 0 },
+    PngPass { x0: 1, y0: 0, dx: 2, dy: 2, w: 0, h: 0 },
+    PngPass { x0: 0, y0: 1, dx: 1, dy: 2, w: 0, h: 0 },
+]
+
+priv fn pass_size(width: u32, height: u32, x0: u32, y0: u32, dx: u32, dy: u32) -> (u32, u32) {
+    let w = if width <= x0 { 0 } else { (width - x0 + dx - 1) / dx }
+    let h = if height <= y0 { 0 } else { (height - y0 + dy - 1) / dy }
+    (w, h)
+}
+
+priv fn png_row_bytes(width: u32, channels: u32, depth: u32) -> u64 {
+    (width.to_u64() * channels.to_u64() * depth.to_u64() + 7) / 8
+}
+
+priv fn png_raw_size(width: u32, height: u32, channels: u32, depth: u32, interlace: u8) -> u64 fails { Error } {
+    if interlace == 0 {
+        return try { height.to_u64().checked_mul(png_row_bytes(width, channels, depth) + 1)? } catch {
+            std.Overflow { .. } => fail Error.PixelLimit { w: width, h: height },
+        }
+    }
+    let total: u64 = 0
+    for pass in ADAM7 {
+        let (w, h) = pass_size(width, height, pass.x0, pass.y0, pass.dx, pass.dy)
+        if w > 0 && h > 0 {
+            let pass_bytes = try { h.to_u64().checked_mul(png_row_bytes(w, channels, depth) + 1)? } catch {
+                std.Overflow { .. } => fail Error.PixelLimit { w: width, h: height },
+            }
+            total = try { total.checked_add(pass_bytes)? } catch {
+                std.Overflow { .. } => fail Error.PixelLimit { w: width, h: height },
+            }
+        }
+    }
+    total
+}
+
+@inline
+priv fn png_packed_sample(row: [u8], x: u64, depth: u32) -> u32
+    requires (depth == 1 || depth == 2 || depth == 4) && x / (8u64 / depth.to_u64()) < row.len()
+{
+    let bit = x * depth.to_u64()
+    let shift = 8 - depth - (bit & 7).to_u32()
+    (row[bit >> 3].to_u32() >> shift) & ((1u32 << depth) - 1)
+}
+
+/// libpng matches tRNS before reducing the sample. Pillow compares the
+/// converted byte against the low byte of the key, even for 16-bit inputs.
+@inline
+priv fn png_key16(row: [u8], at: u64, converted: u8, key: u32, conversion: PngConversion) -> bool {
+    if conversion == .Pillow { converted == key.to_u8() } else { be16(row, at) == key }
+}
+
+priv fn png_emit_wide(row: [u8], layout: PngLayout, mut rgba: [u8], at: u64, step: u64) {
+    let offset = at
+    let i: u64 = 0
+    let rlen = row.len()
+    let dlen = rgba.len()
+    if step == 4u64 && offset <= dlen {
+        if layout.color == 6u8 && rlen >= 32u64 && dlen - offset >= 16u64 {
+            let sh = std.simd.u8x32.from_array([
+                0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+                0, 2, 4, 6, 8, 10, 12, 14, 16, 16, 16, 16, 16, 16, 16, 16,
+            ])
+            let rlim = rlen - 32u64
+            let dlim = dlen - 16u64
+            let tmp = [0u8; 32]
+            while i <= rlim && offset <= dlim {
+                let p = std.simd.u8x32.swizzle(std.simd.u8x32.load(row, i), sh)
+                std.simd.u8x32.store(p, mut tmp, 0u64)
+                std.bytes.store_u64_le_slice(mut rgba, offset, std.bytes.load_u64_le(tmp, 0u64))
+                std.bytes.store_u64_le_slice(mut rgba, offset + 8u64, std.bytes.load_u64_le(tmp, 16u64))
+                i += 32u64; offset += 16u64
+            }
+        } else if layout.color == 4u8 && rlen >= 16u64 && dlen - offset >= 16u64 {
+            let sh = std.simd.u8x16.from_array([0, 0, 0, 2, 4, 4, 4, 6, 8, 8, 8, 10, 12, 12, 12, 14])
+            let rlim = rlen - 16u64
+            let dlim = dlen - 16u64
+            while i <= rlim && offset <= dlim {
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(row, i), sh), mut rgba, offset)
+                i += 16u64; offset += 16u64
+            }
+        } else if layout.color == 0u8 && layout.conversion != .Pillow && layout.transparent_gray is .None && rlen >= 16u64 && dlen - offset >= 32u64 {
+            let sh0 = std.simd.u8x16.from_array([0, 0, 0, 16, 2, 2, 2, 16, 4, 4, 4, 16, 6, 6, 6, 16])
+            let sh1 = std.simd.u8x16.from_array([8, 8, 8, 16, 10, 10, 10, 16, 12, 12, 12, 16, 14, 14, 14, 16])
+            let alpha = alpha_ff_mask()
+            let rlim = rlen - 16u64
+            let dlim = dlen - 32u64
+            while i <= rlim && offset <= dlim {
+                let v = std.simd.u8x16.load(row, i)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(v, sh0) | alpha, mut rgba, offset)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(v, sh1) | alpha, mut rgba, offset + 16u64)
+                i += 16u64; offset += 32u64
+            }
+        }
+    }
+    while i < row.len() {
+        let pixel = match layout.color {
+            0 => {
+                // Pillow opens gray16 as integer samples, then saturates to L.
+                let gray = if layout.conversion == .Pillow { std.num.min<u32>(be16(row, i), 255).to_u8() } else { row[i] }
+                let hidden = layout.transparent_gray is .Some(key) && png_key16(row, i, gray, key, layout.conversion)
+                rgba_word(gray, gray, gray, if hidden { 0 } else { 255 })
+            },
+            2 => {
+                let hidden = layout.transparent_rgb is .Some(key)
+                    && png_key16(row, i, row[i], key[0], layout.conversion)
+                    && png_key16(row, i + 2, row[i + 2], key[1], layout.conversion)
+                    && png_key16(row, i + 4, row[i + 4], key[2], layout.conversion)
+                rgba_word(row[i], row[i + 2], row[i + 4], if hidden { 0 } else { 255 })
+            },
+            4 => rgba_word(row[i], row[i], row[i], row[i + 2]),
+            _ => rgba_word(row[i], row[i + 2], row[i + 4], row[i + 6]),
+        }
+        std.bytes.store_u32_le_slice(mut rgba, offset, pixel)
+        i += layout.channels.to_u64() * 2
+        offset += step
+    }
+}
+
+/// Expands one reconstructed scanline into RGBA. at is the byte offset of the first pixel in
+/// rgba and step is the gap between neighbouring pixels: 4 for a non-interlaced row, wider for
+/// an Adam7 pass. The common 8-bit layouts each take one specialized loop.
+priv fn png_emit_row(
+    row: [u8],
+    width: u32,
+    layout: PngLayout,
+    palette: [u32; 256],
+    mut rgba: [u8],
+    at: u64,
+    step: u64,
+) fails { Error } {
+    let depth = layout.depth
+    let color = layout.color
+    if depth == 8 && color == 6 {
+        let out = at
+        for x in 0..width.to_u64() {
+            std.bytes.store_u32_le_slice(mut rgba, out, std.bytes.load_u32_le(row, x * 4))
+            out += step
+        }
+        return
+    }
+    if depth == 8 && color == 2 {
+        let out = at
+        if layout.transparent_rgb is .Some(key) {
+            for x in 0..width.to_u64() {
+                let pixel = x * 3
+                let red = row[pixel]
+                let green = row[pixel + 1]
+                let blue = row[pixel + 2]
+                let alpha = if key[0] == red.to_u32() && key[1] == green.to_u32() && key[2] == blue.to_u32() { 0 } else { 255 }
+                std.bytes.store_u32_le_slice(mut rgba, out, rgba_word(red, green, blue, alpha))
+                out += step
+            }
+        } else {
+            for x in 0..width.to_u64() {
+                let pixel = x * 3
+                std.bytes.store_u32_le_slice(mut rgba, out, rgba_word(row[pixel], row[pixel + 1], row[pixel + 2], 255))
+                out += step
+            }
+        }
+        return
+    }
+    if depth == 8 && color == 0 {
+        let out = at
+        if layout.transparent_gray is .Some(key) {
+            for x in 0..width.to_u64() {
+                let gray = row[x]
+                let alpha = if key == gray.to_u32() { 0 } else { 255 }
+                std.bytes.store_u32_le_slice(mut rgba, out, rgba_word(gray, gray, gray, alpha))
+                out += step
+            }
+        } else {
+            let w64 = width.to_u64()
+            let x: u64 = 0u64
+            if step == 4u64 && w64 >= 16u64 && row.len() >= w64 && out <= rgba.len() && rgba.len() - out >= 64u64 {
+                let sh0 = std.simd.u8x16.from_array([0, 0, 0, 16, 1, 1, 1, 16, 2, 2, 2, 16, 3, 3, 3, 16])
+                let sh1 = std.simd.u8x16.from_array([4, 4, 4, 16, 5, 5, 5, 16, 6, 6, 6, 16, 7, 7, 7, 16])
+                let sh2 = std.simd.u8x16.from_array([8, 8, 8, 16, 9, 9, 9, 16, 10, 10, 10, 16, 11, 11, 11, 16])
+                let sh3 = std.simd.u8x16.from_array([12, 12, 12, 16, 13, 13, 13, 16, 14, 14, 14, 16, 15, 15, 15, 16])
+                let alpha = alpha_ff_mask()
+                let xlim = w64 - 16u64
+                let dlim = rgba.len() - 64u64
+                while x <= xlim && out <= dlim {
+                    let v = std.simd.u8x16.load(row, x)
+                    std.simd.u8x16.store(std.simd.u8x16.swizzle(v, sh0) | alpha, mut rgba, out)
+                    std.simd.u8x16.store(std.simd.u8x16.swizzle(v, sh1) | alpha, mut rgba, out + 16u64)
+                    std.simd.u8x16.store(std.simd.u8x16.swizzle(v, sh2) | alpha, mut rgba, out + 32u64)
+                    std.simd.u8x16.store(std.simd.u8x16.swizzle(v, sh3) | alpha, mut rgba, out + 48u64)
+                    x += 16u64; out += 64u64
+                }
+            }
+            while x < w64 {
+                let gray = row[x]
+                std.bytes.store_u32_le_slice(mut rgba, out, rgba_word(gray, gray, gray, 255))
+                out += step
+                x += 1u64
+            }
+        }
+        return
+    }
+    if depth == 8 && color == 4 {
+        let out = at
+        let w64 = width.to_u64()
+        let x: u64 = 0u64
+        if step == 4u64 && w64 >= 8u64 && row.len() >= w64 * 2u64 && out <= rgba.len() && rgba.len() - out >= 32u64 {
+            let sh0 = std.simd.u8x16.from_array([0, 0, 0, 1, 2, 2, 2, 3, 4, 4, 4, 5, 6, 6, 6, 7])
+            let sh1 = std.simd.u8x16.from_array([8, 8, 8, 9, 10, 10, 10, 11, 12, 12, 12, 13, 14, 14, 14, 15])
+            let xlim = w64 - 8u64
+            let dlim = rgba.len() - 32u64
+            while x <= xlim && out <= dlim {
+                let v = std.simd.u8x16.load(row, x * 2u64)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(v, sh0), mut rgba, out)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(v, sh1), mut rgba, out + 16u64)
+                x += 8u64; out += 32u64
+            }
+        }
+        while x < w64 {
+            let pixel = x * 2
+            let gray = row[pixel]
+            std.bytes.store_u32_le_slice(mut rgba, out, rgba_word(gray, gray, gray, row[pixel + 1]))
+            out += step
+            x += 1u64
+        }
+        return
+    }
+    if color == 3 {
+        let out = at
+        if depth == 8 {
+            if step == 4 {
+                if !png_emit_pal8_checked(row, width.to_u64(), palette, palette.len(), mut rgba, at) { fail .Malformed }
+                return
+            }
+            for x in 0..width.to_u64() {
+                std.bytes.store_u32_le_slice(mut rgba, out, palette[row[x].to_u64()])
+                out += step
+            }
+            return
+        }
+        for x in 0..width.to_u64() {
+            let index = png_packed_sample(row, x, depth)
+            std.bytes.store_u32_le_slice(mut rgba, out, palette[index.to_u64()])
+            out += step
+        }
+        return
+    }
+    if color == 0 && depth < 8 {
+        let out = at
+        for x in 0..width.to_u64() {
+            let sample = png_packed_sample(row, x, depth)
+            let gray = (sample * 255 / ((1u32 << depth) - 1)).to_u8()
+            // Pillow scales the one-bit key along with its samples. For
+            // two and four bits it instead compares the expanded L byte.
+            let compared = if layout.conversion == .Pillow && depth != 1 { gray.to_u32() } else { sample }
+            let alpha = if layout.transparent_gray is .Some(value) && value == compared { 0 } else { 255 }
+            std.bytes.store_u32_le_slice(mut rgba, out, rgba_word(gray, gray, gray, alpha))
+            out += step
+        }
+        return
+    }
+    png_emit_wide(row, layout, mut rgba, at, step)
+}
+
+priv fn png_decode_pass(
+    mut raw: [u8],
+    mut at: u64,
+    pass: PngPass,
+    image_width: u32,
+    layout: PngLayout,
+    palette: [u32; 256],
+    mut rgba: [u8],
+) fails { Error } {
+    if pass.w == 0 || pass.h == 0 { return }
+    let PngLayout { depth, color, channels, transparent_rgb, .. } = layout
+    let row_bytes = png_row_bytes(pass.w, channels, depth)
+    let bpp = (channels * depth + 7).to_u64() / 8
+    let stride = row_bytes + 1
+    let row_at = at
+    let h64 = pass.h.to_u64()
+    let y: u64 = 0u64
+    while y < h64 {
+        if bpp == 1u64 && y > 0u64 && h64 - y >= 8u64 && row_bytes >= 16u64 && row_at + stride * 8u64 <= raw.len() {
+            let f = raw[row_at]
+            if (f == 3u8 || f == 4u8)
+                && raw[row_at + stride] == f
+                && raw[row_at + stride * 2u64] == f
+                && raw[row_at + stride * 3u64] == f
+                && raw[row_at + stride * 4u64] == f
+                && raw[row_at + stride * 5u64] == f
+                && raw[row_at + stride * 6u64] == f
+                && raw[row_at + stride * 7u64] == f
+            {
+                png_wave8_bpp1(mut raw, row_at + 1u64, row_at + 1u64 - stride, stride, row_bytes, f)
+                for k in 0..8u64 {
+                    let ra = row_at + k * stride
+                    let row: [u8] = raw[ra + 1u64..ra + 1u64 + row_bytes]
+                    let out_y = pass.y0 + (y + k).to_u32() * pass.dy
+                    let pixel_at = (out_y.to_u64() * image_width.to_u64() + pass.x0.to_u64()) * 4u64
+                    png_emit_row(row, pass.w, layout, palette, mut rgba, pixel_at, pass.dx.to_u64() * 4)?
+                }
+                row_at += stride * 8u64
+                y += 8u64
+                continue
+            }
+        }
+        if bpp == 2u64 && y > 0u64 && h64 - y >= 8u64 && row_bytes >= 32u64 && row_at + stride * 8u64 <= raw.len() {
+            let pmask: u8 = 0u8
+            let ok = for k in 0..8u64 {
+                let fk = raw[row_at + k * stride]
+                if fk == 4u8 {
+                    pmask |= 1u8 << k.to_u8()
+                } else if fk != 2u8 {
+                    break false
+                }
+            } else { true }
+            if ok && pmask != 0u8 {
+                png_wave8_bpp2_up_paeth(mut raw, row_at + 1u64, row_at + 1u64 - stride, stride, row_bytes, pmask)
+                for k in 0..8u64 {
+                    let ra = row_at + k * stride
+                    let row: [u8] = raw[ra + 1u64..ra + 1u64 + row_bytes]
+                    let out_y = pass.y0 + (y + k).to_u32() * pass.dy
+                    let pixel_at = (out_y.to_u64() * image_width.to_u64() + pass.x0.to_u64()) * 4u64
+                    png_emit_row(row, pass.w, layout, palette, mut rgba, pixel_at, pass.dx.to_u64() * 4u64)?
+                }
+                row_at += stride * 8u64
+                y += 8u64
+                continue
+            }
+        }
+        if bpp == 4u64 && y > 0u64 && h64 - y >= 4u64 && row_bytes >= 32u64 && row_at + stride * 4u64 <= raw.len() {
+            let f = raw[row_at]
+            if (f == 3u8 || f == 4u8)
+                && raw[row_at + stride] == f
+                && raw[row_at + stride * 2u64] == f
+                && raw[row_at + stride * 3u64] == f
+            {
+                png_wave4_rgba(mut raw, row_at + 1u64, row_at + 1u64 - stride, stride, row_bytes, f)
+                for k in 0..4u64 {
+                    let ra = row_at + k * stride
+                    let row: [u8] = raw[ra + 1u64..ra + 1u64 + row_bytes]
+                    let out_y = pass.y0 + (y + k).to_u32() * pass.dy
+                    let pixel_at = (out_y.to_u64() * image_width.to_u64() + pass.x0.to_u64()) * 4u64
+                    if depth == 8 && color == 6 && pass.dx == 1 {
+                        if pixel_at > rgba.len() || rgba.len() - pixel_at < row_bytes { fail Error.Malformed }
+                        let _ = std.slice.copy_bytes(mut rgba[pixel_at..pixel_at + row_bytes], row)
+                    } else {
+                        png_emit_row(row, pass.w, layout, palette, mut rgba, pixel_at, pass.dx.to_u64() * 4u64)?
+                    }
+                }
+                row_at += stride * 4u64
+                y += 4u64
+                continue
+            }
+        }
+        if bpp == 8u64 && y > 0u64 && h64 - y >= 2u64 && row_bytes >= 16u64 && row_at + stride * 2u64 <= raw.len() {
+            let f = raw[row_at]
+            if (f == 3u8 || f == 4u8) && raw[row_at + stride] == f {
+                png_wave2_bpp8(mut raw, row_at + 1u64, row_at + 1u64 - stride, stride, row_bytes, f)
+                for k in 0..2u64 {
+                    let ra = row_at + k * stride
+                    let row: [u8] = raw[ra + 1u64..ra + 1u64 + row_bytes]
+                    let out_y = pass.y0 + (y + k).to_u32() * pass.dy
+                    let pixel_at = (out_y.to_u64() * image_width.to_u64() + pass.x0.to_u64()) * 4u64
+                    png_emit_row(row, pass.w, layout, palette, mut rgba, pixel_at, pass.dx.to_u64() * 4u64)?
+                }
+                row_at += stride * 2u64
+                y += 2u64
+                continue
+            }
+        }
+        if row_at + stride > raw.len() { fail Error.Malformed }
+        let src = row_at + 1
+        png_unfilter_row(mut raw, raw[row_at], src, src, if y > 0 { src - stride } else { 0 }, row_bytes, bpp, y > 0)?
+        let row: [u8] = raw[row_at + 1..row_at + 1 + row_bytes]
+        let out_y = pass.y0 + y.to_u32() * pass.dy
+        let pixel_at = (out_y.to_u64() * image_width.to_u64() + pass.x0.to_u64()) * 4
+        if depth == 8 && color == 6 && pass.dx == 1 {
+            if pixel_at > rgba.len() || rgba.len() - pixel_at < row_bytes { fail Error.Malformed }
+            let _ = std.slice.copy_bytes(mut rgba[pixel_at..pixel_at + row_bytes], row)
+        } else if depth == 8 && color == 2 && pass.dx == 1 && transparent_rgb is .None {
+            expand_rgb(row, mut rgba, pixel_at, false)
+        } else {
+            png_emit_row(row, pass.w, layout, palette, mut rgba, pixel_at, pass.dx.to_u64() * 4)?
+        }
+        row_at += stride
+        y += 1u64
+    }
+    at = row_at
+}
+
+/// Expand `npix` tightly packed RGB8 pixels in `b[0..npix*3]` to RGBA8 in
+/// `b[0..npix*4]` from right to left (2x-unrolled 8-pixel SIMD loop). Each
+/// 4-pixel store writes `[4q, 4q+16)` and the following 4-pixel load reads
+/// `[3q-12, 3q+4)`, which is strictly disjoint for all `q >= 4`.
+pub fn png_expand_rgb_to_rgba_inplace(mut b: [u8], npix: u64) {
+    if npix == 0 || npix > b.len() / 4 { return }
+    let alpha = alpha_ff_mask()
+    let q = npix
+    let n = b.len()
+    if n >= 16 {
+        let lim = n - 16
+        let si = q * 3
+        let di = q * 4
+        while q >= 12 && si >= 24 && di >= 32 {
+            q -= 8; si -= 24; di -= 32
+            let s1 = si + 12
+            let d1 = di + 16
+            if s1 <= lim && d1 <= lim {
+                std.simd.u8x16.store(rgb4_to_rgba0(std.simd.u8x16.load(b, s1)) | alpha, mut b, d1)
+                std.simd.u8x16.store(rgb4_to_rgba0(std.simd.u8x16.load(b, si)) | alpha, mut b, di)
+            }
+        }
+        while q >= 8 && si >= 12 && di >= 16 {
+            q -= 4; si -= 12; di -= 16
+            if si <= lim && di <= lim {
+                std.simd.u8x16.store(rgb4_to_rgba0(std.simd.u8x16.load(b, si)) | alpha, mut b, di)
+            }
+        }
+    }
+    while q > 0 {
+        q -= 1
+        let si = q * 3
+        let di = q * 4
+        if di + 3 < n && si + 2 < n {
+            let r = b[si]; let g = b[si + 1]; let bl = b[si + 2]
+            b[di] = r; b[di + 1] = g; b[di + 2] = bl; b[di + 3] = 255
+        }
+    }
+}
+
+priv fn png_finish_direct_into(mut raw: Vec<u8>, base: u64, header: Header, rgb: bool) fails { Error } {
+    if header.w == 0 || header.h == 0 { fail Error.Malformed }
+    let rgba_bytes = pixel_bytes(header.w, header.h, MAX_RASTER_PIXELS)?
+    let w = header.w.to_u64()
+    let h = header.h.to_u64()
+    let row = if rgb { w * 3u64 } else { w * 4u64 }
+    let stride = row + 1u64
+    let expected = stride * h
+    if base > raw.len() || raw.len() - base != expected { fail Error.Malformed }
+    if rgb {
+        if rgba_bytes > expected {
+            let extra = rgba_bytes - expected
+            let _ = raw.write_zeroed_u8(extra, { mut _dst => extra })
+        }
+        let work_len = std.num.max<u64>(expected, rgba_bytes)
+        {
+            let b = raw.slice_mut(base, base + work_len)
+            if w >= 9u64 && h >= 1u64 {
+                let y: u64 = 0u64
+                while y < h {
+                    let src0 = y * stride + 1u64
+                    if y > 0u64 && h - y >= 8u64 && row >= 48u64 {
+                        let f = b[src0 - 1u64]
+                        if (f == 3u8 || f == 4u8)
+                            && b[src0 + stride - 1u64] == f
+                            && b[src0 + stride * 2u64 - 1u64] == f
+                            && b[src0 + stride * 3u64 - 1u64] == f
+                            && b[src0 + stride * 4u64 - 1u64] == f
+                            && b[src0 + stride * 5u64 - 1u64] == f
+                            && b[src0 + stride * 6u64 - 1u64] == f
+                            && b[src0 + stride * 7u64 - 1u64] == f
+                        {
+                            if f == 3u8 {
+                                png.wave8_rgb_avg(mut b, src0, src0 - stride, stride, row)
+                            } else {
+                                png_wave8_rgb(mut b, src0, src0 - stride, stride, row, f)
+                            }
+                            y += 8u64
+                            continue
+                        }
+                    }
+                    if y > 0u64 && h - y >= 4u64 {
+                        let f = b[src0 - 1u64]
+                        if (f == 3u8 || f == 4u8)
+                            && b[src0 + stride - 1u64] == f
+                            && b[src0 + stride * 2u64 - 1u64] == f
+                            && b[src0 + stride * 3u64 - 1u64] == f
+                        {
+                            png_wave4_rgb(mut b, src0, src0 - stride, stride, row, f)
+                            y += 4u64
+                            continue
+                        }
+                    }
+                    png_unfilter_row(mut b, b[src0 - 1u64], src0, src0, if y != 0u64 { src0 - stride } else { 0u64 }, row, 3u64, y != 0u64)?
+                    y += 1u64
+                }
+                png_expand_rgb_rows_inplace(mut b, w, h)
+            } else {
+                for y in 0..h {
+                    let dst = y * row
+                    let src = dst + y + 1
+                    png_unfilter_row(mut b, b[src - 1], dst, src, if y != 0 { dst - row } else { 0 }, row, 3, y != 0)?
+                }
+                png_expand_rgb_to_rgba_inplace(mut b, w * h)
+            }
+        }
+        raw.truncate(base + rgba_bytes)
+        return
+    }
+    {
+        let b = raw.slice_mut(base, base + expected)
+        let y: u64 = 0u64
+        while y < h {
+            let dst = y * row
+            let src0 = y * stride + 1u64
+            if y > 0u64 && h - y >= 8u64 && row >= 48u64 {
+                let f = b[src0 - 1u64]
+                if f == 4u8
+                    && b[src0 + stride - 1u64] == f
+                    && b[src0 + stride * 2u64 - 1u64] == f
+                    && b[src0 + stride * 3u64 - 1u64] == f
+                    && b[src0 + stride * 4u64 - 1u64] == f
+                    && b[src0 + stride * 5u64 - 1u64] == f
+                    && b[src0 + stride * 6u64 - 1u64] == f
+                    && b[src0 + stride * 7u64 - 1u64] == f
+                {
+                    png_wave8_rgba(mut b, src0, dst - row, stride, row, f)
+                    for k in 0..8u64 { png_copy_left(mut b, dst + row * k, src0 + stride * k, row) }
+                    y += 8u64
+                    continue
+                }
+            }
+            if y > 0u64 && h - y >= 4u64 && row >= 32u64 {
+                let f = b[src0 - 1u64]
+                if (f == 3u8 || f == 4u8)
+                    && b[src0 + stride - 1u64] == f
+                    && b[src0 + stride * 2u64 - 1u64] == f
+                    && b[src0 + stride * 3u64 - 1u64] == f
+                {
+                    png_wave4_rgba(mut b, src0, dst - row, stride, row, f)
+                    png_copy_left(mut b, dst, src0, row)
+                    png_copy_left(mut b, dst + row, src0 + stride, row)
+                    png_copy_left(mut b, dst + row * 2u64, src0 + stride * 2u64, row)
+                    png_copy_left(mut b, dst + row * 3u64, src0 + stride * 3u64, row)
+                    y += 4u64
+                    continue
+                }
+            }
+            png_unfilter_row(mut b, b[src0 - 1u64], dst, src0, if y != 0u64 { dst - row } else { 0u64 }, row, 4u64, y != 0u64)?
+            y += 1u64
+        }
+    }
+    raw.truncate(base + rgba_bytes)
+}
+
+priv fn png_finish_direct(move raw: Vec<u8>, header: Header, rgb: bool) -> Image fails { Error } {
+    png_finish_direct_into(mut raw, 0u64, header, rgb)?
+    Image { w: header.w, h: header.h, pixels: move raw }
+}
+/// Select how PNG source samples become RGBA8. `decode` uses `.Libpng`.
+pub fn png_decode(data: [u8], caps: Caps, conversion: PngConversion) -> Image fails { Error } {
+    let source = image_source(data, caps)?
+    let .Png(frame) = source.raster else { fail Error.Unsupported }
+    png_decode_frame(data, source.header, frame, caps, conversion)?
+}
+
+priv fn png_decode_frame(data: [u8], header: Header, frame: PngFrame, caps: Caps, conversion: PngConversion) -> Image fails { Error } {
+    let pixels: Vec<u8> = []
+    png_decode_frame_into(data, header, frame, caps, conversion, mut pixels)?
+    Image { w: header.w, h: header.h, pixels: move pixels }
+}
+
+priv fn png_decode_frame_into(data: [u8], header: Header, frame: PngFrame, caps: Caps, conversion: PngConversion, mut out: Vec<u8>) fails { Error } {
+    if header.w == 0 || header.h == 0 || header.w > 0x7fff_ffff || header.h > 0x7fff_ffff { fail Error.Malformed }
+    let rgba_bytes = pixel_bytes(header.w, header.h, caps.max_pixels)?
+    let depth = frame.depth.to_u32()
+    let color = frame.color
+    let interlace = frame.interlace
+    if interlace > 1 { fail Error.Malformed }
+    let valid_depth = match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        _ => false,
+    }
+    if !valid_depth { fail Error.Unsupported }
+    let expected_channels: u8 = match color { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 }
+    if header.channels != expected_channels { fail Error.Malformed }
+    let channels = header.channels.to_u32()
+    let sample_mask = (1u32 << depth) - 1
+    let expected = png_raw_size(header.w, header.h, channels, depth, interlace)?
+    if expected > 268_435_456 { fail Error.PixelLimit { w: header.w, h: header.h } }
+    let palette_count: Option<u32> = .None
+    if frame.palette is .Some(palette) {
+        if !png_chunk_in_bounds(palette, data) { fail Error.Malformed }
+        if !data[palette.payload - 4..palette.payload].eq(b"PLTE") { fail Error.Malformed }
+        let .Some(entries) = png_plte_entries(color, frame.depth, palette.len) else { fail Error.Malformed }
+        palette_count = .Some(entries)
+    } else if color == 3 {
+        fail Error.Malformed
+    }
+    let transparent_gray: Option<u32> = .None
+    let transparent_rgb: Option<[u32; 3]> = .None
+    if frame.transparency is .Some(key) {
+        if !png_trns_len_ok(color, key.len, palette_count) || !png_chunk_in_bounds(key, data) { fail Error.Malformed }
+        if !data[key.payload - 4..key.payload].eq(b"tRNS") { fail Error.Malformed }
+        let at = key.payload
+        if color == 0 { transparent_gray = .Some(be16(data, at) & sample_mask) }
+        if color == 2 {
+            transparent_rgb = .Some([be16(data, at) & sample_mask, be16(data, at + 2) & sample_mask, be16(data, at + 4) & sample_mask])
+        }
+    }
+
+    // The probe counted through the first IDAT, excluding IHDR. Full decode
+    // charges IHDR too, then continues with the next chunk.
+    let first = frame.idat
+    if frame.chunks >= caps.max_chunks || first.len > PNG_MAX_IDAT_BYTES || !png_chunk_in_bounds(first, data) {
+        fail Error.Malformed
+    }
+    if !data[first.payload - 4..first.payload].eq(b"IDAT") { fail Error.Malformed }
+    let chunks = frame.chunks + 1
+    {
+        let fend = first.payload + first.len
+        if be32(data, fend) != image.png.crc32_from(0, data[first.payload - 4..fend]) { fail Error.Malformed }
+    }
+    let idat = data[first.payload..first.payload + first.len]
+    let idat_spill: Vec<u8> = []
+    let spilled = false
+    let at = first.payload + first.len + 4
+    let ended_idat = false
+    while true {
+        chunks += 1
+        if chunks > caps.max_chunks { fail Error.Malformed }
+        let chunk = png_chunk(data, at)?
+        let name = data[at + 4..chunk.payload]
+        let critical = name[0] & 0x20 == 0
+        if critical {
+            let cend = chunk.payload + chunk.len
+            if be32(data, cend) != image.png.crc32_from(0, data[chunk.payload - 4..cend]) { fail Error.Malformed }
+        }
+        let end = chunk.payload + chunk.len
+        at = end + 4
+        if name.eq(b"IDAT") {
+            if ended_idat { fail Error.Malformed }
+            // The hard row budget applies to compressed staging as well.
+            let prior = if !spilled { first.len } else { idat_spill.len() }
+            if chunk.len > PNG_MAX_IDAT_BYTES - prior { fail Error.Malformed }
+            if !spilled {
+                let max_extra = if caps.max_chunks > chunks { caps.max_chunks - chunks } else { 0 }
+                let want = png_sum_idat_len(data, at, prior + chunk.len, PNG_MAX_IDAT_BYTES, max_extra)
+                idat_spill.reserve_u8(want)
+                idat_spill.push_bytes(idat)
+                spilled = true
+            }
+            idat_spill.push_bytes(data[chunk.payload..end])
+        } else if name.eq(b"IEND") {
+            if chunk.len != 0 || at != data.len() { fail Error.Malformed }
+            break
+        } else {
+            ended_idat = true
+            if name.eq(b"PLTE") || name.eq(b"tRNS") || name.eq(b"IHDR") { fail Error.Malformed }
+            if critical { fail Error.Unsupported }
+        }
+    }
+    let zbytes: [u8] = if spilled { idat_spill.view_of() } else { idat }
+    let direct = interlace == 0 && depth == 8 && (color == 6 || (color == 2 && transparent_rgb is .None))
+    let direct_rgb = direct && color == 2
+    if direct {
+        let want_buf = std.num.max<u64>(expected + 32u64, rgba_bytes)
+        let min_cap = want_buf
+        if out.len() > 0u64 || out.cap() >= want_buf {
+            let base = out.len()
+            errdefer out.truncate(base)
+            png.inflate_rows_into(zbytes, expected, min_cap, caps.max_chunks, mut out)?
+            png_finish_direct_into(mut out, base, header, direct_rgb)?
+            return
+        }
+        let inflated = if min_cap > expected {
+            png.inflate_rows_with_cap(zbytes, expected, min_cap, caps.max_chunks)?
+        } else {
+            png.inflate_rows(zbytes, expected, caps.max_chunks)?
+        }
+        let img = png_finish_direct(move inflated, header, direct_rgb)?
+        out = move img.pixels
+        return
+    }
+    let inflated = png.inflate_rows(zbytes, expected, caps.max_chunks)?
+    // PNG 3 §13.1: indices outside PLTE display as opaque black, even with tRNS.
+    let colors = [rgba_word(0, 0, 0, 255); 256]
+    if color == 3 && frame.palette is .Some(palette) && palette_count is .Some(entries) {
+        for i in 0..entries.to_u64() {
+            let at = palette.payload + i * 3
+            let alpha = if frame.transparency is .Some(key) && i < key.len { data[key.payload + i] } else { 255 }
+            colors[i] = rgba_word(data[at], data[at + 1], data[at + 2], alpha)
+        }
+    }
+    let layout = PngLayout { depth, color, channels, conversion, transparent_gray, transparent_rgb }
+    let raw_len = inflated.len()
+    let raw_slice = inflated.view_of_mut()
+    let raw_at: u64 = 0
+    image_try_write_out_u8(rgba_bytes, mut out, { mut pixels =>
+        try {
+            if interlace == 0 {
+                png_decode_pass(mut raw_slice, mut raw_at, PngPass { x0: 0, y0: 0, dx: 1, dy: 1, w: header.w, h: header.h },
+                    header.w, layout, colors, mut pixels)?
+            } else {
+                for base in ADAM7 {
+                    let (w, h) = pass_size(header.w, header.h, base.x0, base.y0, base.dx, base.dy)
+                    png_decode_pass(mut raw_slice, mut raw_at, PngPass { w, h, ..base }, header.w, layout, colors, mut pixels)?
+                }
+            }
+            if raw_at != raw_len { fail Error.Malformed }
+            .Ok(())
+        } catch { e => .Err(e) }
+    })?
+}

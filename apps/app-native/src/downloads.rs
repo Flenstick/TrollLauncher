@@ -33,7 +33,13 @@ impl Job {
             .progress
             .as_ref()
             .map(|p| {
-                let mut text = format!("{} / {}", p.current, p.total);
+                // файлы игры приходят в байтах — показать мегабайтами
+                let mb = |b: u64| b as f64 / 1_048_576.0;
+                let mut text = if p.total > 1_000_000 {
+                    format!("{:.1} / {:.1} МБ", mb(p.current as u64), mb(p.total as u64))
+                } else {
+                    format!("{} / {}", p.current, p.total)
+                };
                 if let Some(bytes) = &p.secondary {
                     text.push_str(&format!(
                         " · {:.1} / {:.1} МБ",
@@ -65,7 +71,7 @@ impl Job {
         }
     }
 
-    fn status_label(&self) -> &'static str {
+    pub(crate) fn status_label(&self) -> &'static str {
         if self.canceling {
             return "Отмена установки…";
         }

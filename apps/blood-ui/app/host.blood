@@ -1,0 +1,85 @@
+/// Файлы и фоновая подготовка картинок. Всё остальное (сборки, загрузки, запуск игры) делает движок.
+namespace trolllauncher_blood.host
+
+pub struct Mod { pub file: str, pub name: str, pub author: str, pub version: str, pub icon: str, pub enabled: bool, pub fresh: bool, pub kind: u64 }
+pub struct Hit { pub id: str, pub title: str, pub author: str, pub about: str, pub icon: str, pub down: u64, pub follow: u64, pub updated: str, pub tags: Vec<str>, pub st: u64 }
+pub struct Skin { pub id: str, pub name: str, pub slim: bool, pub fav: bool, pub file: str }
+
+/// Что сделать с готовым файлом картинки. Размеры — в точках экрана.
+pub enum How {
+    /// Аватарка сборки: сразу все размеры, которыми она встречается
+    Avatars { id: str }
+    One { id: str, size: u64, corner: f32 }
+    Shot
+    Plain
+    Face
+    /// Скин: сама развёртка и плитка для сетки
+    Skin { slim: bool }
+}
+pub struct Job { pub key: str, pub file: str, pub how: How, pub raised: u32, pub round: f32 }
+
+pub struct Shared {
+    pub stop: bool = false
+    pub jobs: Vec<Job> = []
+    pub busy: bool = false
+    /// Готовые картинки: ключ и пиксели
+    pub pics: Vec<(str, trolllauncher_blood.art.Pic)> = []
+}
+
+pub fn assets() -> str needs { std.sys.Env } { std.os.env("TLB_ASSETS") ?? "assets" }
+
+pub fn yes(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .Some(x) => match x { .Bool { value } => value, _ => false }, .None => false }
+}
+
+pub fn words(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(l) = v.get_view(key) else { return out }
+    let i: u64 = 0
+    while l.at_view(i) is .Some(x) { i += 1; match x { .Str { value } => out.push(value.clone()), .Number { value } => out.push(value.text.clone()), _ => {} } }
+    out
+}
+
+priv fn put(m: std.sync.Mutex<Shared>, key: str, move p: trolllauncher_blood.art.Pic) { m.with { mut s => s.pics.push((key.clone(), move p)) } }
+
+/// Аватарка нужного размера: картинка на подложке или узор.
+priv fn avatar(src: Option<trolllauncher_blood.art.Pic>, id: str, raised: u32, size: u64, corner: f32) -> trolllauncher_blood.art.Pic {
+    let n = size * trolllauncher_blood.art.K
+    let p = match src { .Some(x) => trolllauncher_blood.art.fit(x, n, n), .None => trolllauncher_blood.art.pattern(id, n) }
+    trolllauncher_blood.art.over(mut p, raised)
+    trolllauncher_blood.art.round(mut p, std.f32.min(corner, size.to_f32() / 2.0) * trolllauncher_blood.art.K.to_f32())
+    p
+}
+
+/// Размеры аватарок и их скругления.
+const SIZES: [(u64, f32); 8] = [(24, 6.0), (32, 9.0), (40, 10.0), (46, 10.0), (48, 4.0), (58, 11.0), (64, 4.0), (96, 18.0)]
+
+priv fn work(m: std.sync.Mutex<Shared>, j: Job) needs { std.sys.Fs } {
+    let src = if j.file == "" { Option<trolllauncher_blood.art.Pic>.None } else { trolllauncher_blood.art.load(j.file) }
+    match j.how {
+        .Avatars { id } => for x in SIZES { put(m, "i${x.0}/${id}", avatar(src, id, j.raised, x.0, x.1 * j.round)) }
+        .One { id, size, corner } => put(m, j.key, avatar(src, id, j.raised, size, corner * j.round))
+        .Shot => if src is .Some(p) {
+            let c = trolllauncher_blood.art.cover(p, 560, 315)
+            trolllauncher_blood.art.round(mut c, 20.0 * j.round)
+            put(m, j.key, move c)
+        }
+        .Plain => if move src is .Some(p) { put(m, j.key, move p) }
+        .Face => if src is .Some(p) { put(m, j.key, trolllauncher_blood.art.face(p, 96)) }
+        .Skin { slim } => if move src is .Some(p) {
+            put(m, "s/${j.key}", trolllauncher_blood.art.figure(p, slim, 268, 332, trolllauncher_blood.art.TILE_YAW, -0.1, 0.0))
+            put(m, "skin/${j.key}", move p)
+        }
+    }
+}
+
+priv fn stopping(m: std.sync.Mutex<Shared>) -> bool { m.with { mut s => s.stop } }
+
+pub fn work_loop(m: std.sync.Mutex<Shared>) needs { std.sys.Fs, std.tasks.Tasks } {
+    while !stopping(m) {
+        let job: Option<Job> = .None
+        m.with { mut s => { try { job = .Some(s.jobs.remove(0)?) } catch { std.NotFound { .. } => {} }; s.busy = job is .Some(_) } }
+        if move job is .Some(j) { work(m, j) }
+        else { std.tasks.sleep(std.time.millis(15)) ?? () }
+    }
+}

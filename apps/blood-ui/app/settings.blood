@@ -1,0 +1,202 @@
+/// Страница настроек. Темы и акцент меняются здесь сразу; остальное показывает настройки основного лаунчера.
+namespace trolllauncher_blood.view
+
+priv const SECTIONS: [str; 6] = ["Внешний вид", "Производительность", "Java", "Папки", "Аккаунты", "О лаунчере"]
+pub const ACCENTS: [u32; 8] = [0x2f2cf8, 0xe5484d, 0xf76b15, 0xffb224, 0x46a758, 0x12a594, 0x8e4ec6, 0xd6409f]
+
+/// Числа и имена, как в prefs.json.
+const NAV_FROM: [u64; 5] = [0, 1, 2, 4, 3]
+const ICON_IDS: [str; 6] = ["lines", "thin", "bold", "color", "pixel", "emoji"]
+
+/// Шрифты, которые лежат в assets: файлы обычного, среднего, полужирного и жирного.
+struct Face { id: str, line: f32, files: [str; 4] }
+const FACES: [Face; 3] = [
+    Face { id: "inter", line: 1.2102, files: ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf"] }
+    Face { id: "pixel", line: 1.2, files: ["PixelifySans.ttf", "PixelifySans.ttf", "PixelifySans.ttf", "PixelifySans.ttf"] }
+    Face { id: "mono", line: 1.1641, files: ["Hack-Regular.ttf", "Hack-Regular.ttf", "Hack-Regular.ttf", "Hack-Regular.ttf"] }
+]
+
+/// Макет: тема, место меню, углы, плотность, значки и шрифт (look.rs).
+struct Preset { id: str, name: str, theme: str, nav: u64, round: f32, dense: f32, icons: u64, font: u64 }
+fn presets() -> Vec<Preset> {
+    [
+        Preset { id: "trollland", name: "TrollLand", theme: "trollland", nav: 0, round: 1.0, dense: 1.0, icons: 0, font: 0 }
+        Preset { id: "prism", name: "PrismTroll", theme: "prism", nav: 2, round: 0.3, dense: 0.85, icons: 3, font: 1 }
+        Preset { id: "prismlauncher", name: "Prism Launcher", theme: "prismtroll", nav: 3, round: 0.15, dense: 0.85, icons: 3, font: 4 }
+        Preset { id: "pixel", name: "Пиксель", theme: "pixel", nav: 0, round: 0.0, dense: 1.0, icons: 4, font: 3 }
+        Preset { id: "terminal", name: "Терминал", theme: "matrix", nav: 2, round: 0.15, dense: 0.85, icons: 1, font: 5 }
+        Preset { id: "bubble", name: "Пузырь", theme: "dreamcore", nav: 4, round: 1.9, dense: 1.2, icons: 2, font: 0 }
+        Preset { id: "compact", name: "Компакт", theme: "midnight", nav: 1, round: 0.6, dense: 0.8, icons: 0, font: 0 }
+        Preset { id: "minimal", name: "Минимал", theme: "light", nav: 1, round: 1.25, dense: 1.15, icons: 1, font: 0 }
+        Preset { id: "grimoire", name: "Гримуар", theme: "sabbath", nav: 1, round: 0.5, dense: 1.0, icons: 5, font: 2 }
+    ]
+}
+
+priv fn rule(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, wd: f32, key: str, y: f32) { fill(mut v, key, v.look.edge + 258.0, y, wd, 1.0, t.border, 0.0) }
+
+priv fn tile(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, x: f32, y: f32, h: f32, name: str, on: f32, r: f32, over: f32) {
+    let c = mix(mix(t.border, t.dim, over), t.accent, on)
+    let b = 1.0 + on
+    box(mut v, "ring", x - b, y - b, 158.0 + b * 2.0, h - 24.0 + b * 2.0, ui.Style { border: col(c), border_w: b, radius: r + b })
+    mid(mut v, "name", x + 2.0, y + h - 9.0, name, mix(t.dim, t.text, std.f32.max(on, over)), 13.0, if on > 0.5 { SEMI } else { MEDIUM })
+}
+
+priv fn preset_tile(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, c: trolllauncher_blood.themes.Pal, p: Preset, on: f32, over: f32) {
+    // картинка макета рисуется со своим скруглением, а не с текущим
+    let keep_round = v.look.round
+    v.look.round = 1.0
+    let k = p.round
+    let h: f32 = 100.0
+    fill(mut v, "win", 2.0, 2.0, 158.0, h, c.bg, 10.0 * k)
+    let area: [f32; 4] = [24.0, 12.0, 136.0, h - 10.0]
+    if p.nav == 0 { for i in 0..4u64 { fill(mut v, "d$i", 9.5, 14.5 + i.to_f32() * 13.0, 7.0, 7.0, if i == 0 { c.accent } else { c.faint }, 2.0 * k) } }
+    if p.nav == 1 {
+        area = [48.0, 12.0, 112.0, h - 10.0]
+        for i in 0..4u64 {
+            let y = 18.0 + i.to_f32() * 12.0
+            fill(mut v, "d$i", 9.0, y - 3.0, 6.0, 6.0, if i == 0 { c.accent } else { c.faint }, 2.0 * k)
+            fill(mut v, "e$i", 18.0, y - 2.0, 22.0, 4.0, if i == 0 { c.text } else { c.dim }, 2.0)
+        }
+    }
+    if p.nav == 2 {
+        area = [7.0, 21.0, 148.0, h - 24.0]
+        for i in 0..4u64 {
+            let x = 12.0 + i.to_f32() * 26.0
+            fill(mut v, "d$i", x, 9.0, 5.0, 5.0, if i == 0 { c.accent } else { c.faint }, k)
+            fill(mut v, "e$i", x + 7.0, 10.0, 14.0, 3.0, c.dim, 1.0)
+        }
+    }
+    if p.nav == 4 {
+        area = [7.0, 12.0, 148.0, h - 30.0]
+        fill(mut v, "dock", 46.0, h - 14.5, 70.0, 13.0, c.panel, 6.0 * k)
+        for i in 0..5u64 { fill(mut v, "d$i", 54.0 + i.to_f32() * 12.0, h - 11.0, 6.0, 6.0, if i == 0 { c.accent } else { c.faint }, 2.0 * k) }
+    }
+    if p.nav == 3 {
+        for i in 0..4u64 {
+            let x = 10.0 + i.to_f32() * 24.0
+            fill(mut v, "d$i", x, 8.0, 5.0, 5.0, if i == 0 { c.green } else { 0x8b5d33 }, 1.0)
+            fill(mut v, "e$i", x + 7.0, 9.0, 12.0, 3.0, c.dim, 1.0)
+        }
+        fill(mut v, "side", 126.0, 18.0, 34.0, h - 28.0, c.panel, 0.0)
+        fill(mut v, "sq", 138.0, 23.0, 10.0, 10.0, 0x3cb44b, 1.0)
+        for i in 0..5u64 { fill(mut v, "s$i", 131.0, 40.0 + i.to_f32() * 7.0, 20.0, 3.0, c.dim, 1.0) }
+        fill(mut v, "grid", 2.0, 18.0, 124.0, h - 28.0, c.content, 0.0)
+        for i in 0..8u64 {
+            let x = 14.0 + (i % 4).to_f32() * 22.0
+            let y = 30.0 + (i / 4).to_f32() * 26.0
+            fill(mut v, "g$i", x - 5.5, y - 5.5, 11.0, 11.0, if i == 0 { c.accent } else { 0x6b8f3c }, 1.0)
+            fill(mut v, "h$i", x - 8.0, y + 9.5, 16.0, 3.0, c.dim, 1.0)
+        }
+        fill(mut v, "bar", 8.0, h - 6.0, 80.0, 3.0, c.dim, 1.0)
+    } else {
+        fill(mut v, "cont", area[0], area[1], area[2], area[3], c.content, 7.0 * k)
+        let (x, y, w, hh) = (area[0] + 8.0, area[1] + 8.0, area[2] - 16.0, area[3] - 16.0)
+        box(mut v, "card", x, y, w, hh, ui.Style { bg: col(c.panel), border: col(c.border), border_w: 1.0, radius: 6.0 * k })
+        fill(mut v, "l1", x + 7.0, y + 7.0, w * 0.55, 5.0, c.text, 2.0)
+        fill(mut v, "l2", x + 7.0, y + 16.0, w * 0.75, 3.0, c.dim, 1.0)
+        fill(mut v, "btn", x + 7.0, y + hh - 15.0, 34.0, 9.0, c.accent, 4.0 * k)
+    }
+    tile(mut v, t, 2.0, 2.0, 124.0, p.name, on, 10.0 * k, over)
+    v.look.round = keep_round
+}
+
+priv fn theme_tile(mut v: ui.View<Msg>, t: trolllauncher_blood.themes.Pal, c: trolllauncher_blood.themes.Pal, name: str, on: f32, over: f32) {
+    fill(mut v, "win", 2.0, 2.0, 158.0, 88.0, c.bg, 10.0)
+    box(mut v, "cont", 24.0, 14.0, 136.0, 76.0, ui.Style { bg: col(c.content), radii: .Some(ui.CornerRadii { tl: 7.0, br: 10.0 }) })
+    for i in 0..3u64 { fill(mut v, "d$i", 9.5, 16.5 + i.to_f32() * 14.0, 7.0, 7.0, if i == 0 { c.accent } else { c.faint }, 3.5) }
+    box(mut v, "card", 33.0, 23.0, 118.0, 58.0, ui.Style { bg: col(c.panel), border: col(c.border), border_w: 1.0, radius: 6.0 })
+    fill(mut v, "l1", 41.0, 32.0, 65.0, 6.0, c.text, 3.0)
+    fill(mut v, "l2", 41.0, 43.0, 88.5, 4.0, c.dim, 2.0)
+    fill(mut v, "btn", 41.0, 63.0, 38.0, 11.0, c.accent, 4.0)
+    fill(mut v, "b2", 84.0, 63.0, 26.0, 11.0, c.raised, 4.0)
+    let dots: [u32; 3] = [c.green, c.yellow, c.danger]
+    for i in 0..3u64 { fill(mut v, "p$i", 138.0 - i.to_f32() * 9.0, 65.5, 6.0, 6.0, dots[i], 3.0) }
+    tile(mut v, t, 2.0, 2.0, 112.0, name, on, 10.0, over)
+}
+
+pub fn settings(s: State, mut v: ui.View<Msg>, w: f32) -> f32 {
+    let t = pal(s, v)
+    let ex = v.look.edge + 258.0
+    let wd = std.f32.min(700.0, w - v.look.edge - ex)
+    top(mut v, "h1", v.look.edge, 26.2, "Настройки", t.text, 26.0, BOLD)
+    let d1 = gp(v, 1.5, 26.0)
+    for i in 0..6u64 {
+        let on = s.section == i
+        let y = 80.0 + i.to_f32() * 38.0
+        let ic = match i { 0 => Ic.Image, 1 => Ic.Cube, 2 => Ic.Play, 3 => Ic.Folder, 4 => Ic.User, _ => Ic.Globe }
+        let y = y + d1
+        let a = ease(mut v, "a$i", on, ui.motion.SNAP)
+        let k = hov(mut v, "s$i")
+        let _ = hit(mut v, "s$i", v.look.edge, y, 214.0, 36.0, ui.Style { bg: tint(t.hover, std.f32.max(a * 0.8, k * 0.6)), radius: 8.0 }, .Section(i))
+        let c = mix(t.dim, t.text, std.f32.max(a, k))
+        icon_at(mut v, "i$i", ic, v.look.edge + 20.0, y + 18.0, 17.0, mix(c, t.accent, a))
+        mid(mut v, "t$i", v.look.edge + 40.0, y + 18.5, SECTIONS[i], c, 14.0, if on { SEMI } else { MEDIUM })
+    }
+    let k = pulse(mut v, "sub", s.sub_n, ui.motion.GLIDE)
+    veil(mut v, "sec${s.section}", 0.0, 8.0 * k, 1.0 - k) { mut v =>
+        top(mut v, "h2", ex, 26.2 + gp(v, 0.0, 10.0), SECTIONS[s.section], t.text, 20.0, BOLD)
+        let y = if s.section == 0 { looks(s, mut v, wd) } else { 64.0 + gp(v, 0.0, 30.0) }
+        // остальное описывает движок
+        if s.set_of == s.section { at(mut v, "set", ex, y) { mut v => sheet(s, mut v, "set", s.set, wd, 10.0) } }
+        box(mut v, "low", 0.0, y, 1.0, 300.0, ui.Style {})
+        at(mut v, "pad", ex, y) { mut v => () }
+    }
+    320.0
+}
+
+priv fn looks(s: State, mut v: ui.View<Msg>, wd: f32) -> f32 {
+    let t = pal(s, v)
+    let ex = v.look.edge + 258.0
+    let d = gp(v, 2.0, 30.0)
+    mid(mut v, "a1", ex, 77.3 + d, "Макет", t.text, 14.5, SEMI)
+    let text = wrap(mut v, "Облик целиком: тема, где меню, углы, плотность, иконки и шрифт. Ниже всё можно подправить по отдельности.", 13.0, REGULAR, wd, 3)
+    lines(mut v, "a2", ex, 95.5 + d, text, t.dim, 13.0, REGULAR)
+    // при ширине 700 всё стоит как на снимке: 4 плитки в ряд и две строки описания
+    let cols = std.num.max(std.f32.floor((wd + 10.0) / 168.0).to_u64(), 1u64)
+    let y0 = 107.0 + d + text.len().to_f32() * 16.0
+    let ps = presets()
+    for i in 0..ps.len() {
+        let c = palette(s.themes, ps[i].theme)
+        let here = v.hover_within(v.id_at("pre", i))
+        let over = ease(mut v, "pre~$i", here, HOV)
+        let on = ease(mut v, "preon$i", ps[i].id == s.preset, ui.motion.SNAP)
+        v.col_at("pre", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: ex - 2.0 + (i % cols).to_f32() * 168.0, top: y0 + (i / cols).to_f32() * 134.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(162.0), h: .Fixed(126.0) }) { mut v => v.on_click(tell("look", [("k", "preset"), ("v", ps[i].id.clone())])); preset_tile(mut v, t, c, ps[i], on, over) }
+        }
+    }
+    let y1 = y0 + 8.0 + ((ps.len() + cols - 1) / cols).to_f32() * 134.0
+    rule(mut v, t, wd, "r1", y1)
+    mid(mut v, "b1", ex, y1 + 18.3, "Тема", t.text, 14.5, SEMI)
+    mid(mut v, "b2", ex, y1 + 44.0, "${s.themes.len()} тем: тёмные и светлые. Меняется сразу.", t.dim, 13.0, REGULAR)
+    let n: u64 = 0
+    for i in 0..s.themes.len() {
+        let mine = s.themes[i].id == s.theme
+        if !s.all_themes && i >= 7 && !mine { continue }
+        let here = v.hover_within(v.id_at("th", i))
+        let over = ease(mut v, "th~$i", here, HOV)
+        let on = ease(mut v, "thon$i", mine, ui.motion.SNAP)
+        v.col_at("th", i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: ex - 2.0 + (n % cols).to_f32() * 168.0, top: y1 + 64.0 + (n / cols).to_f32() * 122.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("in", ui.Box { w: .Fixed(162.0), h: .Fixed(114.0) }) { mut v => v.on_click(tell("look", [("k", "theme"), ("v", s.themes[i].id.clone())])); theme_tile(mut v, t, s.themes[i].p, s.themes[i].name, on, over) }
+        }
+        n += 1
+    }
+    let y = y1 + 65.0 + ((n + cols - 1) / cols).to_f32() * 122.0 - 2.0
+    let _ = button(mut v, t, "more", ex, y, 30.0, if s.all_themes { "Свернуть" } else { "Все темы (${s.themes.len()})" }, .None, .Secondary, .AllThemes)
+    y += 58.0
+    mid(mut v, "c1", ex, y, "Акцент", t.text, 14.5, SEMI)
+    mid(mut v, "c2", ex, y + 25.0, "Цвет кнопок, подсветок и логотипа. «Как в теме» — свой акцент у каждой темы.", t.dim, 13.0, REGULAR)
+    let own = palette(s.themes, s.theme).accent
+    for i in 0..9u64 {
+        let c = if i == 0 { own } else { ACCENTS[i - 1] }
+        let x = ex + i.to_f32() * 44.0
+        let on = ease(mut v, "aon$i", s.accent == i, ui.motion.SNAP)
+        if on > 0.01 { let q = 24.0 + 10.0 * on; box(mut v, "ar$i", x + 17.0 - q / 2.0, y + 62.0 - q / 2.0, q, q, ui.Style { border: tint(t.text, on), border_w: 2.0, radius: q / 2.0 }) }
+        let g = 24.0 + 3.0 * hov(mut v, "ac$i")
+        fill(mut v, "ad$i", x + 17.0 - g / 2.0, y + 62.0 - g / 2.0, g, g, c, g / 2.0)
+        let _ = hit(mut v, "ac$i", x, y + 45.0, 34.0, 34.0, ui.Style { radius: 17.0 }, .Do { line: cmd_with("look", [("k", "accent")], [("v", "$i")]) })
+        if i == 0 { let w = width(mut v, "Т", 12.0, BOLD); mid(mut v, "at", x + 17.0 - w / 2.0, y + 62.0, "Т", on_color(c), 12.0, BOLD) }
+    }
+    y += 96.0
+    rule(mut v, t, wd, "r2", y)
+    y + 14.0
+}

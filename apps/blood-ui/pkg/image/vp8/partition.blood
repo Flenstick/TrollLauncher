@@ -1,0 +1,224 @@
+namespace image
+
+// Single-base normalization LUT indexed by width in 1..=255 (index 0 unused).
+// [w] = (w << shift) - 1, where shift = 7 - floor(log2(w)) = leading_zeros(w) - 24.
+priv const VP8_NORM: [u8; 256] = [
+      0,127,127,191,127,159,191,223,127,143,159,175,191,207,223,239,
+    127,135,143,151,159,167,175,183,191,199,207,215,223,231,239,247,
+    127,131,135,139,143,147,151,155,159,163,167,171,175,179,183,187,
+    191,195,199,203,207,211,215,219,223,227,231,235,239,243,247,251,
+    127,129,131,133,135,137,139,141,143,145,147,149,151,153,155,157,
+    159,161,163,165,167,169,171,173,175,177,179,181,183,185,187,189,
+    191,193,195,197,199,201,203,205,207,209,211,213,215,217,219,221,
+    223,225,227,229,231,233,235,237,239,241,243,245,247,249,251,253,
+    127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,
+    143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,
+    159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,
+    175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,
+    191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,
+    207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,
+    223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,
+    239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,
+]
+
+// Shifted normalization LUT indexed by sm1 = split - 1 in 0..=254 ([i] = VP8_NORM[i + 1]),
+// avoiding a serial +1 before the table load on the 0-bit branch.
+priv const VP8_NORM_P1: [u8; 256] = [
+    127,127,191,127,159,191,223,127,143,159,175,191,207,223,239,127,
+    135,143,151,159,167,175,183,191,199,207,215,223,231,239,247,127,
+    131,135,139,143,147,151,155,159,163,167,171,175,179,183,187,191,
+    195,199,203,207,211,215,219,223,227,231,235,239,243,247,251,127,
+    129,131,133,135,137,139,141,143,145,147,149,151,153,155,157,159,
+    161,163,165,167,169,171,173,175,177,179,181,183,185,187,189,191,
+    193,195,197,199,201,203,205,207,209,211,213,215,217,219,221,223,
+    225,227,229,231,233,235,237,239,241,243,245,247,249,251,253,127,
+    128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,
+    144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,
+    160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,
+    176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,
+    192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,
+    208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,
+    224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,
+    240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,  0,
+]
+
+@derive(Copy)
+priv struct Vp8Partition {
+    data: [u8],
+    at: u64,
+    range_m1: u32,
+    bits: u32,
+    nbits: u32,
+    eof: bool,
+}
+
+priv fn vp8_partition(data: [u8]) -> Vp8Partition {
+    Vp8Partition { data: data, at: 0, range_m1: 254, bits: 0, nbits: 0, eof: false }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8_read_bit(mut part: Vp8Partition, probability: u32) -> u32 {
+    if part.nbits < 8 {
+        if part.at >= part.data.len() {
+            part.eof = true
+            return 0
+        }
+        part.bits |= part.data[part.at].to_u32() << (8 - part.nbits)
+        part.at += 1
+        part.nbits += 8
+    }
+    let split = ((part.range_m1 * probability) >> 8) + 1
+    let high = part.bits >= split << 8
+    let width = if high { part.range_m1 + 1 - split } else { split }
+    // The selected interval is 1..255. Normalizing its top bit needs
+    // at most seven shifts; the refill above guarantees eight live bits.
+    let shift = width.leading_zeros() - 24
+    part.range_m1 = (width << shift) - 1
+    part.bits = (part.bits - (if high { split << 8 } else { 0 })) << shift
+    part.nbits -= shift
+    if high { 1 } else { 0 }
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_read_uint(mut part: Vp8Partition, probability: u32, count: u32) -> u32 {
+    let value: u32 = 0
+    for i in 0..count {
+        if vp8_read_bit(mut part, probability) != 0 { value |= 1u32 << (count - 1 - i) }
+    }
+    value
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_read_int(mut part: Vp8Partition, probability: u32, count: u32) -> i32 {
+    let value = vp8_read_uint(mut part, probability, count).to_i32()
+    if vp8_read_bit(mut part, probability) != 0 { -value } else { value }
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_read_optional(mut part: Vp8Partition, probability: u32, count: u32) -> i32 {
+    if vp8_read_bit(mut part, probability) == 0 { return 0 }
+    vp8_read_int(mut part, probability, count)
+}
+
+
+@derive(Copy)
+priv struct Vp8Fast {
+    pos: u64,
+    value: u64,
+    range_m1: u32,
+    bits: i32,
+    eof: bool,
+}
+
+@inline @overflow(wrap) priv fn vp8_fast_save(mut d: Vp8Fast, s: Vp8Fast) { d.pos = s.pos; d.value = s.value; d.range_m1 = s.range_m1; d.bits = s.bits; d.eof = s.eof }
+
+@inline @overflow(wrap) priv fn vp8_partition_to_fast(p: Vp8Partition) -> Vp8Fast { Vp8Fast { pos: p.at, value: (p.bits >> (16 - p.nbits)).to_u64(), range_m1: p.range_m1, bits: p.nbits.to_i32() - 8, eof: p.eof } }
+@cold
+@overflow(wrap) priv fn vp8_fast_refill_tail(data: [u8], pos: u64, value: u64, bits: i32) -> (u64, u64, i32) {
+    let p = pos; let v = value; let b = bits; while p < data.len() && b < 48 { v = (v << 8) | data[p].to_u64(); p += 1; b += 8 }; (p, v, b)
+}
+
+@cold
+@overflow(wrap)
+priv fn vp8_fast_refill_cold(data: [u8], pos: u64, value: u64, bits: i32) -> (u64, u64, i32) {
+    if data.len() >= 8 && pos <= data.len() - 8 {
+        return (pos + 7, (value << 56) | (std.bytes.load_u64_be(data, pos) >> 8), bits + 56)
+    }
+    vp8_fast_refill_tail(data, pos, value, bits)
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_fast_refill(data: [u8], mut s: Vp8Fast) -> bool {
+    let (p, v, b) = vp8_fast_refill_cold(data, s.pos, s.value, s.bits)
+    s.pos = p; s.value = v; s.bits = b
+    if b < 0 { s.eof = true; return false }
+    true
+}
+
+/// Branchless boolean read without refilling (for fixed-prob category/sign bits).
+@inline(always) @overflow(wrap)
+priv fn vp8_fast_read_bl(mut s: Vp8Fast, probability: u32) -> u32 {
+    let sh_bits = s.bits.to_u32()
+    let top = s.value >> sh_bits
+    let sm1 = (s.range_m1 * probability) >> 8
+    let split = sm1 + 1
+    let high = top > sm1.to_u64()
+    let sub = if high { split.to_u64() << sh_bits } else { 0u64 }
+    s.value -= sub
+    let w = (if high { s.range_m1 - sm1 } else { split }) & 255
+    s.range_m1 = VP8_NORM[w.to_u64()].to_u32()
+    s.bits -= (w.leading_zeros() - 24).to_i32()
+    if high { 1u32 } else { 0u32 }
+}
+
+/// Branchless equiprobable (p=128) read without refilling.
+@inline(always) @overflow(wrap)
+priv fn vp8_fast_read_half_bl(mut s: Vp8Fast) -> u32 {
+    let sh_bits = s.bits.to_u32()
+    let top = s.value >> sh_bits
+    let half = s.range_m1 >> 1
+    let split = half + 1
+    let high = top > half.to_u64()
+    let sub = if high { split.to_u64() << sh_bits } else { 0u64 }
+    s.value -= sub
+    let nr = if high { s.range_m1 - split } else { half }
+    let need = if nr < 127 { 1u32 } else { 0u32 }
+    s.range_m1 = (nr << need) | need
+    s.bits -= need.to_i32()
+    if high { 1u32 } else { 0u32 }
+}
+
+/// Branchless sign-bit (p=128) read with cold refill (`s.range_m1 in 127..=253`).
+/// Returns `0xffff_ffff` for bit 1 (negative) or `0` for bit 0 (non-negative), and returns `0`
+/// when refill fails on EOF.
+@inline(always) @overflow(wrap)
+priv fn vp8_fast_read_sign(data: [u8], mut s: Vp8Fast) -> u32 {
+    if s.bits < 0 && !vp8_fast_refill(data, mut s) { return 0 }
+    let sh_bits = s.bits.to_u32()
+    let top = s.value >> sh_bits
+    let half = s.range_m1 >> 1
+    let mask = if top > half.to_u64() { 0xffff_ffffu32 } else { 0u32 }
+    s.value -= (((half + 1) & mask).to_u64()) << sh_bits
+    s.range_m1 = (s.range_m1 + mask) | 1
+    s.bits -= 1
+    mask
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_fast_read_half(data: [u8], mut s: Vp8Fast) -> u32 {
+    if s.bits < 0 && !vp8_fast_refill(data, mut s) { return 0 }
+    vp8_fast_read_half_bl(mut s)
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_fast_read_branchless(data: [u8], mut s: Vp8Fast, probability: u32) -> u32 {
+    if s.bits < 0 && !vp8_fast_refill(data, mut s) { return 0 }
+    vp8_fast_read_bl(mut s, probability)
+}
+
+/// Read one boolean bit with cold refill when `s.bits < 0` (returns `0` on EOF refill failure).
+/// Shifts `s.value` right in parallel with `s.range_m1 * probability`, looks up `range_m1` in
+/// `VP8_NORM`, and computes the shift count via `leading_zeros` to avoid a second table load on
+/// the critical path. Indexes `VP8_NORM_P1` directly by `sm1` on the `0` branch to skip `+ 1`
+/// before the load.
+@inline(always) @overflow(wrap)
+priv fn vp8_fast_read(data: [u8], mut s: Vp8Fast, probability: u32) -> u32 {
+    if s.bits < 0 && !vp8_fast_refill(data, mut s) { return 0 }
+    let sh_bits = s.bits.to_u32()
+    let top = s.value >> sh_bits
+    let sm1 = ((s.range_m1 * probability) >> 8) & 255
+    if top > sm1.to_u64() {
+        s.value -= (sm1 + 1).to_u64() << sh_bits
+        let w = (s.range_m1 - sm1) & 255
+        s.range_m1 = VP8_NORM[w.to_u64()].to_u32()
+        s.bits -= (w.leading_zeros() - 24).to_i32()
+        return 1
+    }
+    s.range_m1 = VP8_NORM_P1[sm1.to_u64()].to_u32()
+    s.bits -= ((sm1 + 1).leading_zeros() - 24).to_i32()
+    0
+}

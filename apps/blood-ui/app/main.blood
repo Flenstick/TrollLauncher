@@ -1,0 +1,12 @@
+/// Окно TrollLauncher на Blood. Запускает его сам лаунчер: данные идут через stdin, команды — через stdout.
+namespace trolllauncher_blood
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        if (std.os.env("TLB_PIPE") ?? "") == "" {
+            std.sys.Stdio.eprintln("Это окно открывает сам лаунчер: запусти trolllauncher")
+            return 1
+        }
+        trolllauncher_blood.view.run()
+    }
+}

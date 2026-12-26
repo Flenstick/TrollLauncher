@@ -1,0 +1,446 @@
+namespace image
+
+/// QOI (Quite OK Image) is a lossless RGBA codec: a 14-byte header, a stream of one- to
+/// five-byte chunks, and an 8-byte end marker. Its 64-slot index starts as transparent black,
+/// and every chunk read leaves the current pixel in that index (matching the reference decoder),
+/// so run chunks also update it.
+priv const QOI_HEADER_LEN: u64 = 14
+priv const QOI_END_LEN: u64 = 8
+priv const QOI_MIN_BYTES: u64 = QOI_HEADER_LEN + QOI_END_LEN
+priv const QOI_LANE_MASK: u64 = 0x00ff_00ff_00ff_00ff
+priv const QOI_ALPHA_LANE: u64 = 0x00ff_0000_0000_0000
+priv const QOI_RGB_LANES: u64 = 0x0000_00ff_00ff_00ff
+priv const QOI_HASH_MUL: u64 = 0x0003_0007_0005_000b
+priv const QOI_ENC_BUF_LEN: u64 = 16384
+priv const QOI_ENC_BUF_SAFE: u64 = 16376
+priv const QOI_ENC_CHUNK_BYTES: u64 = 3200 * 4
+priv const QOI_DEC_BLOCK_PX: u64 = 16384
+
+pub const QOI_MODE_DELTA: u32 = 0
+pub const QOI_MODE_MIXED: u32 = 1
+pub const QOI_MODE_LUMA_SPEC: u32 = 2
+pub const QOI_MODE_RGB_SPEC: u32 = 3
+pub const QOI_MODE_RGB_PURE: u32 = 4
+pub const QOI_MODE_RGBA_PURE: u32 = 5
+
+priv const QOI_RET_ERR: u32 = 0
+priv const QOI_RET_OK: u32 = 1
+priv const QOI_RET_EAGER: u32 = 2
+priv const QOI_RET_SPECIAL: u32 = 3
+
+/// Shuffle masks loaded at `k * 4` (`k` in `0..=4`) to move pixel delta `k - 1` into lane 0
+/// (or zero when `k == 0`) with a single `vpshufb`.
+priv const QOI_LUMA_PICK: [u8; 32] = [
+    16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+]
+
+priv fn qoi_end_ok(data: [u8]) -> bool {
+    if data.len() < QOI_END_LEN { return false }
+    std.bytes.load_u64_le(data, data.len() - QOI_END_LEN) == 0x0100_0000_0000_0000
+}
+
+/// Reads the fixed header and requires the complete file shape: magic, 3 or 4 channels, both
+/// colorspaces, a bounded pixel count, and the end marker at the very end of `data`.
+pub fn qoi_header(data: [u8], caps: Caps) -> Header fails { Error } {
+    if data.len() < QOI_MIN_BYTES { fail Error.Malformed }
+    if std.bytes.load_u32_le(data, 0) != 0x6669_6f71 { fail Error.Malformed }
+    if !qoi_end_ok(data) { fail Error.Malformed }
+    let channels = data[12]
+    if channels != 3 && channels != 4 { fail Error.Malformed }
+    if data[13] > 1 { fail Error.Malformed }
+    new_header(.Qoi, be32(data, 4), be32(data, 8), channels, channels == 4, caps)?
+}
+
+/// Space the channels 16 bits apart, in R, B, G, A order. One multiply
+/// then puts 3R + 7B + 5G + 11A in the top lane. No other column can
+/// carry into it: even the full dot product fits in 13 bits.
+@inline
+@overflow(wrap)
+priv fn qoi_lanes(px: u32) -> u64 {
+    let v = px.to_u64()
+    (v | (v << 24)) & QOI_LANE_MASK
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_slot(lanes: u64) -> u64 {
+    (lanes.wrapping_mul(QOI_HASH_MUL) >> 48) & 63
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_pack(lanes: u64) -> u32 {
+    (lanes | (lanes >> 24)).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_is_run(op: u64) -> bool {
+    op - 0xc0 < 62
+}
+
+/// DIFF (64..127) and LUMA (128..191) lane deltas biased by 256 so additions never
+/// carry across channels; all other entries are zero.
+priv const QOI_DELTAS: [u64; 256] = [
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x000000fe00fe00fe, 0x000000fe00ff00fe, 0x000000fe010000fe, 0x000000fe010100fe,
+    0x000000ff00fe00fe, 0x000000ff00ff00fe, 0x000000ff010000fe, 0x000000ff010100fe,
+    0x0000010000fe00fe, 0x0000010000ff00fe, 0x00000100010000fe, 0x00000100010100fe,
+    0x0000010100fe00fe, 0x0000010100ff00fe, 0x00000101010000fe, 0x00000101010100fe,
+    0x000000fe00fe00ff, 0x000000fe00ff00ff, 0x000000fe010000ff, 0x000000fe010100ff,
+    0x000000ff00fe00ff, 0x000000ff00ff00ff, 0x000000ff010000ff, 0x000000ff010100ff,
+    0x0000010000fe00ff, 0x0000010000ff00ff, 0x00000100010000ff, 0x00000100010100ff,
+    0x0000010100fe00ff, 0x0000010100ff00ff, 0x00000101010000ff, 0x00000101010100ff,
+    0x000000fe00fe0100, 0x000000fe00ff0100, 0x000000fe01000100, 0x000000fe01010100,
+    0x000000ff00fe0100, 0x000000ff00ff0100, 0x000000ff01000100, 0x000000ff01010100,
+    0x0000010000fe0100, 0x0000010000ff0100, 0x0000010001000100, 0x0000010001010100,
+    0x0000010100fe0100, 0x0000010100ff0100, 0x0000010101000100, 0x0000010101010100,
+    0x000000fe00fe0101, 0x000000fe00ff0101, 0x000000fe01000101, 0x000000fe01010101,
+    0x000000ff00fe0101, 0x000000ff00ff0101, 0x000000ff01000101, 0x000000ff01010101,
+    0x0000010000fe0101, 0x0000010000ff0101, 0x0000010001000101, 0x0000010001010101,
+    0x0000010100fe0101, 0x0000010100ff0101, 0x0000010101000101, 0x0000010101010101,
+    0x000000e000d800d8, 0x000000e100d900d9, 0x000000e200da00da, 0x000000e300db00db,
+    0x000000e400dc00dc, 0x000000e500dd00dd, 0x000000e600de00de, 0x000000e700df00df,
+    0x000000e800e000e0, 0x000000e900e100e1, 0x000000ea00e200e2, 0x000000eb00e300e3,
+    0x000000ec00e400e4, 0x000000ed00e500e5, 0x000000ee00e600e6, 0x000000ef00e700e7,
+    0x000000f000e800e8, 0x000000f100e900e9, 0x000000f200ea00ea, 0x000000f300eb00eb,
+    0x000000f400ec00ec, 0x000000f500ed00ed, 0x000000f600ee00ee, 0x000000f700ef00ef,
+    0x000000f800f000f0, 0x000000f900f100f1, 0x000000fa00f200f2, 0x000000fb00f300f3,
+    0x000000fc00f400f4, 0x000000fd00f500f5, 0x000000fe00f600f6, 0x000000ff00f700f7,
+    0x0000010000f800f8, 0x0000010100f900f9, 0x0000010200fa00fa, 0x0000010300fb00fb,
+    0x0000010400fc00fc, 0x0000010500fd00fd, 0x0000010600fe00fe, 0x0000010700ff00ff,
+    0x0000010801000100, 0x0000010901010101, 0x0000010a01020102, 0x0000010b01030103,
+    0x0000010c01040104, 0x0000010d01050105, 0x0000010e01060106, 0x0000010f01070107,
+    0x0000011001080108, 0x0000011101090109, 0x00000112010a010a, 0x00000113010b010b,
+    0x00000114010c010c, 0x00000115010d010d, 0x00000116010e010e, 0x00000117010f010f,
+    0x0000011801100110, 0x0000011901110111, 0x0000011a01120112, 0x0000011b01130113,
+    0x0000011c01140114, 0x0000011d01150115, 0x0000011e01160116, 0x0000011f01170117,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+]
+
+/// Lane retention mask for branchless DIFF/LUMA/RGB/RGBA decode:
+/// full lanes for DIFF/LUMA (bit 0 = 1), alpha lane only for RGB (0xfe), zero for RGBA (0xff).
+priv const QOI_KEEP: [u64; 256] = [
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff,
+    0x00ff00ff00ff00ff, 0x00ff00ff00ff00ff, 0x00ff000000000000, 0x0000000000000000,
+]
+
+@inline
+@overflow(wrap)
+priv fn qoi_u8x16_to_u32x4(v: simd<u8, 16>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(v, mut tmp, 0)
+    std.simd.u32x4.load(tmp, 0)
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_u32x4_to_u8x16(v: simd<u32, 4>) -> simd<u8, 16> {
+    let tmp: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(v, mut tmp, 0)
+    std.simd.u8x16.load(tmp, 0)
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_u8x32_to_u32x8(v: simd<u8, 32>) -> simd<u32, 8> {
+    let tmp: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(v, mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0)
+}
+
+@inline
+@overflow(wrap)
+priv fn qoi_u16x16_to_u32x8(v: simd<u16, 16>) -> simd<u32, 8> {
+    let tmp: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(v, mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0)
+}
+
+/// Computes `(r*3 + g*5 + b*7 + a*11) & 63` for 8 packed RGBA pixels using 16-bit `vpmullw`
+/// (max partial sum `255*7 + 255*11 = 4590`), avoiding both emulated 64-bit multiplies and
+/// scalar shift-add chains.
+@inline
+@overflow(wrap)
+priv fn qoi_hash8_u16(px16: simd<u16, 16>) -> simd<u32, 8> {
+    let m255 = std.simd.u16x16.splat(0x00ff)
+    let w_rb = std.simd.u16x16.from_array([3, 7, 3, 7, 3, 7, 3, 7, 3, 7, 3, 7, 3, 7, 3, 7])
+    let w_ga = std.simd.u16x16.from_array([5, 11, 5, 11, 5, 11, 5, 11, 5, 11, 5, 11, 5, 11, 5, 11])
+    let rb = (px16 & m255) * w_rb
+    let ga = (px16 >> std.simd.u16x16.splat(8)) * w_ga
+    let sum32 = qoi_u16x16_to_u32x8(rb + ga)
+    (sum32 + (sum32 >> std.simd.u32x8.splat(16))) & std.simd.u32x8.splat(63)
+}
+
+/// Fills `dst[at_in * 4 .. end * 4]` with `packed` using 32-byte SIMD stores when `>= 8` pixels.
+priv fn qoi_fill_run_wide(mut dst: [u8], at_in: u64, end_in: u64, packed: u32) -> u64 {
+    let dst_len = dst.len()
+    let end_b = end_in * 4
+    let stop_b = if end_b < dst_len { end_b } else { dst_len & 0xffff_ffff_ffff_fffc }
+    let b = at_in * 4
+    if b + 32 <= stop_b {
+        let v = std.simd.u32x8.splat(packed)
+        let last_b = stop_b - 32
+        while b < last_b {
+            std.simd.u32x8.store(v, mut dst, b)
+            b += 32
+        }
+        std.simd.u32x8.store(v, mut dst, last_b)
+        return stop_b >> 2
+    }
+    if stop_b >= 4 {
+        let last_b = stop_b - 4
+        while b <= last_b {
+            std.bytes.store_u32_le_slice(mut dst, b, packed)
+            b += 4
+        }
+    }
+    stop_b >> 2
+}
+
+/// Fills `dst[at_in * 4 .. end * 4]` with `packed`.
+@inline
+priv fn qoi_fill_run_px(mut dst: [u8], at_in: u64, end: u64, packed: u32) -> u64 {
+    qoi_fill_run_wide(mut dst, at_in, end, packed)
+}
+
+/// Materializes `index[0..63]` for pixels `[synced..at)` from `dst` when a lazy kernel hits an
+/// `INDEX` chunk or transitions back to an eager kernel. Slots `64..127` act as a dead sink so
+/// the reverse early-exit scan stays completely branchless.
+priv fn qoi_sync_index(mut index: [u32; 128], dst: [u8], synced: u64, at_in: u64) {
+    let safe_at = dst.len() >> 2
+    let at = if at_in < safe_at { at_in } else { safe_at }
+    if synced >= at { return }
+    if at - synced > 384 {
+        let j = at
+        let seen: u64 = 0
+        while j > synced && seen != 0xffff_ffff_ffff_ffff {
+            j -= 1
+            let pk = std.bytes.load_u32_le(dst, j * 4)
+            let s = qoi_slot(qoi_lanes(pk))
+            let dst_slot = (s | (((seen >> s) & 1) << 6)) & 127
+            index[dst_slot] = pk
+            seen = seen | (1u64 << s)
+        }
+        return
+    }
+    // Batch 8 pixels at a time via `u16x16` `vpmullw` and spill slots/pixels to 32-byte stack
+    // buffers so scalar stores avoid `vpextrd`/`vextracti128` vector-to-GPR bottlenecks.
+    let at_b = at * 4
+    let b = synced * 4
+    let sb: [u8; 32] = [0; 32]
+    let pb: [u8; 32] = [0; 32]
+    if at_b >= 32 {
+        let last8 = at_b - 32
+        while b <= last8 {
+            let px16 = std.simd.u16x16.load(dst, b)
+            std.simd.u32x8.store(qoi_hash8_u16(px16), mut sb, 0)
+            std.simd.u16x16.store(px16, mut pb, 0)
+            index[std.bytes.load_u32_le(sb, 0).to_u64() & 63] = std.bytes.load_u32_le(pb, 0)
+            index[std.bytes.load_u32_le(sb, 4).to_u64() & 63] = std.bytes.load_u32_le(pb, 4)
+            index[std.bytes.load_u32_le(sb, 8).to_u64() & 63] = std.bytes.load_u32_le(pb, 8)
+            index[std.bytes.load_u32_le(sb, 12).to_u64() & 63] = std.bytes.load_u32_le(pb, 12)
+            index[std.bytes.load_u32_le(sb, 16).to_u64() & 63] = std.bytes.load_u32_le(pb, 16)
+            index[std.bytes.load_u32_le(sb, 20).to_u64() & 63] = std.bytes.load_u32_le(pb, 20)
+            index[std.bytes.load_u32_le(sb, 24).to_u64() & 63] = std.bytes.load_u32_le(pb, 24)
+            index[std.bytes.load_u32_le(sb, 28).to_u64() & 63] = std.bytes.load_u32_le(pb, 28)
+            b += 32
+        }
+    }
+    while b < at_b {
+        let pk = std.bytes.load_u32_le(dst, b)
+        index[qoi_slot(qoi_lanes(pk))] = pk
+        b += 4
+    }
+}
+
+/// Called with a validated header. Count only the bytes before the marker
+/// as opcodes, and never let a run cross the final pixel.
+priv fn qoi_decode(data: [u8], header: Header) -> Image fails { Error } {
+    if data.len() < QOI_MIN_BYTES { fail Error.Malformed }
+    let total = header.w.to_u64() * header.h.to_u64()
+    // Even a stream of longest runs needs one opcode per 62 pixels.
+    if (total + 61) / 62 > data.len() - QOI_MIN_BYTES { fail Error.Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let force_alpha: u32 = if header.channels == 3 { 0xff00_0000 } else { 0 }
+    let chunks_end = data.len() - QOI_END_LEN
+    let index: [u32; 128] = [0; 128]
+    let px: u64 = QOI_ALPHA_LANE
+    let at: u64 = 0
+    let p: u64 = QOI_HEADER_LEN
+    let synced: u64 = 0
+    let eager_only = false
+    while at < total && p < chunks_end {
+        let rem = total - at
+        let limit = if rem > QOI_DEC_BLOCK_PX { at + QOI_DEC_BLOCK_PX } else { total }
+        let mode = if rem >= 256 {
+            qoi_sample_mode(data, p, chunks_end, eager_only, force_alpha)
+        } else {
+            QOI_MODE_DELTA
+        }
+        if mode == QOI_MODE_DELTA {
+            if synced < at {
+                qoi_sync_index(mut index, dst, synced, at)
+                synced = at
+            }
+            let (ok, nat, np, npx) = qoi_decode_delta(data, mut dst, total, at, limit, p, px, force_alpha, mut index)
+            if !ok { fail Error.Malformed }
+            if force_alpha != 0 && (npx & QOI_ALPHA_LANE) != QOI_ALPHA_LANE { eager_only = true }
+            at = nat; p = np; px = npx; synced = nat
+        } else if mode == QOI_MODE_MIXED {
+            if synced < at {
+                qoi_sync_index(mut index, dst, synced, at)
+                synced = at
+            }
+            while at < limit && p < chunks_end {
+                let (st, nat, np, npx) = qoi_decode_mixed(data, mut dst, at, limit, p, px, mut index)
+                at = nat; p = np; px = npx
+                if st == QOI_RET_OK { break }
+                if st != QOI_RET_SPECIAL { fail Error.Malformed }
+                let count = (data[p] & 63).to_u64()
+                if count >= total - at { fail Error.Malformed }
+                let raw_pk = qoi_pack(px)
+                if at == 0 { index[qoi_slot(px)] = raw_pk }
+                at = qoi_fill_run_px(mut dst, at, at + count + 1, raw_pk)
+                p += 1
+            }
+            synced = at
+        } else if mode == QOI_MODE_LUMA_SPEC && (px & QOI_ALPHA_LANE) == QOI_ALPHA_LANE {
+            while at < limit && p < chunks_end && (px & QOI_ALPHA_LANE) == QOI_ALPHA_LANE {
+                let (st, nat, np, npx) = qoi_decode_luma_spec(data, mut dst, at, limit, p, px)
+                at = nat; p = np; px = npx
+                if st == QOI_RET_OK { break }
+                if st != QOI_RET_SPECIAL { fail Error.Malformed }
+                let (sst, sat, sp, spx, ss) = qoi_lazy_special(data, chunks_end, mut dst, total, at, p, px, data[p].to_u64(), force_alpha, synced, mut index)
+                at = sat; p = sp; px = spx; synced = ss
+                if sst == QOI_RET_ERR { fail Error.Malformed }
+                if sst == QOI_RET_EAGER { eager_only = true; break }
+            }
+        } else if mode == QOI_MODE_RGB_SPEC {
+            while at < limit && p < chunks_end {
+                let (st, nat, np, npx) = qoi_decode_rgb_spec(data, mut dst, at, limit, p, px, force_alpha)
+                at = nat; p = np; px = npx
+                if st == QOI_RET_OK { break }
+                if st != QOI_RET_SPECIAL { fail Error.Malformed }
+                let (sst, sat, sp, spx, ss) = qoi_lazy_special(data, chunks_end, mut dst, total, at, p, px, data[p].to_u64(), force_alpha, synced, mut index)
+                at = sat; p = sp; px = spx; synced = ss
+                if sst == QOI_RET_ERR { fail Error.Malformed }
+                if sst == QOI_RET_EAGER { eager_only = true; break }
+            }
+        } else if mode == QOI_MODE_RGB_PURE {
+            let (st, nat, np, npx, ns) = qoi_decode_rgb_pure(data, mut dst, total, at, limit, p, px, force_alpha, synced, mut index)
+            if st == QOI_RET_ERR { fail Error.Malformed }
+            if st == QOI_RET_EAGER { eager_only = true }
+            at = nat; p = np; px = npx; synced = ns
+        } else if mode == QOI_MODE_RGBA_PURE {
+            let (st, nat, np, npx, ns) = qoi_decode_rgba_pure(data, mut dst, total, at, limit, p, px, synced, mut index)
+            if st == QOI_RET_ERR { fail Error.Malformed }
+            at = nat; p = np; px = npx; synced = ns
+        } else {
+            if synced < at {
+                qoi_sync_index(mut index, dst, synced, at)
+                synced = at
+            }
+            let (ok, nat, np, npx) = qoi_decode_delta(data, mut dst, total, at, limit, p, px, force_alpha, mut index)
+            if !ok { fail Error.Malformed }
+            if force_alpha != 0 && (npx & QOI_ALPHA_LANE) != QOI_ALPHA_LANE { eager_only = true }
+            at = nat; p = np; px = npx; synced = nat
+        }
+    }
+    if at != total || p != chunks_end { fail Error.Malformed }
+    Image { w: header.w, h: header.h, pixels: move pixels }
+}

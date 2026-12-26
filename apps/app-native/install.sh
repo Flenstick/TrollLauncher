@@ -7,6 +7,10 @@
 # Быстро на полной мощности: FAST=1 apps/app-native/install.sh
 set -e
 cd "$(dirname "$0")/../.."
+# окно на Blood вшивается в исполняемый файл; без компилятора Blood остаётся прежнее окно
+if [ -x "$HOME/.blood/bin/blood" ] && [ -x "$HOME/.local/wgpu-native/wgpu-cc" ]; then
+    packaging/blood-ui.sh
+fi
 JOBS=${JOBS:-$(( $(nproc) > 6 ? $(nproc) - 4 : 2 ))}
 build=(env JAVA_HOME=/usr/lib/jvm/java-17-openjdk cargo build --profile native -p trolllauncher-native -j "$JOBS")
 if [ -n "$FAST" ]; then

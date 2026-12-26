@@ -22,10 +22,10 @@ pub enum Blk {
     Rule,
 }
 
-const KIND_NAMES: [&str; 4] = ["Мод", "Ресурспак", "Шейдер", "Датапак"];
-const KIND_URL: [&str; 4] = ["mod", "resourcepack", "shader", "datapack"];
+pub(crate) const KIND_NAMES: [&str; 4] = ["Мод", "Ресурспак", "Шейдер", "Датапак"];
+pub(crate) const KIND_URL: [&str; 4] = ["mod", "resourcepack", "shader", "datapack"];
 
-fn short_num(n: u64) -> String {
+pub(crate) fn short_num(n: u64) -> String {
     match n {
         0..=999 => n.to_string(),
         1_000..=999_999 => format!("{:.1} тыс.", n as f64 / 1e3),
@@ -33,7 +33,7 @@ fn short_num(n: u64) -> String {
     }
 }
 
-fn human_size(b: u64) -> String {
+pub(crate) fn human_size(b: u64) -> String {
     match b {
         0..=1023 => format!("{b} Б"),
         1024..=1_048_575 => format!("{:.0} КБ", b as f64 / 1024.0),
@@ -41,7 +41,7 @@ fn human_size(b: u64) -> String {
     }
 }
 
-fn side_name(s: &str) -> &'static str {
+pub(crate) fn side_name(s: &str) -> &'static str {
     match s {
         "required" => "нужен",
         "optional" => "по желанию",
@@ -50,7 +50,7 @@ fn side_name(s: &str) -> &'static str {
     }
 }
 
-fn date_only(s: &str) -> String {
+pub(crate) fn date_only(s: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(s).map(|d| d.format("%d.%m.%Y").to_string()).unwrap_or_else(|_| s.chars().take(10).collect())
 }
 

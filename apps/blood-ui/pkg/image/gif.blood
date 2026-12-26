@@ -1,0 +1,616 @@
+namespace image
+
+/// The graphic control extension specifies how to dispose of a displayed frame.
+@derive(Eq, Copy)
+pub enum GifDisposal { Unspecified, Keep, Background, Previous }
+
+priv fn gif_disposal(raw: u8) -> GifDisposal {
+    match (raw >> 2) & 7 {
+        1 => .Keep,
+        2 => .Background,
+        3 => .Previous,
+        _ => .Unspecified,
+    }
+}
+
+/// Timing and disposal for the image now in `GifReader.frame()`.
+@derive(Copy)
+pub struct GifFrame {
+    delay_ms: u32,
+    disposal: GifDisposal,
+}
+
+@derive(Copy)
+priv struct GifRect { priv x: u32, priv y: u32, priv w: u32, priv h: u32 }
+
+priv enum GifPending {
+    Keep,
+    Clear { rect: GifRect, rgba: u32 },
+    Restore { rect: GifRect, pixels: Vec<u8> },
+}
+
+/// `gif_next` updates one canvas in place. A frame with Previous disposal
+/// saves just its affected rectangle, not a second full animation.
+pub struct GifReader {
+    priv frame: Image,
+    priv loop_count: Option<u32>,
+    priv at: u64,
+    priv caps: Caps,
+    priv global: [u8; 768],
+    priv global_entries: u32,
+    priv background: u8,
+    priv canvas_alpha: bool,
+    priv disposal: GifDisposal,
+    priv pending: GifPending,
+    priv frames: u64,
+    priv blocks: u64,
+    priv done: bool,
+    priv compressed: Vec<u8>,
+    priv indices: Vec<u8>,
+}
+
+/// The composed canvas after the last [[gif_next]], all zeros before the first. The next frame is
+/// drawn onto it.
+@inline
+pub fn GifReader.frame(r: GifReader) -> view Image from { r } { r.frame }
+
+/// NETSCAPE loop count once the stream has reached it; 0 means forever.
+@inline
+pub fn GifReader.loop_count(r: GifReader) -> Option<u32> { r.loop_count }
+
+priv fn gif_interlaced_row(y: u32, h: u32) -> u32 {
+    let first = (h + 7) / 8
+    if y < first { return y * 8 }
+    let second = if h <= 4 { 0 } else { (h - 4 + 7) / 8 }
+    if y < first + second { return 4 + (y - first) * 8 }
+    let third = if h <= 2 { 0 } else { (h - 2 + 3) / 4 }
+    if y < first + second + third { return 2 + (y - first - second) * 4 }
+    1 + (y - first - second - third) * 2
+}
+
+@inline
+@overflow(wrap)
+priv fn gif_lzw_copy_long(mut dst: [u8], src: u64, written: u64, len: u64) {
+    // Caller guarantees `src + len <= written` (disjoint) and `written + len <= dst.len()`.
+    let k: u64 = 0u64
+    while k + 32u64 <= len {
+        let v = std.simd.u8x32.load(dst, src + k)
+        std.simd.u8x32.store(v, mut dst, written + k)
+        k += 32u64
+    }
+    while k + 8u64 <= len {
+        let v = std.bytes.load_u64_le(dst, src + k)
+        std.bytes.store_u64_le_slice(mut dst, written + k, v)
+        k += 8u64
+    }
+    while k < len {
+        dst[written + k] = dst[src + k]
+        k += 1u64
+    }
+}
+
+@cold
+priv fn gif_lzw_copy_tail(mut dst: [u8], src: u64, written: u64, len: u64, expected: u64) -> u64 {
+    let copy_n = std.num.min<u64>(len, expected - written)
+    for k in 0u64..copy_n {
+        dst[written + k] = dst[src + k]
+    }
+    written + copy_n
+}
+
+@cold
+priv fn gif_refill_slow(data: [u8], dlen: u64, width: u32, mut pos: u64, mut acc: u64, mut have: u32) -> () fails { Error } {
+    while have < width {
+        if pos >= dlen { fail Error.Malformed }
+        acc |= data[pos].to_u64() << (have & 63u32)
+        pos += 1u64
+        have += 8u32
+    }
+}
+
+/// Decodes a self-contained LZW stream into `out[0..expected]`, growing `out` if shorter.
+/// Each dictionary entry `end < c < next` packs `pos | (len << 32) | (first << 48)` pointing to
+/// its already-emitted bytes in `dst` (`pos + len <= written`), avoiding stack reversals.
+@overflow(wrap)
+priv fn gif_lzw_decode_into(data: [u8], min_code_size: u32, expected: u64, mut out: Vec<u8>) fails { Error } {
+    if min_code_size == 0 { fail Error.Malformed }
+    if min_code_size > 8 { fail Error.Unsupported }
+    let dlen: u64 = data.len()
+    if expected == 0u64 || expected > 0xffff_ffffu64 || (expected + 4095u64) / 4096u64 > dlen {
+        fail Error.Malformed
+    }
+    if out.len() < expected {
+        std.Vec.resize_u8(mut out, expected, 0u8)
+    }
+    let dst = out.view_of_mut()
+    let clear: u32 = 1u32 << min_code_size
+    let end: u32 = clear + 1u32
+    let next: u32 = end + 1u32
+    let width: u32 = min_code_size + 1u32
+    let limit: u32 = 1u32 << width
+    let mask: u64 = limit.to_u64() - 1u64
+    let has_prev: bool = false
+    let prev_pos: u64 = 0u64
+    let prev_len: u64 = 0u64
+    let prev_first: u8 = 0u8
+    let tbl = [0u64; 4096]
+    let written: u64 = 0u64
+    let pos: u64 = 0u64
+    let acc: u64 = 0u64
+    let have: u32 = 0u32
+    let fast_lim: u64 = if expected >= 16u64 { expected - 16u64 } else { 0u64 }
+    while written < expected {
+        if have < width {
+            if pos < dlen && dlen - pos >= 8u64 {
+                acc |= std.bytes.load_u64_le(data, pos) << (have & 63u32)
+                let take: u32 = (63u32 - have) >> 3u32
+                pos += take.to_u64()
+                have += take << 3u32
+            } else {
+                gif_refill_slow(data, dlen, width, mut pos, mut acc, mut have)?
+            }
+        }
+        let code: u32 = (acc & mask).to_u32()
+        acc >>= width & 63u32
+        have -= width
+        if code < clear {
+            let b = code.to_u8()
+            let cur_pos = written
+            dst[written] = b
+            written += 1u64
+            if has_prev {
+                if next < 4096u32 {
+                    tbl[next] = prev_pos | ((prev_len + 1u64) << 32u64) | (prev_first.to_u64() << 48u64)
+                    next += 1u32
+                    if next >= limit && width < 12u32 {
+                        width += 1u32
+                        limit <<= 1u32
+                        mask = limit.to_u64() - 1u64
+                    }
+                }
+            } else {
+                has_prev = true
+            }
+            prev_pos = cur_pos
+            prev_len = 1u64
+            prev_first = b
+            continue
+        }
+        if code == clear {
+            next = end + 1u32
+            width = min_code_size + 1u32
+            limit = 1u32 << width
+            mask = limit.to_u64() - 1u64
+            has_prev = false
+            continue
+        }
+        if code == end { break }
+        if !has_prev || code > next { fail Error.Malformed }
+        let cur_pos = written
+        let cur_len: u64 = 0u64
+        let lead: u8 = 0u8
+        if code < next {
+            let e: u64 = tbl[code]
+            let src: u64 = e & 0xffff_ffffu64
+            let len: u64 = (e >> 32u64) & 0xffffu64
+            lead = (e >> 48u64).to_u8()
+            if len <= 8u64 && written <= fast_lim {
+                let v0 = std.bytes.load_u64_le(dst, src)
+                std.bytes.store_u64_le_slice(mut dst, written, v0)
+                written += len
+            } else if len <= 16u64 && written <= fast_lim {
+                let v0 = std.bytes.load_u64_le(dst, src)
+                let v1 = std.bytes.load_u64_le(dst, src + 8u64)
+                std.bytes.store_u64_le_slice(mut dst, written, v0)
+                std.bytes.store_u64_le_slice(mut dst, written + 8u64, v1)
+                written += len
+            } else if written + len <= expected {
+                gif_lzw_copy_long(mut dst, src, written, len)
+                written += len
+            } else {
+                written = gif_lzw_copy_tail(mut dst, src, written, len, expected)
+            }
+            cur_len = len
+        } else {
+            let len = prev_len
+            lead = prev_first
+            if len <= 8u64 && written <= fast_lim {
+                let v0 = std.bytes.load_u64_le(dst, prev_pos)
+                std.bytes.store_u64_le_slice(mut dst, written, v0)
+                written += len
+            } else if written + len <= expected {
+                gif_lzw_copy_long(mut dst, prev_pos, written, len)
+                written += len
+            } else {
+                written = gif_lzw_copy_tail(mut dst, prev_pos, written, len, expected)
+            }
+            if written < expected {
+                dst[written] = lead
+                written += 1u64
+            }
+            cur_len = len + 1u64
+        }
+        if next < 4096u32 {
+            tbl[next] = prev_pos | ((prev_len + 1u64) << 32u64) | (prev_first.to_u64() << 48u64)
+            next += 1u32
+            if next >= limit && width < 12u32 {
+                width += 1u32
+                limit <<= 1u32
+                mask = limit.to_u64() - 1u64
+            }
+        }
+        prev_pos = cur_pos
+        prev_len = cur_len
+        prev_first = lead
+    }
+    if written != expected { fail Error.Malformed }
+}
+
+priv fn gif_application(data: [u8], mut r: GifReader, mut blocks: u64) fails { Error } {
+    require(data, r.at, 1)?
+    let first_len = data[r.at].to_u64()
+    r.at += 1
+    require(data, r.at, first_len)?
+    if first_len == 0 { return }
+    let signature = data[r.at..r.at + first_len]
+    let netscape = first_len == 11
+        && (std.bytes.eq(signature, b"NETSCAPE2.0") || std.bytes.eq(signature, b"ANIMEXTS1.0"))
+    r.at += first_len
+    while true {
+        blocks += 1
+        if blocks > r.caps.max_chunks { fail Error.Malformed }
+        require(data, r.at, 1)?
+        let len = data[r.at].to_u64()
+        r.at += 1
+        if len == 0 { return }
+        require(data, r.at, len)?
+        if netscape && len >= 3 && data[r.at] == 1 { r.loop_count = .Some(le16(data, r.at + 1)) }
+        r.at += len
+    }
+}
+
+priv fn gif_fill(mut frame: Image, rect: GifRect, rgba: u32) {
+    let stride = frame.w.to_u64() * 4
+    let dst = frame.pixels.view_of_mut()
+    let v8 = std.simd.u32x8.splat(rgba)
+    let x0: u64 = rect.x.to_u64()
+    let x1: u64 = x0 + rect.w.to_u64()
+    for y in rect.y..rect.y + rect.h {
+        let row = y.to_u64() * stride
+        let x: u64 = x0
+        while x1 - x >= 8u64 {
+            std.simd.u32x8.store(v8, mut dst, row + x * 4u64)
+            x += 8u64
+        }
+        while x < x1 {
+            std.bytes.store_u32_le_slice(mut dst, row + x * 4u64, rgba)
+            x += 1u64
+        }
+    }
+}
+
+priv fn gif_dispose(mut r: GifReader) {
+    match r.pending {
+        .Keep => (),
+        .Clear { rect, rgba } => gif_fill(mut r.frame, rect, rgba),
+        .Restore { rect, pixels } => {
+            let row = rect.w.to_u64() * 4
+            for y in 0..rect.h.to_u64() {
+                let at = ((rect.y.to_u64() + y) * r.frame.w.to_u64() + rect.x.to_u64()) * 4
+                r.frame.pixels.copy_from_slice(at, pixels.view_of(), row * y, row)
+            }
+        },
+    }
+    r.pending = .Keep
+}
+
+priv fn gif_save(frame: view Image, rect: GifRect) -> GifPending {
+    let row = rect.w.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity_u8(row * rect.h.to_u64())
+    for y in rect.y..rect.y + rect.h {
+        let at = (y.to_u64() * frame.w.to_u64() + rect.x.to_u64()) * 4
+        pixels.push_bytes(frame.pixels.view_of()[at..at + row])
+    }
+    GifPending.Restore { rect, pixels }
+}
+
+@inline
+priv fn gif_blit_opaque_span(indices: [u8], src_off: u64, mut dst: [u8], dst_px_off: u64, count: u64, colors: [u32; 256]) {
+    let x: u64 = 0u64
+    while x + 4u64 <= count {
+        let w = std.bytes.load_u32_le(indices, src_off + x)
+        let c0 = colors[(w & 0xffu32).to_u64()]
+        let c1 = colors[((w >> 8u32) & 0xffu32).to_u64()]
+        let c2 = colors[((w >> 16u32) & 0xffu32).to_u64()]
+        let c3 = colors[(w >> 24u32).to_u64()]
+        let base = (dst_px_off + x) * 4u64
+        std.bytes.store_u64_le_slice(mut dst, base, c0.to_u64() | (c1.to_u64() << 32u64))
+        std.bytes.store_u64_le_slice(mut dst, base + 8u64, c2.to_u64() | (c3.to_u64() << 32u64))
+        x += 4u64
+    }
+    while x < count {
+        std.bytes.store_u32_le_slice(mut dst, (dst_px_off + x) * 4u64, colors[indices[src_off + x].to_u64()])
+        x += 1u64
+    }
+}
+
+priv fn gif_build_colors(palette: [u8], entries: u32, transparent: i32) -> [u32; 256] {
+    let colors = [0u32; 256]
+    let n = std.num.min<u32>(entries, 256u32)
+    for i in 0..n {
+        let color = i.to_u64() * 3u64
+        colors[i] = palette[color].to_u32() | (palette[color + 1u64].to_u32() << 8u32)
+            | (palette[color + 2u64].to_u32() << 16u32) | 0xff00_0000u32
+    }
+    if transparent >= 0 && transparent.to_u32() < n {
+        colors[transparent.to_u32()] &= 0x00ff_ffffu32
+    }
+    colors
+}
+
+priv fn gif_draw(
+    mut r: GifReader,
+    left: u32,
+    top: u32,
+    frame_w: u32,
+    frame_h: u32,
+    packed: u8,
+    local: [u8; 768],
+    entries: u32,
+    transparent: i32,
+    disposal: GifDisposal,
+) {
+    let interlaced = packed & 0x40 != 0
+    let w = r.frame.w
+    let h = r.frame.h
+    let first = r.frames == 0
+    let colors = if packed & 0x80 != 0 {
+        gif_build_colors(local, entries, transparent)
+    } else {
+        gif_build_colors(r.global, entries, transparent)
+    }
+    let x0 = std.num.min<u32>(left, w)
+    let y0 = std.num.min<u32>(top, h)
+    let rect = GifRect { x: x0, y: y0, w: std.num.min<u32>(frame_w, w - x0), h: std.num.min<u32>(frame_h, h - y0) }
+    let transparent_index = if transparent >= 0 && transparent.to_u32() < 256u32 { transparent.to_u32() } else { 0 }
+    // The first frame determines whether the logical canvas stores alpha.
+    // A later frame can still mask pixels on an RGB canvas, but clearing
+    // them restores its palette RGB with an opaque alpha byte.
+    let fill = colors[transparent_index] | (if r.canvas_alpha { 0 } else { 0xff000000 })
+    let filled_bg = first && (rect.w < w || rect.h < h) && fill != 0
+    // An offset first image leaves the initial palette index visible. Preserve
+    // even an invisible RGB triplet when the transparent entry isn't black.
+    if filled_bg {
+        gif_fill(mut r.frame, GifRect { x: 0, y: 0, w, h }, fill)
+    }
+    if disposal == .Previous {
+        // On the first opaque frame there is no previous image to restore.
+        if !first { r.pending = gif_save(r.frame, rect) }
+        else if transparent >= 0 { r.pending = .Clear { rect, rgba: fill } }
+    } else if disposal == .Background {
+        let clear = if transparent >= 0 {
+            fill
+        } else if packed & 0x80 == 0 {
+            let bg = if r.background.to_u32() < entries { r.background } else { 0 }
+            colors[bg]
+        } else if r.global_entries > 0 {
+            let bg = if r.background.to_u32() < r.global_entries { r.background.to_u64() } else { 0u64 }
+            let c = bg * 3u64
+            r.global[c].to_u32() | (r.global[c + 1u64].to_u32() << 8u32)
+                | (r.global[c + 2u64].to_u32() << 16u32) | 0xff00_0000u32
+        } else {
+            0u32
+        }
+        r.pending = .Clear { rect, rgba: clear }
+    }
+    if rect.w == 0 || rect.h == 0 { return }
+    let indices: [u8] = r.indices.view_of()
+    let dst = r.frame.pixels.view_of_mut()
+    let no_skip = first || (transparent < 0 && entries >= 256u32)
+    if no_skip {
+        if first && entries < 256u32 {
+            let oob = if filled_bg { fill } else { 0u32 }
+            if oob != 0u32 {
+                for i in entries..256u32 { colors[i] = oob }
+            }
+        }
+        if !interlaced && left == 0 && frame_w == w && rect.w == w {
+            gif_blit_opaque_span(indices, 0u64, mut dst, top.to_u64() * w.to_u64(), rect.w.to_u64() * rect.h.to_u64(), colors)
+            return
+        }
+        for source_y in 0..frame_h {
+            let y = if interlaced { gif_interlaced_row(source_y, frame_h) } else { source_y }
+            let dest_y = top + y
+            if dest_y >= h { continue }
+            gif_blit_opaque_span(
+                indices,
+                source_y.to_u64() * frame_w.to_u64(),
+                mut dst,
+                dest_y.to_u64() * w.to_u64() + left.to_u64(),
+                rect.w.to_u64(),
+                colors,
+            )
+        }
+        return
+    }
+    for source_y in 0..frame_h {
+        let y = if interlaced { gif_interlaced_row(source_y, frame_h) } else { source_y }
+        let dest_y = top + y
+        if dest_y >= h { continue }
+        let row = dest_y.to_u64() * w.to_u64() + left.to_u64()
+        let source = source_y.to_u64() * frame_w.to_u64()
+        for x in 0..rect.w {
+            let index = indices[source + x.to_u64()].to_u32()
+            if index >= entries { continue }
+            if transparent >= 0 && transparent.to_u32() == index { continue }
+            std.bytes.store_u32_le_slice(mut dst, (row + x.to_u64()) * 4, colors[index])
+        }
+    }
+}
+
+/// Pass the same stream used by gif_open on every call. A successful step
+/// replaces `reader.frame()`; the trailer returns None and leaves the last frame.
+pub fn gif_next(data: [u8], mut r: GifReader) -> Option<GifFrame> fails { Error } {
+    if r.done { return .None }
+    let blocks = r.blocks
+    let delay_ms: u32 = 0
+    let disposal = GifDisposal.Unspecified
+    let transparent: i32 = -1
+    while true {
+        if r.at >= data.len() { fail Error.Malformed }
+        blocks += 1
+        if blocks > r.caps.max_chunks { fail Error.Malformed }
+        let introducer = data[r.at]
+        r.at += 1
+        if introducer == 0x3b { r.done = true; return .None }
+        if introducer == 0x21 {
+            require(data, r.at, 1)?
+            let label = data[r.at]
+            r.at += 1
+            if label == 0xf9 {
+                require(data, r.at, 6)?
+                if data[r.at] != 4 || data[r.at + 5] != 0 { fail Error.Malformed }
+                let flags = data[r.at + 1]
+                disposal = gif_disposal(flags)
+                delay_ms = le16(data, r.at + 2) * 10
+                transparent = if flags & 1 != 0 { data[r.at + 4].to_i32() } else { -1 }
+                r.at += 6
+                continue
+            }
+            if label == 0xff {
+                gif_application(data, mut r, mut blocks)?
+                continue
+            }
+            gif_skip_subblocks(data, mut r.at, r.caps, mut blocks)?
+            if label == 0x01 {
+                delay_ms = 0
+                disposal = GifDisposal.Unspecified
+                transparent = -1
+            }
+            continue
+        }
+        if introducer != 0x2c { fail Error.Malformed }
+        require(data, r.at, 9)?
+        let left = le16(data, r.at)
+        let top = le16(data, r.at + 2)
+        let frame_w = le16(data, r.at + 4)
+        let frame_h = le16(data, r.at + 6)
+        let packed = data[r.at + 8]
+        r.at += 9
+        if frame_w == 0 || frame_h == 0 { fail Error.Malformed }
+        let frame_pixels = frame_w.to_u64() * frame_h.to_u64()
+        if frame_pixels > r.caps.max_pixels || frame_pixels > MAX_RASTER_PIXELS {
+            fail Error.PixelLimit { w: frame_w, h: frame_h }
+        }
+        let local_entries = if packed & 0x80 != 0 { 1u32 << ((packed & 7) + 1) } else { 0 }
+        let local = [0u8; 768]
+        if local_entries > 0 {
+            require(data, r.at, local_entries.to_u64() * 3)?
+            for i in 0..local_entries.to_u64() * 3 { local[i] = data[r.at + i] }
+            r.at += local_entries.to_u64() * 3
+        }
+        let entries = if local_entries > 0 { local_entries } else { r.global_entries }
+        if entries == 0 { fail Error.Malformed }
+        require(data, r.at, 1)?
+        let min_code_size = data[r.at].to_u32()
+        r.at += 1
+        let budget = frame_pixels * 2 + 65_536
+        let sub_start = r.at
+        let bytes: u64 = 0
+        let sub_count: u64 = 0
+        let first_at: u64 = 0
+        let first_len: u64 = 0
+        while true {
+            require(data, r.at, 1)?
+            let len = data[r.at].to_u64()
+            r.at += 1
+            if len == 0 { break }
+            require(data, r.at, len)?
+            if len > budget - bytes { fail Error.Malformed }
+            if sub_count == 0u64 {
+                first_at = r.at
+                first_len = len
+            }
+            sub_count += 1u64
+            r.at += len
+            bytes += len
+        }
+        // The data terminator must still be followed by a trailer, an
+        // extension or another image descriptor.
+        if r.at >= data.len() || (data[r.at] != 0x3b && data[r.at] != 0x21 && data[r.at] != 0x2c) { fail Error.Malformed }
+        if sub_count == 1u64 {
+            gif_lzw_decode_into(data[first_at..first_at + first_len], min_code_size, frame_pixels, mut r.indices)?
+        } else {
+            r.compressed.clear()
+            r.compressed.reserve(bytes)
+            let scan = sub_start
+            while true {
+                let len = data[scan].to_u64()
+                scan += 1u64
+                if len == 0u64 { break }
+                r.compressed.push_bytes(data[scan..scan + len])
+                scan += len
+            }
+            gif_lzw_decode_into(r.compressed.view_of(), min_code_size, frame_pixels, mut r.indices)?
+        }
+        gif_dispose(mut r)
+        // As in Pillow, disposal 0 inherits the last explicit mode.
+        if disposal != .Unspecified { r.disposal = disposal }
+        let mode = r.disposal
+        gif_draw(mut r, left, top, frame_w, frame_h, packed, local, entries, transparent, mode)
+        r.frames += 1
+        r.blocks = blocks
+        return .Some(GifFrame { delay_ms, disposal })
+    }
+    fail Error.Malformed
+}
+
+/// Opens a bounded animation cursor. The header is validated by [[inspect]], so the canvas is
+/// never larger than `caps.max_pixels`; each frame's own pixel count is checked before its index
+/// buffer is allocated. Later frames that reach past the canvas are clipped, as browsers do.
+pub fn gif_open(data: [u8], caps: Caps) -> GifReader fails { Error } {
+    let header = inspect(data, caps)?
+    if header.format != .Gif { fail Error.Unsupported }
+    gif_reader_new(data, header, caps)?
+}
+
+priv fn gif_reader_new(data: [u8], header: Header, caps: Caps) -> GifReader fails { Error } {
+    if header.w == 0 || header.h == 0 { fail Error.Malformed }
+    let pixels = pixel_bytes(header.w, header.h, caps.max_pixels)?
+    require(data, 0, 13)?
+    if !std.bytes.eq(data[0..6], b"GIF87a") && !std.bytes.eq(data[0..6], b"GIF89a") { fail Error.Malformed }
+    if le16(data, 6) != header.w || le16(data, 8) != header.h { fail Error.Malformed }
+    let packed = data[10]
+    let entries = if packed & 0x80 != 0 { 1u32 << ((packed & 7) + 1) } else { 0 }
+    let global = [0u8; 768]
+    let at: u64 = 13
+    if entries > 0 {
+        require(data, at, entries.to_u64() * 3)?
+        for i in 0..entries.to_u64() * 3 { global[i] = data[at + i] }
+        at += entries.to_u64() * 3
+    }
+    let canvas: Vec<u8> = Vec.filled(pixels, 0)
+    GifReader {
+        at,
+        frame: Image { w: header.w, h: header.h, pixels: canvas },
+        caps,
+        global,
+        global_entries: entries,
+        background: data[11],
+        canvas_alpha: header.has_alpha,
+        disposal: .Unspecified,
+        pending: .Keep,
+        blocks: 0,
+        loop_count: .None,
+        frames: 0,
+        done: false,
+        compressed: Vec.new(),
+        indices: Vec.new(),
+    }
+}
+
+priv fn gif_decode(data: [u8], header: Header, caps: Caps) -> Image fails { Error } {
+    let reader = gif_reader_new(data, header, caps)?
+    if gif_next(data, mut reader)? is .None { fail Error.Malformed }
+    move reader.frame
+}

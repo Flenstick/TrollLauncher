@@ -1,0 +1,6 @@
+/// Pure Blood image probing, decoding, resizing, encoding, and normalization.
+Package {
+    name: "image"
+    src: "."
+    caps: []
+}

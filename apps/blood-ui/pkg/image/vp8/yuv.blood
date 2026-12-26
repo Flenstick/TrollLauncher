@@ -1,0 +1,758 @@
+namespace image
+
+@overflow(wrap)
+@inline
+priv fn vp8_mult_hi(value: u32, coefficient: u32) -> i32 { ((value * coefficient) >> 8).to_i32() }
+@overflow(wrap)
+@inline
+priv fn vp8_clip_yuv(value: i32) -> u8 {
+    if (value & ~16383) == 0 { return (value >> 6).to_u8() }
+    if value < 0 { return 0 }
+    255
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_write_rgba(y: u8, u: u8, v: u8, alpha: u8, mut out: Vec<u8>, at: u64) {
+    let scaled_y = vp8_mult_hi(y.to_u32(), 19077)
+    let r = vp8_clip_yuv(scaled_y + vp8_mult_hi(v.to_u32(), 26149) - 14234)
+    let g = vp8_clip_yuv(scaled_y - vp8_mult_hi(u.to_u32(), 6419) - vp8_mult_hi(v.to_u32(), 13320) + 8708)
+    let b = vp8_clip_yuv(scaled_y + vp8_mult_hi(u.to_u32(), 33050) - 17685)
+    out.put_u32_le(at, rgba_word(r, g, b, alpha))
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_write_rgba_slice(y: u8, u: u8, v: u8, alpha: u8, mut out: [u8], at: u64) {
+    let scaled_y = vp8_mult_hi(y.to_u32(), 19077)
+    let r = vp8_clip_yuv(scaled_y + vp8_mult_hi(v.to_u32(), 26149) - 14234)
+    let g = vp8_clip_yuv(scaled_y - vp8_mult_hi(u.to_u32(), 6419) - vp8_mult_hi(v.to_u32(), 13320) + 8708)
+    let b = vp8_clip_yuv(scaled_y + vp8_mult_hi(u.to_u32(), 33050) - 17685)
+    std.bytes.store_u32_le_slice(mut out, at, rgba_word(r, g, b, alpha))
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_fancy_pixel(dec: Vp8Decoder, y: u32, near: u64, far: u64, y_base: u64, a_base: u64, has_alpha: bool, alpha: [u8], mut dst: [u8], x: u64, at: u64) {
+    let val: u32 = 0
+    if x == 0 {
+        val = (vp8_chroma(dec, near, far) + 0x00020002) >> 2
+    } else if (x + 1 == dec.width.to_u64()) && (dec.width & 1 == 0) {
+        let k = (dec.width / 2 - 1).to_u64()
+        val = (vp8_chroma(dec, near + k, far + k) + 0x00020002) >> 2
+    } else if x & 1 == 1 {
+        let i = (x + 1) / 2
+        let prev = vp8_chroma(dec, near + i - 1, far + i - 1)
+        let next = vp8_chroma(dec, near + i, far + i)
+        val = (3 * prev + next + 0x00080008) >> 4
+    } else {
+        let i = x / 2
+        let prev = vp8_chroma(dec, near + i - 1, far + i - 1)
+        let next = vp8_chroma(dec, near + i, far + i)
+        val = (prev + 3 * next + 0x00080008) >> 4
+    }
+    let a = if has_alpha { alpha[a_base + x] } else { 255 }
+    vp8_write_rgba_slice(dec.y[y_base + x], val.to_u8(), (val >> 16).to_u8(), a, mut dst, at)
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_i16x16_to_u16x16(v: simd<i16, 16>) -> simd<u16, 16> {
+    let t = [0u8; 32]; std.simd.i16x16.store(v, mut t, 0); std.simd.u16x16.load(t, 0)
+}
+@inline(always) @overflow(wrap)
+priv fn vp8_u16x16_to_i16x16(v: simd<u16, 16>) -> simd<i16, 16> {
+    let t = [0u8; 32]; std.simd.u16x16.store(v, mut t, 0); std.simd.i16x16.load(t, 0)
+}
+/// Exact `((v * 256) * k) >> 16` for `v` lanes in `0..=255` using pure `u16x16`
+/// SIMD ops so non-LTO builds never scalarize through `to_array()`.
+@inline(always) @overflow(wrap)
+priv fn vp8_mulhi_u8_i16x16(v: simd<i16, 16>, k: u16) -> simd<i16, 16> {
+    let u = vp8_i16x16_to_u16x16(v)
+    let hi = std.simd.u16x16.splat(k >> 8)
+    let lo = std.simd.u16x16.splat(k & 255)
+    vp8_u16x16_to_i16x16(u * hi + ((u * lo) >> std.simd.u16x16.splat(8)))
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_clamp_u8_i16x16(v: simd<i16, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0i16)), std.simd.i16x16.splat(255i16))
+}
+
+/// Convert 16 YUV420 samples (each in 0..=255) directly into 64 RGBA8 bytes using
+/// 256-bit `vpmulhuw` + `i16x16.sat_add`, bit-identical to `vp8_write_rgba`.
+@inline(always) @overflow(wrap)
+priv fn vp8_emit16_i16(y_u8: simd<u8, 16>, u: simd<i16, 16>, v: simd<i16, 16>, a_shifted: simd<i16, 16>, mut dst: [u8], d_at: u64)
+    requires dst.len() >= 64 && d_at <= dst.len() - 64 {
+    let sy = vp8_mulhi_u8_i16x16(std.simd.i16x16.widen_u8(y_u8), 19077u16)
+    let rv = vp8_mulhi_u8_i16x16(v, 26149u16)
+    let gu = vp8_mulhi_u8_i16x16(u, 6419u16)
+    let gv = vp8_mulhi_u8_i16x16(v, 13320u16)
+    let bu_sub = vp8_mulhi_u8_i16x16(u, 33050u16) - std.simd.i16x16.splat(17685i16)
+    let s6 = std.simd.i16x16.splat(6i16)
+    let r = vp8_clamp_u8_i16x16(((sy - std.simd.i16x16.splat(14234i16)) + rv) >> s6)
+    let g = vp8_clamp_u8_i16x16(((sy - gu) - gv + std.simd.i16x16.splat(8708i16)) >> s6)
+    let b = vp8_clamp_u8_i16x16(std.simd.i16x16.sat_add(sy, bu_sub) >> s6)
+    let rg = (r | (g << std.simd.i16x16.splat(8i16))).to_array()
+    let ba = (b | a_shifted).to_array()
+    std.simd.i16x16.from_array([
+        rg[0], ba[0], rg[1], ba[1], rg[2], ba[2], rg[3], ba[3],
+        rg[4], ba[4], rg[5], ba[5], rg[6], ba[6], rg[7], ba[7],
+    ]).store(mut dst, d_at)
+    std.simd.i16x16.from_array([
+        rg[8], ba[8], rg[9], ba[9], rg[10], ba[10], rg[11], ba[11],
+        rg[12], ba[12], rg[13], ba[13], rg[14], ba[14], rg[15], ba[15],
+    ]).store(mut dst, d_at + 32)
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_horiz16_i16(plane: [u8], at: u64) -> simd<i16, 16>
+    requires plane.len() >= 16 && at <= plane.len() - 16 {
+    let raw = std.simd.u8x16.load(plane, at)
+    let mid = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8]))
+    let adj = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([0, 2, 1, 3, 2, 4, 3, 5, 4, 6, 5, 7, 6, 8, 7, 9]))
+    let mw = std.simd.i16x16.widen_u8(mid)
+    (mw << std.simd.i16x16.splat(1)) + mw + std.simd.i16x16.widen_u8(adj)
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_vblend16_i16(near_pre: simd<i16, 16>, far: simd<i16, 16>) -> simd<i16, 16> {
+    (near_pre + far) >> std.simd.i16x16.splat(4)
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_vpre16_i16(near: simd<i16, 16>) -> simd<i16, 16> {
+    (near << std.simd.i16x16.splat(1)) + near + std.simd.i16x16.splat(8)
+}
+@overflow(wrap)
+@inline
+priv fn vp8_write_rgba_image_rs(y: u8, u: u8, v: u8, alpha: u8, mut out: Vec<u8>, at: u64) {
+    let c = y.to_i32() - 16
+    let d = u.to_i32() - 128
+    let e = v.to_i32() - 128
+    out[at] = vp8_clip((298 * c + 409 * e + 128) >> 8)
+    out[at + 1] = vp8_clip((298 * c - 100 * d - 208 * e + 128) >> 8)
+    out[at + 2] = vp8_clip((298 * c + 516 * d + 128) >> 8)
+    out[at + 3] = alpha
+}
+
+@overflow(wrap)
+priv fn webp_apply_blend_slice(blend: bool, mut pixels: [u8]) {
+    if !blend { return }
+    for at in 0..pixels.len() / 4 {
+        let at = at * 4
+        if pixels[at + 3] == 0 { pixels[at] = 0; pixels[at + 1] = 0; pixels[at + 2] = 0 }
+    }
+}
+
+@overflow(wrap)
+priv fn webp_apply_blend(blend: bool, mut pixels: Vec<u8>) {
+    webp_apply_blend_slice(blend, mut pixels.view_of_mut())
+}
+
+@overflow(wrap)
+priv fn vp8_point_rgba(dec: Vp8Decoder, left: u32, top: u32, canvas_w: u32, rendering: Vp8Rendering, alpha: [u8], mut out: Vec<u8>) {
+    let has_alpha = alpha.len != 0
+    for y in 0..dec.height {
+        let y_row = (y * dec.y_stride).to_u64()
+        let c_row = (y / 2 * dec.c_stride).to_u64()
+        let a_row = (y * dec.width).to_u64()
+        let o_row = ((top + y).to_u64() * canvas_w.to_u64() + left.to_u64()) * 4
+        for x in 0..dec.width {
+            let chroma = c_row + (x / 2).to_u64()
+            let at = o_row + x.to_u64() * 4
+            let a = if has_alpha { alpha[a_row + x.to_u64()] } else { 255 }
+            let luma = dec.y[y_row + x.to_u64()]
+            if rendering == .ImageRs {
+                vp8_write_rgba_image_rs(luma, dec.cb[chroma], dec.cr[chroma], a, mut out, at)
+            } else {
+                vp8_write_rgba(luma, dec.cb[chroma], dec.cr[chroma], a, mut out, at)
+            }
+        }
+    }
+}
+
+/// Vertical half of fancy upsampling. U and V occupy separate 16-bit
+/// lanes. Each 3:1 blend is at most 1020, so no carry reaches its neighbour.
+@overflow(wrap)
+@inline
+priv fn vp8_chroma(dec: Vp8Decoder, near: u64, far: u64) -> u32 {
+    let a = dec.cb[near].to_u32() | (dec.cr[near].to_u32() << 16)
+    let b = dec.cb[far].to_u32() | (dec.cr[far].to_u32() << 16)
+    a * 3 + b
+}
+
+/// The four bilinear weights are 9:3:3:1. Round only once, after the
+/// horizontal blend, and replicate the nearest sample at either edge.
+@overflow(wrap)
+priv fn vp8_fancy_row_vec(
+    yr: [u8], cbn: [u8], cbf: [u8], crn: [u8], crf: [u8], ar: [u8], has_alpha: bool,
+    mut dr: [u8], n_chunks: u64,
+) {
+    if n_chunks == 0 || n_chunks > (dr.len() >> 6) { return }
+    let y_need = n_chunks * 16
+    let c_need = n_chunks * 8 + 8
+    let d_need = n_chunks * 64
+    if yr.len() < y_need || cbn.len() < c_need || cbf.len() < c_need
+        || crn.len() < c_need || crf.len() < c_need || dr.len() < d_need { return }
+    if !has_alpha {
+        let op = std.simd.i16x16.splat(-256i16)
+        for k in 0..n_chunks {
+            let x = k * 16; let c = k * 8
+            let u = vp8_vblend16_i16(vp8_vpre16_i16(vp8_horiz16_i16(cbn, c)), vp8_horiz16_i16(cbf, c))
+            let v = vp8_vblend16_i16(vp8_vpre16_i16(vp8_horiz16_i16(crn, c)), vp8_horiz16_i16(crf, c))
+            vp8_emit16_i16(std.simd.u8x16.load(yr, x), u, v, op, mut dr, k * 64)
+        }
+    } else if ar.len() >= y_need {
+        let s8 = std.simd.i16x16.splat(8i16)
+        for k in 0..n_chunks {
+            let x = k * 16; let c = k * 8
+            let u = vp8_vblend16_i16(vp8_vpre16_i16(vp8_horiz16_i16(cbn, c)), vp8_horiz16_i16(cbf, c))
+            let v = vp8_vblend16_i16(vp8_vpre16_i16(vp8_horiz16_i16(crn, c)), vp8_horiz16_i16(crf, c))
+            let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load(ar, x)) << s8
+            vp8_emit16_i16(std.simd.u8x16.load(yr, x), u, v, a, mut dr, k * 64)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_fancy_pair_vec(
+    yr0: [u8], yr1: [u8], cb0: [u8], cb1: [u8], cb2: [u8], cr0: [u8], cr1: [u8], cr2: [u8],
+    mut dst: [u8], d0: u64, d1: u64, n_chunks: u64,
+) {
+    if n_chunks == 0 || n_chunks > (dst.len() >> 6) { return }
+    let y_need = n_chunks * 16
+    let c_need = n_chunks * 8 + 8
+    let d_need = n_chunks * 64
+    if yr0.len() < y_need || yr1.len() < y_need
+        || cb0.len() < c_need || cb1.len() < c_need || cb2.len() < c_need
+        || cr0.len() < c_need || cr1.len() < c_need || cr2.len() < c_need
+        || dst.len() < d_need || d0 > dst.len() - d_need || d1 > dst.len() - d_need { return }
+    let op = std.simd.i16x16.splat(-256i16)
+    for k in 0..n_chunks {
+        let x = k * 16; let c = k * 8; let ox = k * 64
+        let cb1p = vp8_vpre16_i16(vp8_horiz16_i16(cb1, c))
+        let cr1p = vp8_vpre16_i16(vp8_horiz16_i16(cr1, c))
+        let u0 = vp8_vblend16_i16(cb1p, vp8_horiz16_i16(cb0, c))
+        let v0 = vp8_vblend16_i16(cr1p, vp8_horiz16_i16(cr0, c))
+        vp8_emit16_i16(std.simd.u8x16.load(yr0, x), u0, v0, op, mut dst, d0 + ox)
+        let u1 = vp8_vblend16_i16(cb1p, vp8_horiz16_i16(cb2, c))
+        let v1 = vp8_vblend16_i16(cr1p, vp8_horiz16_i16(cr2, c))
+        vp8_emit16_i16(std.simd.u8x16.load(yr1, x), u1, v1, op, mut dst, d1 + ox)
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_fancy_pair_alpha_vec(
+    yr0: [u8], yr1: [u8], ar0: [u8], ar1: [u8], cb0: [u8], cb1: [u8], cb2: [u8], cr0: [u8], cr1: [u8], cr2: [u8],
+    mut dst: [u8], d0: u64, d1: u64, n_chunks: u64,
+) {
+    if n_chunks == 0 || n_chunks > (dst.len() >> 6) { return }
+    let y_need = n_chunks * 16
+    let c_need = n_chunks * 8 + 8
+    let d_need = n_chunks * 64
+    if yr0.len() < y_need || yr1.len() < y_need || ar0.len() < y_need || ar1.len() < y_need
+        || cb0.len() < c_need || cb1.len() < c_need || cb2.len() < c_need
+        || cr0.len() < c_need || cr1.len() < c_need || cr2.len() < c_need
+        || dst.len() < d_need || d0 > dst.len() - d_need || d1 > dst.len() - d_need { return }
+    let s8 = std.simd.i16x16.splat(8i16)
+    for k in 0..n_chunks {
+        let x = k * 16; let c = k * 8; let ox = k * 64
+        let cb1p = vp8_vpre16_i16(vp8_horiz16_i16(cb1, c))
+        let cr1p = vp8_vpre16_i16(vp8_horiz16_i16(cr1, c))
+        let u0 = vp8_vblend16_i16(cb1p, vp8_horiz16_i16(cb0, c))
+        let v0 = vp8_vblend16_i16(cr1p, vp8_horiz16_i16(cr0, c))
+        let a0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(ar0, x)) << s8
+        vp8_emit16_i16(std.simd.u8x16.load(yr0, x), u0, v0, a0, mut dst, d0 + ox)
+        let u1 = vp8_vblend16_i16(cb1p, vp8_horiz16_i16(cb2, c))
+        let v1 = vp8_vblend16_i16(cr1p, vp8_horiz16_i16(cr2, c))
+        let a1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(ar1, x)) << s8
+        vp8_emit16_i16(std.simd.u8x16.load(yr1, x), u1, v1, a1, mut dst, d1 + ox)
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_fancy_row_dst_at(dec: Vp8Decoder, y: u32, sy: u64, sr_near: u64, sr_far: u64, left: u32, top: u32, canvas_w: u32, alpha: [u8], mut dst: [u8]) {
+    let cs = dec.c_stride.to_u64()
+    let ys = dec.y_stride.to_u64()
+    let w = dec.width.to_u64()
+    if w == 0 || y >= dec.height { return }
+    let has_alpha = alpha.len() != 0
+    if ys == 0 || sy > dec.y.len() / ys || dec.y.len() - sy * ys < w { return }
+    let cw = (w + 1) >> 1
+    if cs == 0 || sr_near > dec.cb.len() / cs || sr_far > dec.cb.len() / cs
+        || sr_near > dec.cr.len() / cs || sr_far > dec.cr.len() / cs
+        || dec.cb.len() - sr_near * cs < cw || dec.cb.len() - sr_far * cs < cw
+        || dec.cr.len() - sr_near * cs < cw || dec.cr.len() - sr_far * cs < cw { return }
+    let dst_row = (top.to_u64() + y.to_u64())
+    if dst_row < top.to_u64() || w > (dst.len() >> 2) || canvas_w == 0 { return }
+    let row_stride = canvas_w.to_u64() * 4
+    if row_stride / 4 != canvas_w.to_u64() || dst_row > dst.len() / row_stride { return }
+    let row_at = dst_row * row_stride + left.to_u64() * 4
+    if left.to_u64() > (dst.len() >> 2) || row_at > dst.len() || w * 4 > dst.len() - row_at { return }
+    let a_base = y.to_u64() * w
+    if has_alpha && (y.to_u64() > alpha.len() / w || w > alpha.len() - a_base) { return }
+    let near = sr_near * cs
+    let far = sr_far * cs
+    let y_base = sy * ys
+    let x: u64 = 0
+    while x < w && x < 2 { vp8_fancy_pixel(dec, y, near, far, y_base, a_base, has_alpha, alpha, mut dst, x, row_at + x * 4); x += 1 }
+    let interior_end = if dec.width & 1 == 0 { w - 1 } else { w }
+    let n_chunks = if interior_end >= 18 { (interior_end - 2) / 16 } else { 0 }
+    if n_chunks > 0 {
+        let yp = dec.y.view_of(); let cb = dec.cb.view_of(); let cr = dec.cr.view_of()
+        let y_need = n_chunks * 16; let c_need = n_chunks * 8 + 8; let d_need = n_chunks * 64
+        if y_base + 2 + y_need <= yp.len() && near + c_need <= cb.len() && far + c_need <= cb.len()
+            && near + c_need <= cr.len() && far + c_need <= cr.len() && row_at + 8 + d_need <= dst.len()
+            && (!has_alpha || a_base + 2 + y_need <= alpha.len()) {
+            let ar = if has_alpha { alpha[a_base + 2..a_base + 2 + y_need] } else { alpha }
+            vp8_fancy_row_vec(
+                yp[y_base + 2..y_base + 2 + y_need],
+                cb[near..near + c_need], cb[far..far + c_need],
+                cr[near..near + c_need], cr[far..far + c_need],
+                ar, has_alpha, mut dst[row_at + 8..row_at + 8 + d_need], n_chunks,
+            )
+            x += y_need
+        }
+    }
+    while x < w {
+        vp8_fancy_pixel(dec, y, near, far, y_base, a_base, has_alpha, alpha, mut dst, x, row_at + x * 4)
+        x += 1
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_fancy_rows_strip(
+    dec: Vp8Decoder,
+    y_start: u32,
+    y_end: u32,
+    y_img_base: u32,
+    y_strip_base: u32,
+    c_img_base: u32,
+    c_strip_base: u32,
+    left: u32,
+    top: u32,
+    canvas_w: u32,
+    alpha: [u8],
+    mut dst: [u8],
+) {
+    if y_start >= y_end || y_start < y_img_base || y_end > dec.height || dec.width == 0 { return }
+    let has_alpha = alpha.len() != 0
+    let w = dec.width.to_u64()
+    let cs = dec.c_stride.to_u64()
+    let ys = dec.y_stride.to_u64()
+    let cw = (w + 1) >> 1
+    if ys == 0 || cs == 0 || canvas_w == 0 { return }
+    let row_stride = canvas_w.to_u64() * 4
+    if (y_start & 1) == 0 && y_end - y_start >= 2 && row_stride / 4 == canvas_w.to_u64() {
+        let interior_end = if dec.width & 1 == 0 { w - 1 } else { w }
+        let n_chunks = if interior_end >= 18 { (interior_end - 2) / 16 } else { 0 }
+        let y_need = n_chunks * 16; let c_need = n_chunks * 8 + 8; let d_need = n_chunks * 64
+        let empty: [u8] = []
+        let y = y_start
+        while y <= y_end - 2 {
+            let r1_img = y / 2
+            let r0_img = if y == 0 { r1_img } else { r1_img - 1 }
+            let r2_img = if dec.height - y <= 2 { r1_img } else { r1_img + 1 }
+            if r0_img < c_img_base { return }
+            let sy0 = (y - y_img_base).to_u64() + y_strip_base.to_u64()
+            let sr0 = (r0_img - c_img_base).to_u64() + c_strip_base.to_u64()
+            let sr1 = (r1_img - c_img_base).to_u64() + c_strip_base.to_u64()
+            let sr2 = (r2_img - c_img_base).to_u64() + c_strip_base.to_u64()
+            if sy0 + 1 > dec.y.len() / ys || sr2 > dec.cb.len() / cs || sr2 > dec.cr.len() / cs { return }
+            let c0 = sr0 * cs; let c1 = sr1 * cs; let c2 = sr2 * cs
+            let yb0 = sy0 * ys; let yb1 = yb0 + ys
+            let dst_row = top.to_u64() + y.to_u64()
+            if dst_row + 1 > dst.len() / row_stride || left.to_u64() > (dst.len() >> 2) || w > (dst.len() >> 2) { return }
+            let d0 = dst_row * row_stride + left.to_u64() * 4
+            if d0 > dst.len() || row_stride > dst.len() - d0 { return }
+            let d1 = d0 + row_stride
+            let ab0 = y.to_u64() * w; let ab1 = ab0 + w
+            if dec.y.len() - yb1 < w || dec.cb.len() - c2 < cw || dec.cr.len() - c2 < cw
+                || w * 4 > dst.len() - d1
+                || (has_alpha && (y.to_u64() + 1 > alpha.len() / w || w > alpha.len() - ab1)) { return }
+            let asrc = if has_alpha { alpha } else { empty }
+            let x: u64 = 0
+            while x < w && x < 2 {
+                vp8_fancy_pixel(dec, y, c1, c0, yb0, ab0, has_alpha, asrc, mut dst, x, d0 + x * 4)
+                vp8_fancy_pixel(dec, y + 1, c1, c2, yb1, ab1, has_alpha, asrc, mut dst, x, d1 + x * 4)
+                x += 1
+            }
+            if n_chunks > 0 {
+                let yp = dec.y.view_of(); let cb = dec.cb.view_of(); let cr = dec.cr.view_of()
+                let use_c = if yb1 + 2 + y_need <= yp.len() && c0 + c_need <= cb.len() && c2 + c_need <= cb.len()
+                    && c0 + c_need <= cr.len() && c2 + c_need <= cr.len() && d1 + 8 + d_need <= dst.len()
+                    && (!has_alpha || ab1 + 2 + y_need <= alpha.len()) {
+                    n_chunks
+                } else if n_chunks > 1 {
+                    let nc = n_chunks - 1
+                    let yn = nc * 16; let cn = nc * 8 + 8; let dn = nc * 64
+                    if yb1 + 2 + yn <= yp.len() && c0 + cn <= cb.len() && c2 + cn <= cb.len()
+                        && c0 + cn <= cr.len() && c2 + cn <= cr.len() && d1 + 8 + dn <= dst.len()
+                        && (!has_alpha || ab1 + 2 + yn <= alpha.len()) { nc } else { 0 }
+                } else { 0 }
+                if use_c > 0 {
+                    let yn = use_c * 16; let cn = use_c * 8 + 8
+                    if !has_alpha {
+                        vp8_fancy_pair_vec(
+                            yp[yb0 + 2..yb0 + 2 + yn], yp[yb1 + 2..yb1 + 2 + yn],
+                            cb[c0..c0 + cn], cb[c1..c1 + cn], cb[c2..c2 + cn],
+                            cr[c0..c0 + cn], cr[c1..c1 + cn], cr[c2..c2 + cn],
+                            mut dst, d0 + 8, d1 + 8, use_c,
+                        )
+                    } else {
+                        vp8_fancy_pair_alpha_vec(
+                            yp[yb0 + 2..yb0 + 2 + yn], yp[yb1 + 2..yb1 + 2 + yn],
+                            alpha[ab0 + 2..ab0 + 2 + yn], alpha[ab1 + 2..ab1 + 2 + yn],
+                            cb[c0..c0 + cn], cb[c1..c1 + cn], cb[c2..c2 + cn],
+                            cr[c0..c0 + cn], cr[c1..c1 + cn], cr[c2..c2 + cn],
+                            mut dst, d0 + 8, d1 + 8, use_c,
+                        )
+                    }
+                    x += yn
+                }
+            }
+            if x < interior_end && interior_end >= 18 {
+                let xt = (interior_end - 16) & 0xffff_ffff_ffff_fffe
+                if xt >= 2 && xt <= x && xt + 16 > x {
+                    let ct = (xt >> 1) - 1
+                    let dt = xt * 4
+                    let yp = dec.y.view_of(); let cb = dec.cb.view_of(); let cr = dec.cr.view_of()
+                    if yp.len() >= 16 && xt <= yp.len() - 16 && yb0 <= yp.len() - 16 - xt && yb1 <= yp.len() - 16 - xt
+                        && cb.len() >= 16 && ct <= cb.len() - 16 && c0 <= cb.len() - 16 - ct && c1 <= cb.len() - 16 - ct && c2 <= cb.len() - 16 - ct
+                        && cr.len() >= 16 && ct <= cr.len() - 16 && c0 <= cr.len() - 16 - ct && c1 <= cr.len() - 16 - ct && c2 <= cr.len() - 16 - ct
+                        && dst.len() >= 64 && dt <= dst.len() - 64 && d0 <= dst.len() - 64 - dt && d1 <= dst.len() - 64 - dt
+                        && (!has_alpha || (alpha.len() >= 16 && xt <= alpha.len() - 16 && ab0 <= alpha.len() - 16 - xt && ab1 <= alpha.len() - 16 - xt)) {
+                        if !has_alpha {
+                            vp8_fancy_pair_vec(
+                                yp[yb0 + xt..yb0 + xt + 16], yp[yb1 + xt..yb1 + xt + 16],
+                                cb[c0 + ct..c0 + ct + 16], cb[c1 + ct..c1 + ct + 16], cb[c2 + ct..c2 + ct + 16],
+                                cr[c0 + ct..c0 + ct + 16], cr[c1 + ct..c1 + ct + 16], cr[c2 + ct..c2 + ct + 16],
+                                mut dst, d0 + dt, d1 + dt, 1,
+                            )
+                        } else {
+                            vp8_fancy_pair_alpha_vec(
+                                yp[yb0 + xt..yb0 + xt + 16], yp[yb1 + xt..yb1 + xt + 16],
+                                alpha[ab0 + xt..ab0 + xt + 16], alpha[ab1 + xt..ab1 + xt + 16],
+                                cb[c0 + ct..c0 + ct + 16], cb[c1 + ct..c1 + ct + 16], cb[c2 + ct..c2 + ct + 16],
+                                cr[c0 + ct..c0 + ct + 16], cr[c1 + ct..c1 + ct + 16], cr[c2 + ct..c2 + ct + 16],
+                                mut dst, d0 + dt, d1 + dt, 1,
+                            )
+                        }
+                        x = xt + 16
+                    }
+                }
+            }
+            while x < w {
+                vp8_fancy_pixel(dec, y, c1, c0, yb0, ab0, has_alpha, asrc, mut dst, x, d0 + x * 4)
+                vp8_fancy_pixel(dec, y + 1, c1, c2, yb1, ab1, has_alpha, asrc, mut dst, x, d1 + x * 4)
+                x += 1
+            }
+            y += 2
+        }
+        while y < y_end {
+            let r = y / 2
+            let adj = if y == 0 { r } else if y & 1 == 0 { r - 1 }
+                else if y + 1 == dec.height { r } else { r + 1 }
+            if r < c_img_base || adj < c_img_base { return }
+            vp8_fancy_row_dst_at(dec, y, (y - y_img_base).to_u64() + y_strip_base.to_u64(), (r - c_img_base).to_u64() + c_strip_base.to_u64(), (adj - c_img_base).to_u64() + c_strip_base.to_u64(), left, top, canvas_w, alpha, mut dst)
+            y += 1
+        }
+        return
+    }
+    for y in y_start..y_end {
+        let r = y / 2
+        let adj = if y == 0 { r } else if y & 1 == 0 { r - 1 }
+            else if y + 1 == dec.height { r } else { r + 1 }
+        if r < c_img_base || adj < c_img_base { return }
+        vp8_fancy_row_dst_at(dec, y, (y - y_img_base).to_u64() + y_strip_base.to_u64(), (r - c_img_base).to_u64() + c_strip_base.to_u64(), (adj - c_img_base).to_u64() + c_strip_base.to_u64(), left, top, canvas_w, alpha, mut dst)
+    }
+}
+
+priv fn vp8_fancy_rows(dec: Vp8Decoder, y_start: u32, y_end: u32, left: u32, top: u32, canvas_w: u32, alpha: [u8], mut dst: [u8]) {
+    vp8_fancy_rows_strip(dec, y_start, y_end, 0, 0, 0, 0, left, top, canvas_w, alpha, mut dst)
+}
+
+@overflow(wrap) @inline priv fn vp8_fancy_plane(dec: Vp8Decoder, left: u32, top: u32, canvas_w: u32, alpha: [u8], mut dst: [u8]) {
+    vp8_fancy_rows(dec, 0, dec.height, left, top, canvas_w, alpha, mut dst)
+}
+@inline(always) @overflow(wrap)
+priv fn vp8_alpha_prefix16(v: simd<u8, 16>, carry: simd<u8, 16>) -> simd<u8, 16> {
+    let z = std.simd.u8x16.splat(0u8)
+    let a = v + std.simd.u8x16.alignr(z, v, 15)
+    let b = a + std.simd.u8x16.alignr(z, a, 14)
+    let c = b + std.simd.u8x16.alignr(z, b, 12)
+    let d = c + std.simd.u8x16.alignr(z, c, 8)
+    d + carry
+}
+
+@overflow(wrap)
+priv fn vp8_alpha_horiz_row(mut row: [u8], init: u8) {
+    let n = row.len()
+    let carry = std.simd.u8x16.splat(init)
+    let bcast = std.simd.u8x16.splat(15u8)
+    let i: u64 = 0
+    while n - i >= 16 {
+        let out = vp8_alpha_prefix16(std.simd.u8x16.load(row, i), carry)
+        std.simd.u8x16.store(out, mut row, i)
+        carry = std.simd.u8x16.swizzle(out, bcast)
+        i += 16
+    }
+    let acc = std.simd.u8x16.lane(carry, 0)
+    while i < n {
+        acc = acc.wrapping_add(row[i])
+        row[i] = acc
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_alpha_add_rows(mut buf: [u8], w: u64, h: u64) {
+    if w == 0 || h <= 1 || h > buf.len() / w { return }
+    let end = w * h
+    let row = w
+    while row < end {
+        let i: u64 = 0
+        while w - i >= 32 {
+            let p = std.simd.u8x32.load(buf, row - w + i)
+            let c = std.simd.u8x32.load(buf, row + i)
+            std.simd.u8x32.store(std.simd.u8x32.wrapping_add(c, p), mut buf, row + i)
+            i += 32
+        }
+        while w - i >= 16 {
+            let p = std.simd.u8x16.load(buf, row - w + i)
+            let c = std.simd.u8x16.load(buf, row + i)
+            std.simd.u8x16.store(std.simd.u8x16.wrapping_add(c, p), mut buf, row + i)
+            i += 16
+        }
+        while i < w {
+            buf[row + i] = buf[row + i].wrapping_add(buf[row - w + i])
+            i += 1
+        }
+        row += w
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_alpha_grad_rows(mut buf: [u8], w: u64, h: u64) {
+    if w == 0 || h <= 1 || h > buf.len() / w { return }
+    let end = w * h
+    let row = w
+    while row < end {
+        let p0 = buf[row - w]
+        let left = buf[row].wrapping_add(p0)
+        buf[row] = left
+        let tl = p0.to_i32()
+        let li = left.to_i32()
+        let i: u64 = 1
+        while i < w {
+            let t = buf[row - w + i].to_i32()
+            let pred = vp8_clip(li + t - tl)
+            let v = buf[row + i].wrapping_add(pred)
+            buf[row + i] = v
+            li = v.to_i32()
+            tl = t
+            i += 1
+        }
+        row += w
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_alpha_filter(width: u32, height: u32, filter: u32, mut out: Vec<u8>) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || h > out.len() / w { return }
+    if filter == 1 {
+        let ov = out.view_of_mut()
+        vp8_alpha_horiz_row(mut ov[0..w], 0u8)
+        for y in 1..h {
+            let row = y * w
+            let init = ov[row - w]
+            vp8_alpha_horiz_row(mut ov[row..row + w], init)
+        }
+        return
+    }
+    if filter == 2 {
+        let ov = out.view_of_mut()
+        vp8_alpha_horiz_row(mut ov[0..w], 0u8)
+        vp8_alpha_add_rows(mut ov, w, h)
+        return
+    }
+    if filter == 3 {
+        let ov = out.view_of_mut()
+        vp8_alpha_horiz_row(mut ov[0..w], 0u8)
+        vp8_alpha_grad_rows(mut ov, w, h)
+        return
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_decode_alpha(data: [u8], frame: WebpFrame) -> Vec<u8> fails { Error } {
+    let count = frame.w.to_u64() * frame.h.to_u64()
+    if frame.alpha_at == 0 { return [] }
+    if frame.alpha_len < 1 { fail Error.Malformed }
+    require(data, frame.alpha_at, frame.alpha_len)?
+    let control = data[frame.alpha_at]
+    if control & 0xc0 != 0 || control & 0x30 > 0x10 { fail Error.Malformed }
+    let compression = control & 3
+    let filter = ((control >> 2) & 3).to_u32()
+    let payload = data[frame.alpha_at + 1..frame.alpha_at + frame.alpha_len]
+    let out: Vec<u8> = []
+    if compression == 0 {
+        if payload.len < count { fail Error.Malformed }
+        out = Vec.with_capacity_u8(count)
+        out.push_bytes(payload[0..count])
+    } else if compression == 1 {
+        let bits = WebpBits {}
+        let argb = webp_stream(payload, mut bits, frame.w, frame.h, true)?
+        if argb.len() != count { fail Error.Malformed }
+        out = Vec.filled(count, 0u8)
+        let av = argb.view_of()
+        let ov = out.view_of_mut()
+        let i: u64 = 0
+        if count >= 16 && av.len() >= count && ov.len() >= count {
+            let g0 = std.simd.u8x16.from_array([1, 5, 9, 13, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128])
+            let g1 = std.simd.u8x16.from_array([128, 128, 128, 128, 1, 5, 9, 13, 128, 128, 128, 128, 128, 128, 128, 128])
+            let g2 = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 1, 5, 9, 13, 128, 128, 128, 128])
+            let g3 = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1, 5, 9, 13])
+            let lim16 = count - 16
+            while i <= lim16 {
+                let v0 = std.simd.u8x16.swizzle(webp_u32x4_to_u8x16(webp_ld4(av, i)), g0)
+                let v1 = std.simd.u8x16.swizzle(webp_u32x4_to_u8x16(webp_ld4(av, i + 4)), g1)
+                let v2 = std.simd.u8x16.swizzle(webp_u32x4_to_u8x16(webp_ld4(av, i + 8)), g2)
+                let v3 = std.simd.u8x16.swizzle(webp_u32x4_to_u8x16(webp_ld4(av, i + 12)), g3)
+                std.simd.u8x16.store((v0 | v1) | (v2 | v3), mut ov, i)
+                i += 16
+            }
+        }
+        if count >= 4 && av.len() >= count && ov.len() >= count {
+            let gpick = std.simd.u8x16.from_array([1, 5, 9, 13, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128])
+            let lim4 = count - 4
+            while i <= lim4 {
+                let sh = std.simd.u8x16.swizzle(webp_u32x4_to_u8x16(webp_ld4(av, i)), gpick)
+                std.bytes.store_u32_le_slice(mut ov, i, webp_u8x16_get_u32(sh))
+                i += 4
+            }
+        }
+        while i < count { ov[i] = ((av[i] >> 8) & 255).to_u8(); i += 1 }
+    } else {
+        fail Error.Unsupported
+    }
+    if out.len() != count { fail Error.Malformed }
+    if filter != 0 { vp8_alpha_filter(frame.w, frame.h, filter, mut out) }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Vp8Rendering { Fancy, Point, ImageRs }
+
+/// Direct plane/point entrypoints receive a caller-supplied header. Verify
+/// it and the caps against the file before taking a frame slice.
+priv fn vp8_frame(data: [u8], header: Header, caps: Caps) -> WebpFrame fails { Error } {
+    let source = image_source(data, caps)?
+    if source.header != header { fail Error.Malformed }
+    let _ = pixel_bytes(header.w, header.h, caps.max_pixels)?
+    let .Vp8(frame) = source.raster else { fail Error.Unsupported }
+    frame
+}
+
+priv fn vp8_planes(data: [u8], frame: WebpFrame, rendering: Vp8Rendering) -> Vp8Decoder fails { Error } {
+    require(data, frame.at, frame.len)?
+    let probed = webp_vp8_header(data, frame.at, frame.len, Caps { max_pixels: MAX_RASTER_PIXELS })?
+    if probed.w != frame.w || probed.h != frame.h { fail Error.Malformed }
+    let first_partition = le24(data, frame.at) >> 5
+    vp8_decode_frame(data[frame.at..frame.at + frame.len], frame.w, frame.h, first_partition, rendering == .ImageRs)?
+}
+
+@overflow(wrap)
+priv fn vp8_render_rgba(dec: Vp8Decoder, frame: WebpFrame, header: Header, alpha: [u8], rendering: Vp8Rendering) -> Vec<u8> fails { Error } {
+    let canvas_bytes = pixel_bytes(header.w, header.h, MAX_RASTER_PIXELS)?
+    if header.w == 0 || header.h == 0 || frame.w == 0 || frame.h == 0
+        || frame.left > header.w || frame.w > header.w - frame.left
+        || frame.top > header.h || frame.h > header.h - frame.top
+        || dec.width != frame.w || dec.height != frame.h
+    {
+        fail Error.Malformed
+    }
+    if alpha.len() != 0 && alpha.len() != frame.w.to_u64() * frame.h.to_u64() { fail Error.Malformed }
+    let pixels: Vec<u8> = Vec.filled(canvas_bytes, 0)
+    if rendering == .Fancy {
+        vp8_fancy_plane(dec, frame.left, frame.top, header.w, alpha, mut pixels.view_of_mut())
+    } else {
+        vp8_point_rgba(dec, frame.left, frame.top, header.w, rendering, alpha, mut pixels)
+    }
+    webp_apply_blend(frame.blend, mut pixels)
+    pixels
+}
+
+priv fn vp8_decode_into(data: [u8], header: Header, frame: WebpFrame, rendering: Vp8Rendering, mut out: Vec<u8>) fails { Error } {
+    let canvas_bytes = pixel_bytes(header.w, header.h, MAX_RASTER_PIXELS)?
+    if header.w == 0 || header.h == 0 || frame.w == 0 || frame.h == 0 { fail Error.Malformed }
+    if frame.left > header.w || frame.w > header.w - frame.left
+        || frame.top > header.h || frame.h > header.h - frame.top
+    {
+        fail Error.Malformed
+    }
+    require(data, frame.at, frame.len)?
+    let probed = webp_vp8_header(data, frame.at, frame.len, Caps { max_pixels: MAX_RASTER_PIXELS })?
+    if probed.w != frame.w || probed.h != frame.h { fail Error.Malformed }
+    if frame.alpha_at != 0 {
+        if frame.alpha_len < 1 { fail Error.Malformed }
+        require(data, frame.alpha_at, frame.alpha_len)?
+    }
+    if rendering == .Fancy {
+        let first_partition = le24(data, frame.at) >> 5
+        let vp8_data = data[frame.at..frame.at + frame.len]
+        let has_alpha = frame.alpha_at != 0
+        let alpha: Vec<u8> = if !has_alpha {
+            []
+        } else {
+            try { vp8_decode_alpha(data, frame)? } catch { err => { let _ = vp8_planes(data, frame, rendering)?; fail err } }
+        }
+        // Validate partition and frame headers before allocating or growing `out`.
+        let dec = vp8_decode_init_headers(vp8_data, frame.w, frame.h, first_partition)?
+        let alpha_view = alpha.view_of()
+        let left = frame.left
+        let top = frame.top
+        let canvas_w = header.w
+        let blend = frame.blend
+        image_try_write_out_u8(canvas_bytes, mut out, { mut dst: [u8] =>
+            try {
+                vp8_decode_frame_body(vp8_data, mut dec, first_partition, 2u32, left, top, canvas_w, alpha_view, mut dst)?
+                if has_alpha { webp_apply_blend_slice(blend, mut dst) }
+                .Ok(())
+            } catch { e => .Err(e) }
+        })?
+        return
+    }
+    let dec = vp8_planes(data, frame, rendering)?
+    let alpha = vp8_decode_alpha(data, frame)?
+    let pixels = vp8_render_rgba(dec, frame, header, alpha, rendering)?
+    if out.len() == 0u64 { out = move pixels } else { out.push_bytes(pixels.view_of()) }
+}
+
+priv fn vp8_decode(data: [u8], header: Header, frame: WebpFrame, rendering: Vp8Rendering) -> Image fails { Error } {
+    let pixels: Vec<u8> = []
+    vp8_decode_into(data, header, frame, rendering, mut pixels)?
+    Image { w: header.w, h: header.h, pixels: move pixels }
+}
+
+/// Normalization's point-sampled color policy.
+pub fn vp8_decode_container_image_rs(data: [u8], header: Header, caps: Caps) -> Image fails { Error } {
+    vp8_decode(data, header, vp8_frame(data, header, caps)?, .ImageRs)?
+}
+
+// Test-only padded YUV export for differential decoder checks.
+pub fn vp8_decode_container_yuv(data: [u8], header: Header, caps: Caps) -> Image fails { Error } {
+    let dec = vp8_planes(data, vp8_frame(data, header, caps)?, .Point)?
+    let pixels: Vec<u8> = Vec.with_capacity_u8(dec.y.len() + dec.cb.len() + dec.cr.len())
+    pixels.push_bytes(dec.y)
+    pixels.push_bytes(dec.cb)
+    pixels.push_bytes(dec.cr)
+    Image { w: dec.y_stride, h: dec.mbh * 16, pixels: move pixels }
+}
+
+// Test-only point-upsampling export for differential decoder checks.
+pub fn vp8_decode_container_point(data: [u8], header: Header, caps: Caps) -> Image fails { Error } {
+    vp8_decode(data, header, vp8_frame(data, header, caps)?, .Point)?
+}

@@ -1,0 +1,292 @@
+/// Vertical-first SIMD `u8` and `i16` split-16 accumulation and store passes.
+namespace image
+
+/// Accumulate 6 contiguous `u8` RGBA source rows (4 px = 16 B/iter) into `acc` (`zip16_lo`/`zip16_hi` order).
+/// Accumulate 4 symmetric `u8` row pairs (8 rows total, 4 px/iter) into `acc`.
+pub fn vert_u8_sym_acc4(
+    src: [u8], a0: u64, b0: u64, a1: u64, b1: u64, a2: u64, b2: u64, a3: u64, b3: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, ng: u64, first: bool, mut acc: [i32],
+) {
+    if ng == 0 || ng > src.len() / 16 || ng > acc.len() / 16 { return }
+    let n = ng * 16
+    if acc.len() < n { return }
+    let lim = src.len() - n
+    if a0 > lim || b0 > lim || a1 > lim || b1 > lim || a2 > lim || b2 > lim || a3 > lim || b3 > lim { return }
+    let pa0 = src[a0..a0 + n]; let pb0 = src[b0..b0 + n]; let pa1 = src[a1..a1 + n]; let pb1 = src[b1..b1 + n]
+    let pa2 = src[a2..a2 + n]; let pb2 = src[b2..b2 + n]; let pa3 = src[a3..a3 + n]; let pb3 = src[b3..b3 + n]
+    if first {
+        for g in 0..ng {
+            let x = g * 16
+            let s0 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa0, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb0, x)))
+            let s1 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa1, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb1, x)))
+            let s2 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa2, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb2, x)))
+            let s3 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa3, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb3, x)))
+            vadd8(zip16_lo(s0, s1).madd(w01), zip16_lo(s2, s3).madd(w23)).store_slice(mut acc, x)
+            vadd8(zip16_hi(s0, s1).madd(w01), zip16_hi(s2, s3).madd(w23)).store_slice(mut acc, x + 8)
+        }
+    } else {
+        for g in 0..ng {
+            let x = g * 16
+            let s0 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa0, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb0, x)))
+            let s1 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa1, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb1, x)))
+            let s2 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa2, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb2, x)))
+            let s3 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa3, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb3, x)))
+            vadd8(vadd8(std.simd.i32x8.load_slice(acc, x), zip16_lo(s0, s1).madd(w01)), zip16_lo(s2, s3).madd(w23)).store_slice(mut acc, x)
+            vadd8(vadd8(std.simd.i32x8.load_slice(acc, x + 8), zip16_hi(s0, s1).madd(w01)), zip16_hi(s2, s3).madd(w23)).store_slice(mut acc, x + 8)
+        }
+    }
+}
+
+/// Fused terminal 2 symmetric `u8` row pairs + center row directly to pair-interleaved `dst_lo`/`dst_hi`.
+/// Takes `wcz = pair16(wc, 0)` as a parameter so LLVM preserves `vpmaddwd` instead of widening to `vpmulld`.
+pub fn vert_u8_sym_acc2_c_store(
+    src: [u8], a0: u64, b0: u64, a1: u64, b1: u64, c0: u64,
+    w01: simd<i16, 16>, wcz: simd<i16, 16>, ng: u64, first: bool,
+    acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    if ng == 0 || ng > src.len() / 16 || ng > dst_lo.len() / 32 || ng > dst_hi.len() / 32 { return }
+    if !first && ng > acc.len() / 16 { return }
+    let n = ng * 16; let nb = ng * 32
+    if dst_lo.len() < nb || dst_hi.len() < nb { return }
+    let lim = src.len() - n
+    if a0 > lim || b0 > lim || a1 > lim || b1 > lim || c0 > lim { return }
+    let pa0 = src[a0..a0 + n]; let pb0 = src[b0..b0 + n]; let pa1 = src[a1..a1 + n]; let pb1 = src[b1..b1 + n]; let pc = src[c0..c0 + n]
+    if first {
+        for g in 0..ng {
+            let x = g * 16
+            let s0 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa0, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb0, x)))
+            let s1 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa1, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb1, x)))
+            let sc = std.simd.i16x16.widen_u8(std.simd.u8x16.load(pc, x))
+            store_vfirst_group(vadd8(zip16_lo(s0, s1).madd(w01), zip16_lo(sc, sc).madd(wcz)), vadd8(zip16_hi(s0, s1).madd(w01), zip16_hi(sc, sc).madd(wcz)), mut dst_lo, mut dst_hi, g * 32)
+        }
+    } else {
+        let av = acc[0..n]
+        for g in 0..ng {
+            let x = g * 16
+            let s0 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa0, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb0, x)))
+            let s1 = vadd16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(pa1, x)), std.simd.i16x16.widen_u8(std.simd.u8x16.load(pb1, x)))
+            let sc = std.simd.i16x16.widen_u8(std.simd.u8x16.load(pc, x))
+            let va = vadd8(vadd8(std.simd.i32x8.load_slice(av, x), zip16_lo(s0, s1).madd(w01)), zip16_lo(sc, sc).madd(wcz))
+            let vb = vadd8(vadd8(std.simd.i32x8.load_slice(av, x + 8), zip16_hi(s0, s1).madd(w01)), zip16_hi(sc, sc).madd(wcz))
+            store_vfirst_group(va, vb, mut dst_lo, mut dst_hi, g * 32)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct VertAccSpec {
+    ng: u64,
+    npairs: u8,
+    is_i16: bool,
+    first: bool,
+}
+
+@inline(always)
+priv fn vert_load_row(p: [u8], bx: u64, is_i16: bool) -> simd<i16, 16> {
+    if is_i16 { std.simd.i16x16.load(p, bx) } else { std.simd.i16x16.widen_u8(std.simd.u8x16.load(p, bx)) }
+}
+
+@inline(always)
+priv fn vert_acc_pairs(src: [u8], offs: [u64; 8], ws: [simd<i16, 16>; 4], spec: VertAccSpec, mut acc: [i32]) {
+    let ng = spec.ng
+    let stride: u64 = if spec.is_i16 { 32 } else { 16 }
+    if ng == 0 || ng > src.len() / stride || ng > acc.len() / 16 { return }
+    let nb = ng * stride; let n = ng * 16
+    if acc.len() < n { return }
+    let lim = src.len() - nb
+    if offs[0] > lim || offs[1] > lim || offs[2] > lim || offs[3] > lim ||
+        offs[4] > lim || offs[5] > lim || offs[6] > lim || offs[7] > lim { return }
+    let p0 = src[offs[0]..offs[0] + nb]; let p1 = src[offs[1]..offs[1] + nb]
+    let p2 = src[offs[2]..offs[2] + nb]; let p3 = src[offs[3]..offs[3] + nb]
+    let p4 = src[offs[4]..offs[4] + nb]; let p5 = src[offs[5]..offs[5] + nb]
+    let p6 = src[offs[6]..offs[6] + nb]; let p7 = src[offs[7]..offs[7] + nb]
+    for g in 0..ng {
+        let bx = g * stride; let ax = g * 16
+        let a = vert_load_row(p0, bx, spec.is_i16); let b = vert_load_row(p1, bx, spec.is_i16)
+        let va = zip16_lo(a, b).madd(ws[0]); let vb = zip16_hi(a, b).madd(ws[0])
+        if !spec.first {
+            va = vadd8(std.simd.i32x8.load_slice(acc, ax), va)
+            vb = vadd8(std.simd.i32x8.load_slice(acc, ax + 8), vb)
+        }
+        if spec.npairs >= 2u8 {
+            a = vert_load_row(p2, bx, spec.is_i16); b = vert_load_row(p3, bx, spec.is_i16)
+            va = vadd8(va, zip16_lo(a, b).madd(ws[1])); vb = vadd8(vb, zip16_hi(a, b).madd(ws[1]))
+        }
+        if spec.npairs >= 3u8 {
+            a = vert_load_row(p4, bx, spec.is_i16); b = vert_load_row(p5, bx, spec.is_i16)
+            va = vadd8(va, zip16_lo(a, b).madd(ws[2])); vb = vadd8(vb, zip16_hi(a, b).madd(ws[2]))
+        }
+        if spec.npairs >= 4u8 {
+            a = vert_load_row(p6, bx, spec.is_i16); b = vert_load_row(p7, bx, spec.is_i16)
+            va = vadd8(va, zip16_lo(a, b).madd(ws[3])); vb = vadd8(vb, zip16_hi(a, b).madd(ws[3]))
+        }
+        va.store_slice(mut acc, ax); vb.store_slice(mut acc, ax + 8)
+    }
+}
+
+priv struct VertStoreIn {
+    src: [u8],
+    acc: [i32],
+    offs: [u64; 8],
+    ws: [simd<i16, 16>; 4],
+}
+
+@inline(always)
+priv fn vert_store_sum(p: [u8], q: [u8], bx: u64, w: simd<i16, 16>, is_i16: bool, mut va: simd<i32, 8>) -> simd<i32, 8> {
+    let a = vert_load_row(p, bx, is_i16); let b = vert_load_row(q, bx, is_i16)
+    va = vadd8(va, zip16_lo(a, b).madd(w))
+    zip16_hi(a, b).madd(w)
+}
+
+@inline(always)
+priv fn vert_acc_pairs_store(inp: VertStoreIn, spec: VertAccSpec, mut dst_lo: [u8], mut dst_hi: [u8]) {
+    let ng = spec.ng
+    let stride: u64 = if spec.is_i16 { 32 } else { 16 }
+    if ng == 0 || ng > inp.src.len() / stride || ng > dst_lo.len() / 32 || ng > dst_hi.len() / 32 { return }
+    if !spec.first && ng > inp.acc.len() / 16 { return }
+    let sb = ng * stride; let n = ng * 16; let nb = ng * 32
+    if dst_lo.len() < nb || dst_hi.len() < nb { return }
+    let lim = inp.src.len() - sb
+    if inp.offs[0] > lim || inp.offs[1] > lim || inp.offs[2] > lim || inp.offs[3] > lim ||
+        inp.offs[4] > lim || inp.offs[5] > lim || inp.offs[6] > lim || inp.offs[7] > lim { return }
+    let p0 = inp.src[inp.offs[0]..inp.offs[0] + sb]; let p1 = inp.src[inp.offs[1]..inp.offs[1] + sb]
+    let p2 = inp.src[inp.offs[2]..inp.offs[2] + sb]; let p3 = inp.src[inp.offs[3]..inp.offs[3] + sb]
+    let p4 = inp.src[inp.offs[4]..inp.offs[4] + sb]; let p5 = inp.src[inp.offs[5]..inp.offs[5] + sb]
+    let p6 = inp.src[inp.offs[6]..inp.offs[6] + sb]; let p7 = inp.src[inp.offs[7]..inp.offs[7] + sb]
+    let av = if spec.first { inp.acc } else { inp.acc[0..n] }
+    for g in 0..ng {
+        let bx = g * stride; let ax = g * 16
+        let a = vert_load_row(p0, bx, spec.is_i16); let b = vert_load_row(p1, bx, spec.is_i16)
+        let va = zip16_lo(a, b).madd(inp.ws[0]); let vb = zip16_hi(a, b).madd(inp.ws[0])
+        if !spec.first {
+            va = vadd8(std.simd.i32x8.load_slice(av, ax), va)
+            vb = vadd8(std.simd.i32x8.load_slice(av, ax + 8), vb)
+        }
+        if spec.npairs >= 2u8 { vb = vadd8(vb, vert_store_sum(p2, p3, bx, inp.ws[1], spec.is_i16, mut va)) }
+        if spec.npairs >= 3u8 { vb = vadd8(vb, vert_store_sum(p4, p5, bx, inp.ws[2], spec.is_i16, mut va)) }
+        if spec.npairs >= 4u8 { vb = vadd8(vb, vert_store_sum(p6, p7, bx, inp.ws[3], spec.is_i16, mut va)) }
+        store_vfirst_group(va, vb, mut dst_lo, mut dst_hi, g * 32)
+    }
+}
+/// Accumulate 8 contiguous `u8` RGBA source rows (4 px/iter) into `acc`.
+pub fn vert_u8_acc8(
+    src: [u8], o0: u64, o1: u64, o2: u64, o3: u64, o4: u64, o5: u64, o6: u64, o7: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, w45: simd<i16, 16>, w67: simd<i16, 16>,
+    ng: u64, first: bool, mut acc: [i32],
+) {
+    vert_acc_pairs(src, [o0, o1, o2, o3, o4, o5, o6, o7], [w01, w23, w45, w67], VertAccSpec { ng, npairs: 4u8, is_i16: false, first }, mut acc)
+}
+
+/// Fused terminal 8-tap `u8` vertical accumulate (or 7 with `w7 = 0`) + pair-interleaved split-16 store.
+pub fn vert_u8_acc8_store(
+    src: [u8], o0: u64, o1: u64, o2: u64, o3: u64, o4: u64, o5: u64, o6: u64, o7: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, w45: simd<i16, 16>, w67: simd<i16, 16>,
+    ng: u64, first: bool, acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    vert_acc_pairs_store(VertStoreIn { src: src, acc, offs: [o0, o1, o2, o3, o4, o5, o6, o7], ws: [w01, w23, w45, w67] }, VertAccSpec { ng, npairs: 4u8, is_i16: false, first }, mut dst_lo, mut dst_hi)
+}
+
+/// Accumulate 8 contiguous premul `i16` rows (4 px/iter) into `acc`.
+pub fn vert_i16_acc8(
+    pm: [u8], o0: u64, o1: u64, o2: u64, o3: u64, o4: u64, o5: u64, o6: u64, o7: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, w45: simd<i16, 16>, w67: simd<i16, 16>,
+    ng: u64, first: bool, mut acc: [i32],
+) {
+    vert_acc_pairs(pm, [o0, o1, o2, o3, o4, o5, o6, o7], [w01, w23, w45, w67], VertAccSpec { ng, npairs: 4u8, is_i16: true, first }, mut acc)
+}
+
+/// Fused terminal 8-tap premul `i16` vertical accumulate (or 7 with `w7 = 0`) + pair-interleaved split-16 store.
+pub fn vert_i16_acc8_store(
+    pm: [u8], o0: u64, o1: u64, o2: u64, o3: u64, o4: u64, o5: u64, o6: u64, o7: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, w45: simd<i16, 16>, w67: simd<i16, 16>,
+    ng: u64, first: bool, acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    vert_acc_pairs_store(VertStoreIn { src: pm, acc, offs: [o0, o1, o2, o3, o4, o5, o6, o7], ws: [w01, w23, w45, w67] }, VertAccSpec { ng, npairs: 4u8, is_i16: true, first }, mut dst_lo, mut dst_hi)
+}
+
+pub fn vert_u8_acc6(
+    src: [u8], o0: u64, o1: u64, o2: u64, o3: u64, o4: u64, o5: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, w45: simd<i16, 16>,
+    ng: u64, first: bool, mut acc: [i32],
+) {
+    vert_acc_pairs(src, [o0, o1, o2, o3, o4, o5, o0, o0], [w01, w23, w45, w01], VertAccSpec { ng, npairs: 3u8, is_i16: false, first }, mut acc)
+}
+
+/// Fused terminal 6-tap `u8` vertical accumulate + split-16 store (avoids reloading `acc`).
+pub fn vert_u8_acc6_store(
+    src: [u8], o0: u64, o1: u64, o2: u64, o3: u64, o4: u64, o5: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, w45: simd<i16, 16>,
+    ng: u64, first: bool, acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    vert_acc_pairs_store(VertStoreIn { src: src, acc, offs: [o0, o1, o2, o3, o4, o5, o0, o0], ws: [w01, w23, w45, w01] }, VertAccSpec { ng, npairs: 3u8, is_i16: false, first }, mut dst_lo, mut dst_hi)
+}
+
+/// Fused terminal 4-tap `u8` vertical accumulate + split-16 store (pass `w3 = 0` for 3 taps).
+pub fn vert_u8_acc4_store(
+    src: [u8], o0: u64, o1: u64, o2: u64, o3: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>,
+    ng: u64, first: bool, acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    vert_acc_pairs_store(VertStoreIn { src: src, acc, offs: [o0, o1, o2, o3, o0, o0, o0, o0], ws: [w01, w23, w01, w01] }, VertAccSpec { ng, npairs: 2u8, is_i16: false, first }, mut dst_lo, mut dst_hi)
+}
+
+/// Fused terminal 2-tap `u8` vertical accumulate + split-16 store (pass `w1 = 0` for 1 tap).
+pub fn vert_u8_acc2_store(
+    src: [u8], o0: u64, o1: u64,
+    w01: simd<i16, 16>,
+    ng: u64, first: bool, acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    vert_acc_pairs_store(VertStoreIn { src: src, acc, offs: [o0, o1, o0, o0, o0, o0, o0, o0], ws: [w01, w01, w01, w01] }, VertAccSpec { ng, npairs: 1u8, is_i16: false, first }, mut dst_lo, mut dst_hi)
+}
+
+/// Accumulate 2 contiguous `u8` RGBA source rows (4 px = 16 B/iter) into `acc`.
+pub fn vert_u8_acc2(
+    src: [u8], o0: u64, o1: u64, w01: simd<i16, 16>,
+    ng: u64, first: bool, mut acc: [i32],
+) {
+    vert_acc_pairs(src, [o0, o1, o0, o0, o0, o0, o0, o0], [w01, w01, w01, w01], VertAccSpec { ng, npairs: 1u8, is_i16: false, first }, mut acc)
+}
+
+/// Accumulate 6 contiguous centered premul `i16` rows (4 px = 32 B/iter) into `acc`.
+pub fn vert_i16_acc6(
+    pm: [u8], o0: u64, o1: u64, o2: u64, o3: u64, o4: u64, o5: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, w45: simd<i16, 16>,
+    ng: u64, first: bool, mut acc: [i32],
+) {
+    vert_acc_pairs(pm, [o0, o1, o2, o3, o4, o5, o0, o0], [w01, w23, w45, w01], VertAccSpec { ng, npairs: 3u8, is_i16: true, first }, mut acc)
+}
+
+/// Fused terminal 6-tap centered premul `i16` vertical accumulate + split-16 store.
+pub fn vert_i16_acc6_store(
+    pm: [u8], o0: u64, o1: u64, o2: u64, o3: u64, o4: u64, o5: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>, w45: simd<i16, 16>,
+    ng: u64, first: bool, acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    vert_acc_pairs_store(VertStoreIn { src: pm, acc, offs: [o0, o1, o2, o3, o4, o5, o0, o0], ws: [w01, w23, w45, w01] }, VertAccSpec { ng, npairs: 3u8, is_i16: true, first }, mut dst_lo, mut dst_hi)
+}
+
+/// Fused terminal 4-tap centered premul `i16` vertical accumulate + split-16 store (pass `w3 = 0` for 3 taps).
+pub fn vert_i16_acc4_store(
+    pm: [u8], o0: u64, o1: u64, o2: u64, o3: u64,
+    w01: simd<i16, 16>, w23: simd<i16, 16>,
+    ng: u64, first: bool, acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    vert_acc_pairs_store(VertStoreIn { src: pm, acc, offs: [o0, o1, o2, o3, o0, o0, o0, o0], ws: [w01, w23, w01, w01] }, VertAccSpec { ng, npairs: 2u8, is_i16: true, first }, mut dst_lo, mut dst_hi)
+}
+
+/// Fused terminal 2-tap centered premul `i16` vertical accumulate + split-16 store (pass `w1 = 0` for 1 tap).
+pub fn vert_i16_acc2_store(
+    pm: [u8], o0: u64, o1: u64,
+    w01: simd<i16, 16>,
+    ng: u64, first: bool, acc: [i32], mut dst_lo: [u8], mut dst_hi: [u8],
+) {
+    vert_acc_pairs_store(VertStoreIn { src: pm, acc, offs: [o0, o1, o0, o0, o0, o0, o0, o0], ws: [w01, w01, w01, w01] }, VertAccSpec { ng, npairs: 1u8, is_i16: true, first }, mut dst_lo, mut dst_hi)
+}
+
+/// Accumulate 2 contiguous centered premul `i16` rows (4 px = 32 B/iter) into `acc`.
+pub fn vert_i16_acc2(
+    pm: [u8], o0: u64, o1: u64, w01: simd<i16, 16>,
+    ng: u64, first: bool, mut acc: [i32],
+) {
+    vert_acc_pairs(pm, [o0, o1, o0, o0, o0, o0, o0, o0], [w01, w01, w01, w01], VertAccSpec { ng, npairs: 1u8, is_i16: true, first }, mut acc)
+}

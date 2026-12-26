@@ -1,0 +1,202 @@
+namespace image
+
+priv const PLAN_BYTES: u64 = 67_108_864
+
+@derive(Copy)
+pub struct Window {
+    start: u32,
+    offset: u32,
+    count: u32,
+}
+
+/// Validate both the caller's budget and the single-raster ceiling before
+/// converting the pixel count to a byte count. A u32 x u32 product fits u64.
+pub fn pixel_bytes(w: u32, h: u32, limit: u64) -> u64 fails { Error } {
+    let count = w.to_u64() * h.to_u64()
+    if count > limit || count > MAX_RASTER_PIXELS { fail Error.PixelLimit { w, h } }
+    count * 4
+}
+
+/// Encoders and processors all consume exactly one tightly packed RGBA8 raster.
+pub fn source_bytes(source: view Image, limit: u64) -> u64 fails { Error } {
+    if source.w == 0 || source.h == 0 { fail Error.Unsupported }
+    let n = pixel_bytes(source.w, source.h, limit)?
+    if source.pixels.len() != n { fail Error.Malformed }
+    n
+}
+
+/// True only when every fourth byte is opaque, with no trailing partial pixel.
+priv fn opaque_pixels(pixels: [u8]) -> bool {
+    pixels.len() % 4 == 0 && opaque_fast(pixels)
+}
+
+@inline
+pub fn expand4(data: [u8], at: u64) -> simd<i32, 4> {
+    expand_word(std.bytes.load_u32_le(data, at))
+}
+
+@inline
+priv fn expand_word(word: u32) -> simd<i32, 4> {
+    std.simd.i32x4.from_array([
+        (word & 255).to_i32(), ((word >> 8) & 255).to_i32(),
+        ((word >> 16) & 255).to_i32(), (word >> 24).to_i32(),
+    ])
+}
+
+/// Zero-extend 8 contiguous bytes from `data[at..at + 8]` into 8 `i32` lanes.
+/// Lowers to a single `load_u64_le` bounds check and one `VPMOVZXBD` on AVX2.
+@inline
+pub fn expand8(data: [u8], at: u64) -> simd<i32, 8> {
+    let word = std.bytes.load_u64_le(data, at)
+    let lo = (word & 0xffff_ffff).to_u32()
+    let hi = (word >> 32).to_u32()
+    let u = (std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi])
+        >> std.simd.u32x8.from_array([0, 8, 16, 24, 0, 8, 16, 24]))
+        & std.simd.u32x8.splat(255)
+    let a = u.to_array()
+    std.simd.i32x8.from_array([
+        a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(),
+        a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(),
+    ])
+}
+
+@inline(always)
+pub fn clip4(value: simd<i32, 4>) -> simd<i32, 4> {
+    let lo = std.simd.i32x4.splat(0)
+    let hi = std.simd.i32x4.splat(255)
+    let v = std.simd.i32x4.select(value > lo, value, lo)
+    std.simd.i32x4.select(v < hi, v, hi)
+}
+
+@inline
+pub fn clip8(value: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.clamp(value, 0, 255)
+}
+
+@inline
+priv fn pack_clipped(value: simd<i32, 4>) -> u32 {
+    let p = std.simd.i32x4.to_array(clip4(value))
+    p[0].to_u32() | (p[1].to_u32() << 8) | (p[2].to_u32() << 16) | (p[3].to_u32() << 24)
+}
+
+@inline
+pub fn pack_rgb4(rgba: simd<u8, 16>) -> simd<u8, 16> {
+    let shuffle = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16])
+    std.simd.u8x16.swizzle(rgba, shuffle)
+}
+
+@inline
+priv fn expand_rgb4(v: simd<u8, 16>, bgr: bool) -> simd<u8, 16> {
+    let shuffle = if bgr { std.simd.u8x16.from_array([2, 1, 0, 16, 5, 4, 3, 16, 8, 7, 6, 16, 11, 10, 9, 16]) }
+        else { std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16]) }
+    let alpha = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    std.simd.u8x16.swizzle(v, shuffle) | alpha
+}
+
+/// Expand four RGB triples per shuffle. The last four bytes of a vector
+/// load are lookahead only; leave the final pixels to the bounded tail.
+pub fn expand_rgb(rgb: [u8], mut rgba: [u8], offset: u64, bgr: bool) {
+    let src: u64 = 0
+    let dst = offset
+    while src + 16 <= rgb.len() {
+        let v = std.simd.u8x16.load(rgb, src)
+        std.simd.u8x16.store(expand_rgb4(v, bgr), mut rgba, dst)
+        src += 12
+        dst += 16
+    }
+    while src + 3 <= rgb.len() {
+        rgba[dst] = rgb[if bgr { src + 2 } else { src }]
+        rgba[dst + 1] = rgb[src + 1]
+        rgba[dst + 2] = rgb[if bgr { src } else { src + 2 }]
+        rgba[dst + 3] = 255
+        src += 3
+        dst += 4
+    }
+}
+
+/// Four independent floor((left + up) / 2) predictors for PNG and VP8L.
+@inline
+priv fn average_bytes(left: u32, up: u32) -> u32 {
+    (left & up) + (((left ^ up) & 0xfefe_fefe) >> 1)
+}
+
+/// Add four byte lanes without propagating carries across channels.
+@inline
+@overflow(wrap)
+priv fn add_bytes(a: u32, b: u32) -> u32 {
+    ((a & 0x7f7f_7f7f) + (b & 0x7f7f_7f7f)) ^ ((a ^ b) & 0x8080_8080)
+}
+
+@inline
+priv fn tr8_lo1(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+
+@inline
+priv fn tr8_hi1(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline
+priv fn tr8_lo2(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline
+priv fn tr8_hi2(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+@inline
+pub fn tr8_lo3(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline
+pub fn tr8_hi3(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+/// In-register 3-stage butterfly transpose of an 8x8 `i32` matrix (28 shuffles, zero spills).
+@inline
+pub fn transpose8(v: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let t0 = tr8_lo1(v[0], v[1])
+    let t1 = tr8_hi1(v[0], v[1])
+    let t2 = tr8_lo1(v[2], v[3])
+    let t3 = tr8_hi1(v[2], v[3])
+    let t4 = tr8_lo1(v[4], v[5])
+    let t5 = tr8_hi1(v[4], v[5])
+    let t6 = tr8_lo1(v[6], v[7])
+    let t7 = tr8_hi1(v[6], v[7])
+
+    let u0 = tr8_lo2(t0, t2)
+    let u1 = tr8_hi2(t0, t2)
+    let u2 = tr8_lo2(t1, t3)
+    let u3 = tr8_hi2(t1, t3)
+    let u4 = tr8_lo2(t4, t6)
+    let u5 = tr8_hi2(t4, t6)
+    let u6 = tr8_lo2(t5, t7)
+    let u7 = tr8_hi2(t5, t7)
+
+    [
+        tr8_lo3(u0, u4), tr8_lo3(u1, u5), tr8_lo3(u2, u6), tr8_lo3(u3, u7),
+        tr8_hi3(u0, u4), tr8_hi3(u1, u5), tr8_hi3(u2, u6), tr8_hi3(u3, u7),
+    ]
+}
+
+@inline
+priv fn rgba_word(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+}

@@ -1,0 +1,449 @@
+namespace image.jpeg
+
+pub const DEFAULT_DC_LUMA_COUNTS: [u8; 17] = [0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+pub const DEFAULT_DC_CHROMA_COUNTS: [u8; 17] = [0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+pub const DEFAULT_AC_LUMA_COUNTS: [u8; 17] = [0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d]
+pub const DEFAULT_AC_CHROMA_COUNTS: [u8; 17] = [0, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]
+pub const DEFAULT_DC_SYMBOLS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+pub const DEFAULT_AC_LUMA_SYMBOLS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+    0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+    0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+    0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+    0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+]
+pub const DEFAULT_AC_CHROMA_SYMBOLS: [u8; 162] = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+    0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+    0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+    0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
+    0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
+    0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+    0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+]
+
+pub fn default_huffman(mut dc: Vec<Huffman>, mut ac: Vec<Huffman>)
+    requires dc.len() >= 2 && ac.len() >= 2 {
+    if !dc[0].present { dc[0] = Huffman { present: true, counts: DEFAULT_DC_LUMA_COUNTS, symbols: DEFAULT_DC_SYMBOLS[0..12].to_vec() } }
+    if !dc[1].present { dc[1] = Huffman { present: true, counts: DEFAULT_DC_CHROMA_COUNTS, symbols: DEFAULT_DC_SYMBOLS[0..12].to_vec() } }
+    if !ac[0].present { ac[0] = Huffman { present: true, counts: DEFAULT_AC_LUMA_COUNTS, symbols: DEFAULT_AC_LUMA_SYMBOLS[0..162].to_vec() } }
+    if !ac[1].present { ac[1] = Huffman { present: true, counts: DEFAULT_AC_CHROMA_COUNTS, symbols: DEFAULT_AC_CHROMA_SYMBOLS[0..162].to_vec() } }
+}
+
+/// Map canonical codes up to ten bits into a 1024-entry lookup table,
+/// packing the signed EXTEND value whenever it fits in the same window.
+/// Longer codes keep canonical maxcode/valoffset bounds for the rare
+/// fallback scan starting at length 11. Every unfilled slot is cleared so
+/// a mid-stream DHT redefinition cannot leave a previous table visible.
+pub fn build_prefix(mut table: Huffman) fails { image.Error } {
+    build_prefix_opts(mut table, true)?
+}
+
+pub fn build_prefix_opts(mut table: Huffman, with_fast_ac: bool) fails { image.Error } {
+    // `counts` (17), `prefix` (1024), and `secondary` (512) are fixed-size arrays.
+    // Checking `count <= (1 << length) - check_code` guarantees `start + repeat <= 1024`
+    // for lengths 1..=10 and `slot < 1024` for lengths 11..=16.
+    let total_symbols: u64 = 0
+    let check_code: u32 = 0
+    for length in 1..17u64 {
+        let count = table.counts[length].to_u32()
+        if count > (1u32 << length.to_u32()) - check_code {
+            table.built = false
+            fail image.Error.Malformed
+        }
+        check_code = (check_code + count) << 1
+        total_symbols += count.to_u64()
+    }
+    if total_symbols > table.symbols.len() {
+        table.built = false
+        fail image.Error.Malformed
+    }
+    for i in 0..1024u32 { table.prefix[i] = HUFF_SLOW }
+    for i in 0..512u32 { table.secondary[i] = 0 }
+    let symbol: u64 = 0
+    let start: u64 = 0
+    let code: i32 = 0
+    let index: i32 = 0
+    let last_slot: i32 = -1
+    let base_off: u64 = 0
+    let slot_base: u64 = 512
+    for length in 1..17u64 {
+        let count = table.counts[length].to_i32()
+        if count == 0 {
+            table.maxcode[length] = -1
+        } else {
+            table.valoffset[length] = index - code
+            let next_code = code + count
+            table.maxcode[length] = next_code - 1
+            if length <= 10 {
+                let repeat = 1024u64 >> length
+                let shift = 10 - length
+                for _ in 0..table.counts[length] {
+                    let byte = table.symbols[symbol].to_u32()
+                    let size = (byte & 15).to_u64()
+                    let fits = (size != 0 || (!with_fast_ac && byte == 0u32)) && length + size <= 10
+                    let consumed = if fits { length + size } else { length }
+                    let base_entry = (((consumed & 15).to_u32()) << 24) | (byte << 16)
+                    let marker = if fits { 0u32 } else { HUFF_UNPACKED }
+                    for i in start..start + repeat {
+                        let entry = base_entry | marker
+                        if fits && size != 0 {
+                            let value = ((i - start) >> (shift - size)).to_i32()
+                            let bits = extend(value, size.to_u32()).to_u32() & 0xffffu32
+                            table.prefix[i] = entry | bits
+                        } else {
+                            table.prefix[i] = entry
+                        }
+                    }
+                    start += repeat
+                    symbol += 1
+                }
+            } else {
+                for j in 0..count {
+                    let code_val = code + j
+                    let slot = (code_val >> (length.to_i32() - 10)).to_u64()
+                    if slot.to_i32() != last_slot {
+                        last_slot = slot.to_i32()
+                        if base_off < 512 {
+                            slot_base = base_off
+                            table.prefix[slot] = HUFF_SLOW | HUFF_SUBTABLE | slot_base.to_u32()
+                        } else {
+                            slot_base = 512
+                        }
+                        base_off += 64
+                    }
+                    if slot_base < 512 {
+                        let byte = table.symbols[symbol].to_u32()
+                        let size = (byte & 15).to_u64()
+                        let fits = (size != 0 && length + size <= 16) || (!with_fast_ac && byte == 0u32 && length <= 15)
+                        let consumed = if fits { length + size } else { length }
+                        let base_entry = (((consumed & 15).to_u32()) << 24) | (byte << 16)
+                        let marker = if fits { 0u32 } else { HUFF_UNPACKED }
+                        let step = 1u64 << (16 - length)
+                        let start_ext = ((code_val << (16 - length).to_i32()) & 63).to_u64()
+                        for ext in start_ext..start_ext + step {
+                            let entry = base_entry | marker
+                            if fits && size != 0 {
+                                let window = (slot << 6) | ext
+                                let value = ((window >> (16 - length - size)) & ((1u64 << size) - 1)).to_i32()
+                                let bits = extend(value, size.to_u32()).to_u32() & 0xffffu32
+                                table.secondary[(slot_base + ext) & 511] = entry | bits
+                            } else {
+                                table.secondary[(slot_base + ext) & 511] = entry
+                            }
+                        }
+                    }
+                    symbol += 1
+                }
+            }
+            code = next_code
+            index += count
+        }
+        code <<= 1
+    }
+    if with_fast_ac { build_fast_ac(mut table) }
+    table.built = true
+}
+
+@inline
+@overflow(wrap)
+priv fn fast_sym_11(table: view Huffman, w: u64) -> u32 {
+    let p = table.prefix[w >> 1]
+    if (p & HUFF_SLOW) == 0u32 {
+        let run = (p >> 20) & 15u32
+        let size = (p >> 16) & 15u32
+        if (p & HUFF_UNPACKED) == 0u32 {
+            return p & 0x0fff_ffffu32
+        }
+        let len = (p >> 24) & 15u32
+        if len == 0u32 { return 0u32 }
+        if size == 0u32 {
+            if run == 0u32 || run == 15u32 { return p & 0x0fff_0000u32 }
+            return 0u32
+        }
+        if len + size == 11u32 {
+            let raw = (w & ((1u64 << size.to_u64()) - 1u64)).to_i32()
+            let val = extend(raw, size).to_u32() & 0xffffu32
+            return (11u32 << 24) | (p & 0x00ff_0000u32) | val
+        }
+        return 0u32
+    }
+    if (p & HUFF_SUBTABLE) != 0u32 {
+        let slot_base = (p & 0x1ffu32).to_u64()
+        let ext = (w & 1u64) << 5
+        let s = table.secondary[(slot_base + ext) & 511u64]
+        if s != 0u32 && (s & HUFF_UNPACKED) != 0u32 {
+            let len = (s >> 24) & 15u32
+            let sym = (s >> 16) & 0xffu32
+            if len == 11u32 && (sym == 0x00u32 || sym == 0xf0u32) {
+                return (11u32 << 24) | (sym << 16)
+            }
+        }
+    }
+    0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_fast_ac_v(val1: u32, val2: u32, off1: u32, off2: u32, dk: u32) -> u64 {
+    val1.to_u64()
+        | (val2.to_u64() << 16)
+        | (off1.to_u64() << 32)
+        | (off2.to_u64() << 40)
+        | (dk.to_u64() << 48)
+}
+
+priv fn build_fast_ac(mut table: Huffman) {
+    let max_pair_run: u32 = 0
+    for w in 0..2048u64 {
+        let s1 = fast_sym_11(table, w)
+        if s1 == 0u32 {
+            table.fast_ac_n[w] = 0u8
+            continue
+        }
+        let len1 = (s1 >> 24).to_u64()
+        let run1 = (s1 >> 20) & 15u32
+        let size1 = (s1 >> 16) & 15u32
+        if size1 == 0u32 {
+            table.fast_ac_n[w] = len1.to_u8()
+            table.fast_ac[w] = pack_fast_ac_v(0u32, 0u32, 128u32, 128u32, if run1 == 0u32 { 192u32 } else { 16u32 })
+            continue
+        }
+        let val1 = s1 & 0xffffu32
+        let rem = 11u64 - len1
+        if rem > 0u64 {
+            let w2 = (w << len1) & 2047u64
+            let s2 = fast_sym_11(table, w2)
+            if s2 != 0u32 {
+                let len2 = (s2 >> 24).to_u64()
+                if len2 <= rem {
+                    let run2 = (s2 >> 20) & 15u32
+                    let size2 = (s2 >> 16) & 15u32
+                    if size2 != 0u32 {
+                        if run1 > max_pair_run { max_pair_run = run1 }
+                        table.fast_ac_n[w] = (len1 + len2).to_u8()
+                        table.fast_ac[w] = pack_fast_ac_v(val1, s2 & 0xffffu32, run1, run1 + 1 + run2, run1 + 2 + run2)
+                        continue
+                    } else if run2 == 0u32 {
+                        if run1 > max_pair_run { max_pair_run = run1 }
+                        table.fast_ac_n[w] = (len1 + len2).to_u8()
+                        table.fast_ac[w] = pack_fast_ac_v(val1, 0u32, run1, 128u32, 128u32 + run1 + 1u32)
+                        continue
+                    }
+                }
+            }
+        }
+        table.fast_ac_n[w] = len1.to_u8()
+        table.fast_ac[w] = pack_fast_ac_v(val1, 0u32, run1, 128u32, run1 + 1u32)
+    }
+    table.safe_k = if max_pair_run < 63u32 { 63u32 - max_pair_run } else { 0u32 }
+}
+
+/// The parser already separated restart intervals. Pull four entropy bytes at
+/// once unless a stuffed 0xff or the end of the segment needs scalar handling.
+/// Return the updated cursor as a value; only its low `count` bits are live.
+@inline
+@overflow(wrap)
+priv fn bits_refill(data: [u8], at_in: u64, buffer_in: u64, count_in: u64, end: u64) -> (u64, u64, u64) fails { image.Error }
+    requires at_in <= end && end <= data.len() {
+    let at = at_in
+    let buffer = buffer_in
+    let count = count_in
+    if end - at >= 4 {
+        let word = std.bytes.load_u32_le(data, at)
+        let inverted = ~word
+        if (inverted.wrapping_sub(0x01010101) & word & 0x80808080) == 0 {
+            return (at + 4, (buffer << 32) | word.swap_bytes().to_u64(), count + 32)
+        }
+    }
+    while count < 16 && at < end {
+        let byte = data[at]
+        at += 1
+        if byte == 0xff {
+            if at >= end || data[at] != 0 { fail image.Error.Malformed }
+            at += 1
+        }
+        buffer = (buffer << 8) | byte.to_u64()
+        count += 8
+    }
+    (at, buffer, count)
+}
+
+@inline
+priv fn refill(data: [u8], bits: Bits, end: u64) -> Bits fails { image.Error } {
+    let (at, buffer, count) = bits_refill(data, bits.at, bits.buffer, bits.count, end)?
+    Bits { at, buffer, count }
+}
+
+@inline
+priv fn read_bits(data: [u8], mut bits: Bits, end: u64, count: u32) -> u32 fails { image.Error } {
+    if count > 16 { fail image.Error.Malformed }
+    if bits.count < count.to_u64() {
+        bits = refill(data, bits, end)?
+        if bits.count < count.to_u64() { fail image.Error.Malformed }
+    }
+    bits.count -= count.to_u64()
+    ((bits.buffer >> bits.count) & ((1u64 << count) - 1)).to_u32()
+}
+
+priv fn long_code_from(data: [u8], mut bits: Bits, end: u64, table: view Huffman, recover_invalid: bool, start_len: u32) -> u8 fails { image.Error } {
+    if bits.count < 16 { bits = refill(data, bits, end)? }
+    if !table.built {
+        let first: u32 = 0
+        let index: u32 = 0
+        for len in 1..17u32 {
+            let entries = table.counts[len].to_u32()
+            if len >= start_len {
+                if bits.count < len.to_u64() { fail image.Error.Malformed }
+                let code = ((bits.buffer >> (bits.count - len.to_u64())) & ((1u64 << len.to_u64()) - 1)).to_u32()
+                if entries != 0 && code >= first && code < first + entries {
+                    let symbol_at = (index + code - first).to_u64()
+                    if symbol_at < table.symbols.len() {
+                        bits.count -= len.to_u64()
+                        return table.symbols[symbol_at]
+                    }
+                }
+            }
+            index += entries
+            first = (first + entries) << 1
+        }
+    } else {
+        for len in start_len..17u32 {
+            if bits.count < len.to_u64() { fail image.Error.Malformed }
+            let code = ((bits.buffer >> (bits.count - len.to_u64())) & ((1u64 << len.to_u64()) - 1)).to_i32()
+            if code <= table.maxcode[len] {
+                let symbol_at = code.to_i64() + table.valoffset[len].to_i64()
+                if symbol_at < 0 || symbol_at.to_u64() >= table.symbols.len() { fail image.Error.Malformed }
+                bits.count -= len.to_u64()
+                return table.symbols[symbol_at.to_u64()]
+            }
+        }
+    }
+    if !recover_invalid { fail image.Error.Malformed }
+    // Baseline libjpeg consumes the invalid 16-bit code and one sentinel.
+    bits.count -= 16
+    let _ = read_bits(data, mut bits, end, 1)?
+    0
+}
+
+@inline
+pub fn huff_decode(data: [u8], mut bits: Bits, end: u64, table: view Huffman, recover_invalid: bool) -> u8 fails { image.Error } {
+    if !table.present || end > data.len() || bits.at > end || bits.count > 64 { fail image.Error.Malformed }
+    let entry = short_symbol(data, mut bits, end, table, recover_invalid)?
+    if (entry & HUFF_UNPACKED) == 0 {
+        bits.count += ((entry >> 16) & 15).to_u64()
+    }
+    ((entry >> 16) & 255).to_u8()
+}
+
+/// IJG's EXTEND rule, branch free: `size` is at most 16, so the sign test
+/// fits one arithmetic shift and the correction is a masked subtract.
+@inline
+@overflow(wrap)
+priv fn receive_extend(data: [u8], mut bits: Bits, end: u64, size: u32) -> i32 fails { image.Error } {
+    if size == 0 { return 0 }
+    let value = read_bits(data, mut bits, end, size)?.to_i32()
+    extend(value, size)
+}
+
+@inline
+@overflow(wrap)
+priv fn extend(value: i32, size: u32) -> i32 {
+    let full = (1i32 << size.to_i32()) - 1
+    let neg = (value - (1i32 << (size - 1).to_i32())) >> 31
+    value - (neg & full)
+}
+
+@inline
+@overflow(wrap)
+priv fn entry_symbol(entry: u32) -> u8 {
+    ((entry >> 16) & 255).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn entry_packed(entry: u32) -> i32 {
+    ((entry & 0xffffu32) << 16).to_i32() >> 16
+}
+
+@inline
+@overflow(wrap)
+priv fn entry_consumed(entry: u32) -> u64 {
+    let count = (entry >> 24) & 15
+    if count == 0 { 16 } else { count.to_u64() }
+}
+
+@inline
+priv fn natural_order(index: u32) -> u32 {
+    NATURAL_PAD[(index & 127).to_u64()].to_u32() & 63
+}
+
+@inline
+priv fn natural_order_wide(index: u32) -> u8 {
+    NATURAL_PAD[(index & 127).to_u64()]
+}
+
+/// The caller has checked table presence once per scan. A ten-bit primary
+/// lookup resolves almost every symbol and packs short payloads; the
+/// canonical fallback starts at length 11, or at 1 for a partial tail.
+@inline
+@overflow(wrap)
+priv fn short_symbol(data: [u8], mut bits: Bits, end: u64, table: view Huffman, recover_invalid: bool) -> u32 fails { image.Error } {
+    if !table.built {
+        let symbol = long_code_from(data, mut bits, end, table, recover_invalid, 1)?
+        return (symbol.to_u32() << 16) | HUFF_UNPACKED
+    }
+    if bits.count < 10 { bits = refill(data, bits, end)? }
+    if bits.count >= 10 {
+        let primary = table.prefix[(bits.buffer >> (bits.count - 10)) & 1023]
+        if (primary & HUFF_SLOW) == 0 {
+            bits.count -= entry_consumed(primary)
+            return primary
+        }
+        if (primary & HUFF_SUBTABLE) != 0 {
+            if bits.count < 16 { bits = refill(data, bits, end)? }
+            if bits.count >= 16 {
+                let offset = (primary & 0x1ffu32).to_u64()
+                let entry = table.secondary[(offset + ((bits.buffer >> (bits.count - 16)) & 63)) & 511]
+                if entry != 0 {
+                    bits.count -= entry_consumed(entry)
+                    return entry
+                }
+            }
+        }
+        let symbol = long_code_from(data, mut bits, end, table, recover_invalid, 11)?
+        return (symbol.to_u32() << 16) | HUFF_UNPACKED
+    }
+    let symbol = long_code_from(data, mut bits, end, table, recover_invalid, 1)?
+    (symbol.to_u32() << 16) | HUFF_UNPACKED
+}

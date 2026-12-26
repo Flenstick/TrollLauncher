@@ -1,0 +1,235 @@
+namespace image
+
+/// Encodes one RGBA image as a single-frame GIF89a with a global colour table. A source is
+/// representable when every alpha sample is 0 or 255, at most 256 distinct RGBA colours occur,
+/// and every transparent pixel shares one hidden RGB triplet. The result is exact for those
+/// sources: decode returns the same pixels, hidden colour included. Unrepresentable colour or
+/// alpha is refused as Unsupported; dimensions outside a u16 or the decoder's default pixel
+/// budget are refused as PixelLimit.
+pub fn gif_encode(source: view Image) -> Vec<u8> fails { Error } {
+    if source.w > 65_535 || source.h > 65_535 { fail Error.PixelLimit { w: source.w, h: source.h } }
+    let _ = source_bytes(source, DEFAULT_MAX_PIXELS)?
+    let (palette, indices, transparent) = gif_enc_index(source)?
+    let bits = gif_enc_palette_bits(palette.len() / 3)
+    let table_entries = 1u32 << bits
+    let n = indices.len()
+    let out: Vec<u8> = Vec.with_capacity_u8(
+        13 + table_entries.to_u64() * 3 + n + (n >> 1) + (n >> 7) + 64,
+    )
+    out.push_bytes(b"GIF89a")
+    gif_enc_word(mut out, source.w)
+    gif_enc_word(mut out, source.h)
+    out.push((0x80 | ((bits - 1) << 4) | (bits - 1)).to_u8())
+    out.push(0)
+    out.push(0)
+    let tbl: u64 = table_entries.to_u64() * 3u64
+    let copy_n: u64 = std.num.min<u64>(palette.len(), tbl)
+    out.push_bytes(palette.view_of()[0u64..copy_n])
+    if copy_n < tbl {
+        std.Vec.resize_u8(mut out, out.len() + (tbl - copy_n), 0u8)
+    }
+    if transparent is .Some(index) {
+        out.push(0x21)
+        out.push(0xf9)
+        out.push(4)
+        out.push(0x01)
+        gif_enc_word(mut out, 0)
+        out.push(index.to_u8())
+        out.push(0)
+    }
+    out.push(0x2c)
+    gif_enc_word(mut out, 0)
+    gif_enc_word(mut out, 0)
+    gif_enc_word(mut out, source.w)
+    gif_enc_word(mut out, source.h)
+    out.push(0)
+    let min_code = if bits < 2 { 2u32 } else { bits }
+    out.push(min_code.to_u8())
+    gif_write_lzw(indices, min_code, mut out)
+    out.push(0x3b)
+    out
+}
+
+/// Inserts or looks up `key` in the 1024-slot open-addressing table (`0` = empty; populated slot
+/// packs `key | ((index + 1) << 32)`). Returns the palette index.
+@cold
+@overflow(wrap)
+priv fn gif_enc_lookup(
+    key: u32,
+    mut table: [u64; 1024],
+    mut palette: Vec<u8>,
+    mut count: u32,
+    mut transparent_index: Option<u32>,
+) -> u8 fails { Error } {
+    let a = key >> 24
+    if a != 0 && a != 255 { fail Error.Unsupported }
+    let h: u32 = key * 0x9e37_79b1u32
+    let slot: u64 = (h >> 22u32).to_u64()
+    let key64: u64 = key.to_u64()
+    loop {
+        let e: u64 = table[slot]
+        if e == 0u64 {
+            if count >= 256 || (a == 0 && transparent_index is .Some(_)) { fail Error.Unsupported }
+            let fresh = count
+            count += 1
+            table[slot] = key64 | ((fresh + 1u32).to_u64() << 32u64)
+            palette.push_u24_le(key)
+            if a == 0 { transparent_index = .Some(fresh) }
+            return fresh.to_u8()
+        }
+        if (e & 0xffff_ffffu64) == key64 {
+            return ((e >> 32u64) - 1u64).to_u8()
+        }
+        slot = (slot + 1u64) & 1023u64
+    }
+}
+
+/// One pass assigns each representable RGBA colour its index, rejecting the first sample that
+/// breaks a GIF invariant. Including alpha in the key distinguishes an opaque pixel
+/// from a transparent one with the same RGB.
+@overflow(wrap)
+priv fn gif_enc_index(source: view Image) -> (Vec<u8>, Vec<u8>, Option<u32>) fails { Error } {
+    let total = source.w.to_u64() * source.h.to_u64()
+    if total == 0u64 { fail Error.Unsupported }
+    let px: [u8] = source.pixels.view_of()
+    if px.len() / 4u64 < total { fail Error.Malformed }
+    let palette: Vec<u8> = Vec.with_capacity_u8(768)
+    let indices: Vec<u8> = Vec.filled(total, 0u8)
+    let dst: [u8] = indices.view_of_mut()
+    let table: [u64; 1024] = [0u64; 1024]
+    let count: u32 = 0u32
+    let transparent_index: Option<u32> = .None
+    let k0 = std.bytes.load_u32_le(px, 0u64)
+    let i0 = gif_enc_lookup(k0, mut table, mut palette, mut count, mut transparent_index)?
+    dst[0u64] = i0
+    let at: u64 = 1u64
+    while at < total {
+        let key = std.bytes.load_u32_le(px, at * 4u64)
+        let h: u32 = key * 0x9e37_79b1u32
+        let slot: u64 = (h >> 22u32).to_u64()
+        let e: u64 = table[slot]
+        if e != 0u64 && (e & 0xffff_ffffu64) == key.to_u64() {
+            dst[at] = ((e >> 32u64) - 1u64).to_u8()
+            at += 1u64
+            continue
+        }
+        dst[at] = gif_enc_lookup(key, mut table, mut palette, mut count, mut transparent_index)?
+        at += 1u64
+    }
+    (palette, indices, transparent_index)
+}
+
+priv fn gif_enc_palette_bits(entries: u64) -> u32 {
+    let bits = 1u32
+    while (1u32 << bits).to_u64() < entries { bits += 1 }
+    bits
+}
+
+priv fn gif_enc_word(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+@cold
+priv fn gif_flush_subblock(mut out: Vec<u8>, mut sub: [u8; 264], spos: u64) -> u64 {
+    out.push_bytes(sub[0u64..256u64])
+    let rem: u64 = spos - 256u64
+    let carry: u64 = std.bytes.load_u64_le(sub, 256u64)
+    std.bytes.store_u64_le_slice(mut sub, 1u64, carry)
+    1u64 + rem
+}
+
+/// Packs `code` (`width <= 12` bits) into a 64-bit little-endian accumulator, commits whole bytes
+/// into `sub`, and flushes full 255-byte GIF sub-blocks when `spos` reaches 256.
+@inline(always)
+@overflow(wrap)
+priv fn gif_emit_code(
+    mut out: Vec<u8>,
+    mut sub: [u8; 264],
+    mut spos: u64,
+    mut acc: u64,
+    mut used: u32,
+    code: u32,
+    width: u32,
+) {
+    acc |= code.to_u64() << (used & 63u32)
+    used += width
+    std.bytes.store_u64_le_slice(mut sub, spos, acc)
+    let adv: u32 = used >> 3u32
+    spos += adv.to_u64()
+    acc >>= (adv << 3u32) & 63u32
+    used &= 7u32
+    if spos >= 256u64 {
+        spos = gif_flush_subblock(mut out, mut sub, spos)
+    }
+}
+
+@overflow(wrap)
+priv fn gif_write_lzw(indices: [u8], min_code: u32, mut out: Vec<u8>) {
+    let clear = 1u32 << min_code
+    let end = clear + 1u32
+    let next = end + 1u32
+    let width = min_code + 1u32
+    let limit = 1u32 << width
+    // A 20-bit (prefix, suffix) key and a 12-bit result fit one word.
+    // At most 4090 entries in 32768 heap-allocated slots (128 KiB, keeping stack usage under the
+    // worker guard page); zero cannot be a phrase code.
+    let dict_buf = std.buf.filled<u32>(32768u64, 0u32)
+    let dict = dict_buf.slice_mut(0u64, 32768u64)
+    let sub = [0u8; 264]
+    sub[0u64] = 255u8
+    let spos: u64 = 1u64
+    let acc: u64 = 0u64
+    let used: u32 = 0u32
+    gif_emit_code(mut out, mut sub, mut spos, mut acc, mut used, clear, width)
+    let n = indices.len()
+    let prefix = indices[0u64].to_u32()
+    for i in 1u64..n {
+        let suffix = indices[i].to_u32()
+        let key = (prefix << 8u32) | suffix
+        let slot: u64 = ((key * 0x9e37_79b1u32) >> 17u32).to_u64()
+        let e: u32 = dict[slot]
+        while e != 0u32 && (e >> 12u32) != key {
+            slot = (slot + 1u64) & 32767u64
+            e = dict[slot]
+        }
+        if e != 0u32 {
+            prefix = e & 4095u32
+            continue
+        }
+        gif_emit_code(mut out, mut sub, mut spos, mut acc, mut used, prefix, width)
+        if next < 4096u32 {
+            dict[slot] = (key << 12u32) | next
+            next += 1u32
+            // The encoder installs each entry one code ahead of the reader.
+            if next > limit && width < 12u32 {
+                width += 1u32
+                limit <<= 1u32
+            }
+        } else {
+            gif_emit_code(mut out, mut sub, mut spos, mut acc, mut used, clear, width)
+            for slot in mut dict { slot = 0u32 }
+            next = end + 1u32
+            width = min_code + 1u32
+            limit = 1u32 << width
+        }
+        prefix = suffix
+    }
+    gif_emit_code(mut out, mut sub, mut spos, mut acc, mut used, prefix, width)
+    // Reading the last prefix can itself widen the following end code.
+    if next == limit && width < 12u32 { width += 1u32 }
+    gif_emit_code(mut out, mut sub, mut spos, mut acc, mut used, end, width)
+    if used > 0u32 {
+        sub[spos] = acc.to_u8()
+        spos += 1u64
+        if spos == 256u64 {
+            out.push_bytes(sub[0u64..256u64])
+            spos = 1u64
+        }
+    }
+    if spos > 1u64 {
+        sub[0u64] = (spos - 1u64).to_u8()
+        out.push_bytes(sub[0u64..spos])
+    }
+    out.push(0u8)
+}

@@ -1,0 +1,726 @@
+/// Horizontal resampling kernels (fast exact-ratio and general) for `resample.blood`.
+namespace image
+
+@inline
+priv fn is_opaque_u8x32(a_and: simd<u8, 32>) -> bool {
+    ((a_and == 255u8).bitmask() & 0x8888_8888) == 0x8888_8888
+}
+
+@inline
+priv fn is_opaque_u8x16(a_and: simd<u8, 16>) -> bool {
+    ((a_and == 255u8).bitmask() & 0x8888) == 0x8888
+}
+
+@inline
+priv fn fits_s8_1(w0: i32) -> bool { w0 >= -8_388_480 && w0 <= 8_388_224 }
+
+@inline
+priv fn fits_s8_2(w0: i32, w1: i32) -> bool { fits_s8_1(w0) && fits_s8_1(w1) }
+
+@inline
+priv fn fits_s8_4(w0: i32, w1: i32, w2: i32, w3: i32) -> bool { fits_s8_2(w0, w1) && fits_s8_2(w2, w3) }
+
+@inline
+@overflow(wrap)
+priv fn apply_window(src: [u8], at: u64, step: u64, weights: [i32], window: Window) -> u32 {
+    let sum = std.simd.i32x4.splat(1 << 21)
+    let pos = at + window.start.to_u64() * step
+    let off = window.offset.to_u64()
+    for i in 0..window.count.to_u64() {
+        sum += expand4(src, pos) * std.simd.i32x4.splat(weights[off + i])
+        pos += step
+    }
+    pack4(sum)
+}
+
+priv fn horiz_scalar_range(src: [u8], windows: [Window], weights: [i32], lo: u32, hi: u32, mut dst: [u8]) {
+    for x in lo..hi {
+        std.bytes.store_u32_le_slice(mut dst, x.to_u64() * 4, apply_window(src, 0, 4, weights, windows[x.to_u64()]))
+    }
+}
+
+// --- Exact-2x symmetric horizontal kernels (`i16x16.madd`, fused alpha == 255 check) ---
+
+@inline
+priv fn horiz_2x_box_vec(src: [u8], mut dst: [u8], d_off: u64, n4: u64) -> bool {
+    let groups = n4 / 4
+    let sl = groups * 32
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl || d_off > dst.len() || dl > dst.len() - d_off { return true }
+    let s = src[0..sl]
+    let sh_ev0 = std.simd.u8x16.from_array([0, 1, 2, 3, 8, 9, 10, 11, 16, 16, 16, 16, 16, 16, 16, 16])
+    let sh_ev1 = std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 8, 9, 10, 11])
+    let sh_od0 = std.simd.u8x16.from_array([4, 5, 6, 7, 12, 13, 14, 15, 16, 16, 16, 16, 16, 16, 16, 16])
+    let sh_od1 = std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 4, 5, 6, 7, 12, 13, 14, 15])
+    let fe = std.simd.u32x4.splat(0xfefe_fefe)
+    let s1 = std.simd.u32x4.splat(1)
+    let buf = [0u8; 32]
+    let a_and = std.simd.u8x16.splat(255)
+    for g in 0..groups {
+        let si = g * 32
+        let a = std.simd.u8x16.load(s, si)
+        let b = std.simd.u8x16.load(s, si + 16)
+        a_and = a_and & a & b
+        (std.simd.u8x16.swizzle(a, sh_ev0) | std.simd.u8x16.swizzle(b, sh_ev1)).store(mut buf, 0)
+        (std.simd.u8x16.swizzle(a, sh_od0) | std.simd.u8x16.swizzle(b, sh_od1)).store(mut buf, 16)
+        let ev = std.simd.u32x4.load(buf, 0)
+        let od = std.simd.u32x4.load(buf, 16)
+        std.simd.u32x4.store(vu_sub4(ev | od, ((ev ^ od) & fe) >> s1), mut dst, d_off + g * 16)
+    }
+    is_opaque_u8x16(a_and)
+}
+
+
+/// Store a packed `quad16` into `ws[off..off+32]`; isolated so callers pass `ws: [u8]`
+/// and LLVM keeps `i16x16` operands opaque (never splitting `sext(quad16)` off `VPMADDWD`).
+priv fn store_quad16_bytes(mut ws: [u8], off: u64, w0: i16, w1: i16, w2: i16, w3: i16) {
+    quad16(w0, w1, w2, w3).store(mut ws, off)
+}
+
+priv fn store_pair16_bytes(mut ws: [u8], off: u64, w0: i16, w1: i16) {
+    pair16(w0, w1).store(mut ws, off)
+}
+
+pub fn horiz_2x_sym4_q14(s_all: [u8], ws: [u8], groups: u64, mut dst: [u8], d_off: u64) -> bool {
+    if groups == 0 || s_all.len() < 8 || groups > (s_all.len() - 8) / 32 || ws.len() < 32 || d_off > dst.len() || groups > (dst.len() - d_off) / 16 { return true }
+    let s = s_all[0..groups * 32 + 8]
+    let wh = std.simd.i16x16.load(ws, 0)
+    let a_and = std.simd.u8x16.splat(255)
+    for g in 0..groups {
+        let si = g * 32
+        let r0 = std.simd.u8x16.load(s, si)
+        let r1 = std.simd.u8x16.load(s, si + 8)
+        let r2 = std.simd.u8x16.load(s, si + 16)
+        let r3 = std.simd.u8x16.load(s, si + 24)
+        a_and = a_and & r0 & r2 & r3
+        let p01 = fold_q14(u8_pairs16(r0).madd(wh), u8_pairs16(r1).madd(wh))
+        let p23 = fold_q14(u8_pairs16(r2).madd(wh), u8_pairs16(r3).madd(wh))
+        store_clamped16(p01, p23, mut dst, d_off + g * 16)
+    }
+    is_opaque_u8x16(a_and)
+}
+
+priv fn horiz_2x_sym4_vec(src: [u8], mut dst: [u8], d_off: u64, n4: u64, w0: i32, w1: i32) -> bool {
+    let groups = n4 / 4
+    let sl = groups * 32
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 8 || d_off > dst.len() || dl > dst.len() - d_off { return true }
+    if ((w0 | w1) & 255) == 0 && fits_s8_2(w0, w1) {
+        let ws = [0u8; 32]
+        store_quad16_bytes(mut ws, 0, w_hi8(w0), w_hi8(w1), w_hi8(w1), w_hi8(w0))
+        return horiz_2x_sym4_q14(src[0..sl + 8], ws, groups, mut dst, d_off)
+    }
+    let s1 = src[8..sl + 8]
+    let w01 = pair_w8(w0, w1)
+    let v0 = expand8(src, 0)
+    let a32 = std.simd.u8x32.splat(255)
+    for g in 0..groups {
+        let raw = std.simd.u8x32.load(s1, g * 32)
+        a32 = a32 & raw
+        let v1 = widen32_0(raw); let v2 = widen32_1(raw)
+        let p01 = fold_q22(vm8(va8(v0, swap_halves8(v1)), w01), vm8(va8(v1, swap_halves8(v2)), w01))
+        let v3 = widen32_2(raw); let v4 = widen32_3(raw)
+        let p23 = fold_q22(vm8(va8(v2, swap_halves8(v3)), w01), vm8(va8(v3, swap_halves8(v4)), w01))
+        store_clamped16(p01, p23, mut dst, d_off + g * 16)
+        v0 = v4
+    }
+    is_opaque_u8x32(a32) && (std.bytes.load_u64_le(src, 0) & 0xff00_0000_ff00_0000u64) == 0xff00_0000_ff00_0000u64
+}
+
+pub fn horiz_2x_sym8_q14(s_all: [u8], ws: [u8], groups: u64, mut dst: [u8], d_off: u64) -> bool {
+    if groups == 0 || s_all.len() < 24 || groups > (s_all.len() - 24) / 32 || ws.len() < 32 || d_off > dst.len() || groups > (dst.len() - d_off) / 16 { return true }
+    let s = s_all[0..groups * 32 + 24]
+    let wh = std.simd.i16x16.load(ws, 0)
+    let r0 = std.simd.u8x16.load(s, 0); let r1 = std.simd.u8x16.load(s, 8)
+    let a_and = r0 & r1
+    for g in 0..groups {
+        let si = g * 32
+        let r2 = std.simd.u8x16.load(s, si + 16)
+        let r3 = std.simd.u8x16.load(s, si + 24)
+        let r4 = std.simd.u8x16.load(s, si + 32)
+        let r5 = std.simd.u8x16.load(s, si + 40)
+        a_and = a_and & r2 & r4 & r5
+        let a0 = vadd16(u8_pairs16(r0), u8_pairs16_rev(r2)).madd(wh)
+        let a1 = vadd16(u8_pairs16(r1), u8_pairs16_rev(r3)).madd(wh)
+        let a2 = vadd16(u8_pairs16(r2), u8_pairs16_rev(r4)).madd(wh)
+        let a3 = vadd16(u8_pairs16(r3), u8_pairs16_rev(r5)).madd(wh)
+        store_clamped16(fold_q14(a0, a1), fold_q14(a2, a3), mut dst, d_off + g * 16)
+        r0 = r4; r1 = r5
+    }
+    is_opaque_u8x16(a_and)
+}
+
+priv fn horiz_2x_sym8_vec(src: [u8], mut dst: [u8], d_off: u64, n4: u64, w0: i32, w1: i32, w2: i32, w3: i32) -> bool {
+    let groups = n4 / 4
+    let sl = groups * 32
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 24 || d_off > dst.len() || dl > dst.len() - d_off { return true }
+    if ((w0 | w1 | w2 | w3) & 255) == 0 && fits_s8_4(w0, w1, w2, w3) {
+        let ws = [0u8; 32]
+        store_quad16_bytes(mut ws, 0, w_hi8(w0), w_hi8(w1), w_hi8(w2), w_hi8(w3))
+        return horiz_2x_sym8_q14(src[0..sl + 24], ws, groups, mut dst, d_off)
+    }
+    let w01 = pair_w8(w0, w1); let w23 = pair_w8(w2, w3)
+    let r0 = std.simd.u8x16.load(src, 0)
+    let v0 = widen16_0(r0); let v1 = widen16_1(r0); let v2 = expand8(src, 16)
+    let a32 = std.simd.u8x32.splat(255)
+    for g in 0..groups {
+        let raw = std.simd.u8x32.load(src, g * 32 + 24)
+        a32 = a32 & raw
+        let v3 = widen32_0(raw); let v4 = widen32_1(raw)
+        let a0 = va8(vm8(va8(v0, swap_halves8(v3)), w01), vm8(va8(v1, swap_halves8(v2)), w23))
+        let a1 = va8(vm8(va8(v1, swap_halves8(v4)), w01), vm8(va8(v2, swap_halves8(v3)), w23))
+        let v5 = widen32_2(raw); let v6 = widen32_3(raw)
+        let a2 = va8(vm8(va8(v2, swap_halves8(v5)), w01), vm8(va8(v3, swap_halves8(v4)), w23))
+        let a3 = va8(vm8(va8(v3, swap_halves8(v6)), w01), vm8(va8(v4, swap_halves8(v5)), w23))
+        store_clamped16(fold_q22(a0, a1), fold_q22(a2, a3), mut dst, d_off + g * 16)
+        v0 = v4; v1 = v5; v2 = v6
+    }
+    is_opaque_u8x32(a32) && is_opaque_u8x16(r0)
+        && (std.bytes.load_u64_le(src, 16) & 0xff00_0000_ff00_0000u64) == 0xff00_0000_ff00_0000u64
+}
+
+pub fn horiz_2x_sym10_q14(s_all: [u8], ws: [u8], groups: u64, mut dst: [u8], d_off: u64) -> bool {
+    if groups == 0 || s_all.len() < 32 || groups > (s_all.len() - 32) / 32 || ws.len() < 64 || d_off > dst.len() || groups > (dst.len() - d_off) / 16 { return true }
+    let s = s_all[0..groups * 32 + 32]
+    let wh0 = std.simd.i16x16.load(ws, 0); let whc = std.simd.i16x16.load(ws, 32)
+    let r0 = std.simd.u8x16.load(s, 0); let r1 = std.simd.u8x16.load(s, 8); let r2 = std.simd.u8x16.load(s, 16)
+    let a_and = r0 & r2
+    for g in 0..groups {
+        let si = g * 32
+        let r3 = std.simd.u8x16.load(s, si + 24)
+        let r4 = std.simd.u8x16.load(s, si + 32)
+        let r5 = std.simd.u8x16.load(s, si + 40)
+        let r6 = std.simd.u8x16.load(s, si + 48)
+        a_and = a_and & r4 & r6
+        let a0 = va8(vadd16(u8_pairs16(r0), u8_pairs16_rev(r3)).madd(wh0), u8_pairs16(r2).madd(whc))
+        let a1 = va8(vadd16(u8_pairs16(r1), u8_pairs16_rev(r4)).madd(wh0), u8_pairs16(r3).madd(whc))
+        let a2 = va8(vadd16(u8_pairs16(r2), u8_pairs16_rev(r5)).madd(wh0), u8_pairs16(r4).madd(whc))
+        let a3 = va8(vadd16(u8_pairs16(r3), u8_pairs16_rev(r6)).madd(wh0), u8_pairs16(r5).madd(whc))
+        store_clamped16(fold_q14(a0, a1), fold_q14(a2, a3), mut dst, d_off + g * 16)
+        r0 = r4; r1 = r5; r2 = r6
+    }
+    is_opaque_u8x16(a_and)
+}
+
+priv fn horiz_2x_sym10_vec(src: [u8], mut dst: [u8], d_off: u64, n4: u64, w0: i32, w1: i32, w2: i32, w3: i32, w4: i32) -> bool {
+    let groups = n4 / 4
+    let sl = groups * 32
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 32 || d_off > dst.len() || dl > dst.len() - d_off { return true }
+    if ((w0 | w1 | w2 | w3 | w4) & 255) == 0 && fits_s8_4(w0, w1, w2, w3) && fits_s8_1(w4) {
+        let ws = [0u8; 64]
+        store_quad16_bytes(mut ws, 0, w_hi8(w0), w_hi8(w1), w_hi8(w2), w_hi8(w3))
+        store_quad16_bytes(mut ws, 32, w_hi8(w4), w_hi8(w4), 0, 0)
+        return horiz_2x_sym10_q14(src[0..sl + 32], ws, groups, mut dst, d_off)
+    }
+    let w01 = pair_w8(w0, w1); let w23 = pair_w8(w2, w3); let w44 = std.simd.i32x8.splat(w4)
+    let a32 = std.simd.u8x32.load(src, 0)
+    let v0 = widen32_0(a32); let v1 = widen32_1(a32); let v2 = widen32_2(a32); let v3 = widen32_3(a32)
+    for g in 0..groups {
+        let raw = std.simd.u8x32.load(src, g * 32 + 32)
+        a32 = a32 & raw
+        let v4 = widen32_0(raw); let v5 = widen32_1(raw)
+        let a0 = va8(va8(vm8(va8(v0, swap_halves8(v4)), w01), vm8(va8(v1, swap_halves8(v3)), w23)), vm8(v2, w44))
+        let a1 = va8(va8(vm8(va8(v1, swap_halves8(v5)), w01), vm8(va8(v2, swap_halves8(v4)), w23)), vm8(v3, w44))
+        let v6 = widen32_2(raw); let v7 = widen32_3(raw)
+        let a2 = va8(va8(vm8(va8(v2, swap_halves8(v6)), w01), vm8(va8(v3, swap_halves8(v5)), w23)), vm8(v4, w44))
+        let a3 = va8(va8(vm8(va8(v3, swap_halves8(v7)), w01), vm8(va8(v4, swap_halves8(v6)), w23)), vm8(v5, w44))
+        store_clamped16(fold_q22(a0, a1), fold_q22(a2, a3), mut dst, d_off + g * 16)
+        v0 = v4; v1 = v5; v2 = v6; v3 = v7
+    }
+    is_opaque_u8x32(a32)
+}
+
+priv fn horiz_2x_sym12_vec(src: [u8], mut dst: [u8], d_off: u64, n4: u64, w0: i32, w1: i32, w2: i32, w3: i32, w4: i32, w5: i32) -> bool {
+    let groups = n4 / 4
+    let sl = groups * 32
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 40 || d_off > dst.len() || dl > dst.len() - d_off { return true }
+    let w01 = pair_w8(w0, w1); let w23 = pair_w8(w2, w3); let w45 = pair_w8(w4, w5)
+    let a_and = std.simd.u8x32.load(src, 0)
+    let r_a = src[0..groups * 32]
+    let r_b = src[32..32 + groups * 32]
+    let r_c = src[40..40 + groups * 32]
+    for g in 0..groups {
+        let si = g * 32
+        let lo = std.simd.u8x32.load(r_a, si)
+        let mid = std.simd.u8x32.load(r_b, si)
+        let hi = std.simd.u8x32.load(r_c, si)
+        a_and = a_and & hi
+        let v1 = widen32_1(lo); let v2 = widen32_2(lo); let v3 = widen32_3(lo)
+        let v4 = widen32_0(mid); let v5 = widen32_0(hi); let v6 = widen32_1(hi)
+        let a0 = va8(va8(vm8(va8(widen32_0(lo), swap_halves8(v5)), w01), vm8(va8(v1, swap_halves8(v4)), w23)), vm8(va8(v2, swap_halves8(v3)), w45))
+        let a1 = va8(va8(vm8(va8(v1, swap_halves8(v6)), w01), vm8(va8(v2, swap_halves8(v5)), w23)), vm8(va8(v3, swap_halves8(v4)), w45))
+        let p01 = fold_q22(a0, a1)
+        let v7 = widen32_2(hi)
+        let a2 = va8(va8(vm8(va8(v2, swap_halves8(v7)), w01), vm8(va8(v3, swap_halves8(v6)), w23)), vm8(va8(v4, swap_halves8(v5)), w45))
+        let a3 = va8(va8(vm8(va8(v3, swap_halves8(widen32_3(hi))), w01), vm8(va8(v4, swap_halves8(v7)), w23)), vm8(va8(v5, swap_halves8(v6)), w45))
+        store_clamped16(p01, fold_q22(a2, a3), mut dst, d_off + g * 16)
+    }
+    is_opaque_u8x32(a_and) && (std.bytes.load_u64_le(src, 32) & 0xff00_0000_ff00_0000u64) == 0xff00_0000_ff00_0000u64
+}
+
+priv fn horiz_2x_sym18_vec(src: [u8], mut dst: [u8], d_off: u64, n4: u64, ws: [i32], off: u64) -> bool {
+    let groups = n4 / 4
+    let sl = groups * 32
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 64 || d_off > dst.len() || dl > dst.len() - d_off || off + 9 > ws.len() { return true }
+    let w01 = pair_w8(ws[off], ws[off + 1]); let w23 = pair_w8(ws[off + 2], ws[off + 3])
+    let w45 = pair_w8(ws[off + 4], ws[off + 5]); let w67 = pair_w8(ws[off + 6], ws[off + 7])
+    let w88 = std.simd.i32x8.splat(ws[off + 8])
+    let r0 = std.simd.u8x32.load(src, 0); let r1 = std.simd.u8x32.load(src, 32)
+    let a_and = r0 & r1
+    let v0 = widen32_0(r0); let v1 = widen32_1(r0); let v2 = widen32_2(r0); let v3 = widen32_3(r0)
+    let v4 = widen32_0(r1); let v5 = widen32_1(r1); let v6 = widen32_2(r1); let v7 = widen32_3(r1)
+    let tail = src[64..64 + groups * 32]
+    for g in 0..groups {
+        let raw = std.simd.u8x32.load(tail, g * 32)
+        a_and = a_and & raw
+        let v8 = widen32_0(raw)
+        let a0 = va8(va8(va8(va8(vm8(va8(v0, swap_halves8(v8)), w01), vm8(va8(v1, swap_halves8(v7)), w23)), vm8(va8(v2, swap_halves8(v6)), w45)), vm8(va8(v3, swap_halves8(v5)), w67)), vm8(v4, w88))
+        let v9 = widen32_1(raw)
+        let a1 = va8(va8(va8(va8(vm8(va8(v1, swap_halves8(v9)), w01), vm8(va8(v2, swap_halves8(v8)), w23)), vm8(va8(v3, swap_halves8(v7)), w45)), vm8(va8(v4, swap_halves8(v6)), w67)), vm8(v5, w88))
+        let p01 = fold_q22(a0, a1)
+        let va = widen32_2(raw)
+        let a2 = va8(va8(va8(va8(vm8(va8(v2, swap_halves8(va)), w01), vm8(va8(v3, swap_halves8(v9)), w23)), vm8(va8(v4, swap_halves8(v8)), w45)), vm8(va8(v5, swap_halves8(v7)), w67)), vm8(v6, w88))
+        let vb = widen32_3(raw)
+        let a3 = va8(va8(va8(va8(vm8(va8(v3, swap_halves8(vb)), w01), vm8(va8(v4, swap_halves8(va)), w23)), vm8(va8(v5, swap_halves8(v9)), w45)), vm8(va8(v6, swap_halves8(v8)), w67)), vm8(v7, w88))
+        store_clamped16(p01, fold_q22(a2, a3), mut dst, d_off + g * 16)
+        v0 = v4; v1 = v5; v2 = v6; v3 = v7; v4 = v8; v5 = v9; v6 = va; v7 = vb
+    }
+    is_opaque_u8x32(a_and)
+}
+
+// --- Exact-3x symmetric horizontal kernels (skipping zero sinc/cubic taps) ---
+
+@inline
+priv fn join_expand4_pair(src: [u8], a: u64, b: u64) -> simd<i32, 8> {
+    let p0 = expand4(src, a).to_array()
+    let p1 = expand4(src, b).to_array()
+    std.simd.i32x8.from_array([p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]])
+}
+
+priv fn horiz_3x_sym3_vec(src: [u8], mut dst: [u8], d_off: u64, n2: u64, w0: i32) {
+    let groups = n2 / 2
+    if groups == 0 || src.len() < groups * 24 || d_off + groups * 8 > dst.len() { return }
+    let w = std.simd.i32x4.splat(w0)
+    let bias = std.simd.i32x4.splat(1 << 21)
+    for g in 0..groups {
+        let si = g * 24
+        let s0 = va4(vm4(va4(va4(expand4(src, si), expand4(src, si + 4)), expand4(src, si + 8)), w), bias)
+        let s1 = va4(vm4(va4(va4(expand4(src, si + 12), expand4(src, si + 16)), expand4(src, si + 20)), w), bias)
+        std.bytes.store_u32_le_slice(mut dst, d_off + g * 8, pack4(s0))
+        std.bytes.store_u32_le_slice(mut dst, d_off + g * 8 + 4, pack4(s1))
+    }
+}
+
+priv fn horiz_3x_sym5_vec(src: [u8], mut dst: [u8], d_off: u64, n4: u64, w0: i32, w1: i32, w2: i32) {
+    let groups = n4 / 4
+    if groups == 0 || src.len() < groups * 48 + 8 || d_off + groups * 16 > dst.len() { return }
+    let w01 = pair_w8(w0, w1); let w22 = std.simd.i32x8.splat(w2)
+    let bias8 = std.simd.i32x8.splat(1 << 21)
+    let q0 = expand8(src, 0)
+    for g in 0..groups {
+        let si = g * 48
+        let q1 = expand8(src, si + 12); let q2 = expand8(src, si + 24)
+        let a0 = vm8(va8(q0, swap_halves8(q1)), w01); let a1 = vm8(va8(q1, swap_halves8(q2)), w01)
+        let s01 = va8(va8(tr8_lo3(a0, a1), tr8_hi3(a0, a1)), va8(vm8(join_expand4_pair(src, si + 8, si + 20), w22), bias8))
+        let q3 = expand8(src, si + 36); let q4 = expand8(src, si + 48)
+        let a2 = vm8(va8(q2, swap_halves8(q3)), w01); let a3 = vm8(va8(q3, swap_halves8(q4)), w01)
+        let s23 = va8(va8(tr8_lo3(a2, a3), tr8_hi3(a2, a3)), va8(vm8(join_expand4_pair(src, si + 32, si + 44), w22), bias8))
+        store_q22_16(s01, s23, mut dst, d_off + g * 16)
+        q0 = q4
+    }
+}
+
+priv fn horiz_3x_sym11_z2_vec(src: [u8], mut dst: [u8], d_off: u64, n4: u64, w0: i32, w1: i32, w3: i32, w4: i32, w5: i32) {
+    let groups = n4 / 4
+    if groups == 0 || src.len() < groups * 48 + 32 || d_off + groups * 16 > dst.len() { return }
+    let w01 = pair_w8(w0, w1); let w34 = pair_w8(w3, w4); let w55 = std.simd.i32x8.splat(w5)
+    let bias8 = std.simd.i32x8.splat(1 << 21)
+    let q0 = expand8(src, 0); let q1 = expand8(src, 12); let q2 = expand8(src, 24)
+    for g in 0..groups {
+        let si = g * 48
+        let q3 = expand8(src, si + 36); let q4 = expand8(src, si + 48)
+        let a0 = va8(vm8(va8(q0, swap_halves8(q3)), w01), vm8(va8(q1, swap_halves8(q2)), w34))
+        let a1 = va8(vm8(va8(q1, swap_halves8(q4)), w01), vm8(va8(q2, swap_halves8(q3)), w34))
+        let s01 = va8(va8(tr8_lo3(a0, a1), tr8_hi3(a0, a1)), va8(vm8(join_expand4_pair(src, si + 20, si + 32), w55), bias8))
+        let q5 = expand8(src, si + 60); let q6 = expand8(src, si + 72)
+        let a2 = va8(vm8(va8(q2, swap_halves8(q5)), w01), vm8(va8(q3, swap_halves8(q4)), w34))
+        let a3 = va8(vm8(va8(q3, swap_halves8(q6)), w01), vm8(va8(q4, swap_halves8(q5)), w34))
+        let s23 = va8(va8(tr8_lo3(a2, a3), tr8_hi3(a2, a3)), va8(vm8(join_expand4_pair(src, si + 44, si + 56), w55), bias8))
+        store_q22_16(s01, s23, mut dst, d_off + g * 16)
+        q0 = q4; q1 = q5; q2 = q6
+    }
+}
+
+priv fn horiz_3x_sym17_z25_vec(
+    src: [u8], mut dst: [u8], d_off: u64, n4: u64,
+    w0: i32, w1: i32, w3: i32, w4: i32, w6: i32, w7: i32, w8: i32,
+) {
+    let groups = n4 / 4
+    let sl = groups * 48
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 56 || d_off > dst.len() || dl > dst.len() - d_off { return }
+    let s = src[0..sl + 56]
+    let w01 = pair_w8(w0, w1); let w34 = pair_w8(w3, w4); let w67 = pair_w8(w6, w7)
+    let w88 = std.simd.i32x8.splat(w8); let bias8 = std.simd.i32x8.splat(1 << 21)
+    let q0 = expand8(s, 0); let q1 = expand8(s, 12); let q2 = expand8(s, 24)
+    let q3 = expand8(s, 36); let q4 = expand8(s, 48)
+    for g in 0..groups {
+        let si = g * 48
+        let q5 = expand8(s, si + 60); let q6 = expand8(s, si + 72)
+        let a0 = va8(va8(vm8(va8(q0, swap_halves8(q5)), w01), vm8(va8(q1, swap_halves8(q4)), w34)), vm8(va8(q2, swap_halves8(q3)), w67))
+        let a1 = va8(va8(vm8(va8(q1, swap_halves8(q6)), w01), vm8(va8(q2, swap_halves8(q5)), w34)), vm8(va8(q3, swap_halves8(q4)), w67))
+        let s01 = va8(va8(tr8_lo3(a0, a1), tr8_hi3(a0, a1)), va8(vm8(join_expand4_pair(s, si + 32, si + 44), w88), bias8))
+        let q7 = expand8(s, si + 84); let q8 = expand8(s, si + 96)
+        let a2 = va8(va8(vm8(va8(q2, swap_halves8(q7)), w01), vm8(va8(q3, swap_halves8(q6)), w34)), vm8(va8(q4, swap_halves8(q5)), w67))
+        let a3 = va8(va8(vm8(va8(q3, swap_halves8(q8)), w01), vm8(va8(q4, swap_halves8(q7)), w34)), vm8(va8(q5, swap_halves8(q6)), w67))
+        let s23 = va8(va8(tr8_lo3(a2, a3), tr8_hi3(a2, a3)), va8(vm8(join_expand4_pair(s, si + 56, si + 68), w88), bias8))
+        store_q22_16(s01, s23, mut dst, d_off + g * 16)
+        q0 = q4; q1 = q5; q2 = q6; q3 = q7; q4 = q8
+    }
+}
+
+// --- Exact-2x upscale horizontal kernels (2 dst px per 1 src step) ---
+
+priv fn dup_pixels_2x(src: [u8], mut dst: [u8], src_px: u64) {
+    if src.len() < src_px * 4 || dst.len() < src_px * 8 { return }
+    let sh0 = std.simd.u8x16.from_array([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7])
+    let sh1 = std.simd.u8x16.from_array([8, 9, 10, 11, 8, 9, 10, 11, 12, 13, 14, 15, 12, 13, 14, 15])
+    let g4 = src_px / 4
+    let lim_s = g4 * 16
+    let lim_d = g4 * 32
+    if g4 > 0 && src.len() >= lim_s && dst.len() >= lim_d {
+        let s = src[0..lim_s]
+        for g in 0..g4 {
+            let v = std.simd.u8x16.load(s, g * 16)
+            std.simd.u8x16.swizzle(v, sh0).store(mut dst, g * 32)
+            std.simd.u8x16.swizzle(v, sh1).store(mut dst, g * 32 + 16)
+        }
+    }
+    let si = lim_s; let di = lim_d; let n = src_px * 4
+    while si < n {
+        let w = std.bytes.load_u32_le(src, si)
+        std.bytes.store_u32_le_slice(mut dst, di, w)
+        std.bytes.store_u32_le_slice(mut dst, di + 4, w)
+        si += 4; di += 8
+    }
+}
+
+priv fn horiz_up2_2_vec(src: [u8], mut dst: [u8], d_off: u64, n2: u64, w0: i32, w1: i32) {
+    let groups = n2 / 2
+    let sl = groups * 8
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 4 || d_off > dst.len() || dl > dst.len() - d_off { return }
+    let wa = pair_w8(w0, w1); let wb = pair_w8(w1, w0)
+    for g in 0..groups {
+        let si = g * 8
+        let p0 = expand8(src, si); let p1 = expand8(src, si + 4)
+        store_clamped16(fold_q22(vm8(p0, wa), vm8(p0, wb)), fold_q22(vm8(p1, wa), vm8(p1, wb)), mut dst, d_off + g * 16)
+    }
+}
+
+priv fn horiz_up2_4_vec(src: [u8], mut dst: [u8], d_off: u64, n2: u64, w0: i32, w1: i32, w2: i32, w3: i32) {
+    let groups = n2 / 2
+    let sl = groups * 8
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 12 || d_off > dst.len() || dl > dst.len() - d_off { return }
+    if ((w0 | w1 | w2 | w3) & 255) == 0 && fits_s8_4(w0, w1, w2, w3) {
+        let s = src[0..sl + 12]
+        let ws = [0u8; 64]
+        store_quad16_bytes(mut ws, 0, w_hi8(w0), w_hi8(w1), w_hi8(w2), w_hi8(w3))
+        store_quad16_bytes(mut ws, 32, w_hi8(w3), w_hi8(w2), w_hi8(w1), w_hi8(w0))
+        let wha = std.simd.i16x16.load(ws, 0); let whb = std.simd.i16x16.load(ws, 32)
+        for g in 0..groups {
+            let si = g * 8
+            let u0 = u8_pairs16(std.simd.u8x16.load(s, si))
+            let u1 = u8_pairs16(std.simd.u8x16.load(s, si + 4))
+            store_clamped16(fold_q14(u0.madd(wha), u0.madd(whb)), fold_q14(u1.madd(wha), u1.madd(whb)), mut dst, d_off + g * 16)
+        }
+        return
+    }
+    let wa0 = pair_w8(w0, w1); let wa1 = pair_w8(w2, w3)
+    let wb0 = pair_w8(w3, w2); let wb1 = pair_w8(w1, w0)
+    let p0 = expand8(src, 0); let p1 = expand8(src, 4)
+    for g in 0..groups {
+        let si = g * 8 + 8
+        let p2 = expand8(src, si); let p3 = expand8(src, si + 4)
+        let o0 = fold_q22(va8(vm8(p0, wa0), vm8(p2, wa1)), va8(vm8(p0, wb0), vm8(p2, wb1)))
+        let o1 = fold_q22(va8(vm8(p1, wa0), vm8(p3, wa1)), va8(vm8(p1, wb0), vm8(p3, wb1)))
+        store_clamped16(o0, o1, mut dst, d_off + g * 16)
+        p0 = p2; p1 = p3
+    }
+}
+
+priv fn horiz_up2_6_vec(src: [u8], mut dst: [u8], d_off: u64, n2: u64, w0: i32, w1: i32, w2: i32, w3: i32, w4: i32, w5: i32) {
+    let groups = n2 / 2
+    let sl = groups * 8
+    let dl = groups * 16
+    if groups == 0 || src.len() < sl + 20 || d_off > dst.len() || dl > dst.len() - d_off { return }
+    let wa0 = pair_w8(w0, w1); let wa1 = pair_w8(w2, w3); let wa2 = pair_w8(w4, w5)
+    let wb0 = pair_w8(w5, w4); let wb1 = pair_w8(w3, w2); let wb2 = pair_w8(w1, w0)
+    let p0 = expand8(src, 0); let p1 = expand8(src, 4); let p2 = expand8(src, 8); let p3 = expand8(src, 12)
+    for g in 0..groups {
+        let si = g * 8 + 16
+        let p4 = expand8(src, si); let p5 = expand8(src, si + 4)
+        let o0 = fold_q22(va8(va8(vm8(p0, wa0), vm8(p2, wa1)), vm8(p4, wa2)), va8(va8(vm8(p0, wb0), vm8(p2, wb1)), vm8(p4, wb2)))
+        let o1 = fold_q22(va8(va8(vm8(p1, wa0), vm8(p3, wa1)), vm8(p5, wa2)), va8(va8(vm8(p1, wb0), vm8(p3, wb1)), vm8(p5, wb2)))
+        store_clamped16(o0, o1, mut dst, d_off + g * 16)
+        p0 = p2; p1 = p3; p2 = p4; p3 = p5
+    }
+}
+
+priv fn has_fast_horiz(plan: view FilterPlan) -> bool {
+    supports_fast_horiz(plan.mode, plan.int_sym, plan.int_count, plan.int_off.to_u64(), plan.weights.view_of())
+}
+
+/// Returns `true` when every pixel in `src` has alpha == 255 (guaranteed when `check_opaque` is true).
+priv fn horiz_row_fast(src: [u8], plan: view FilterPlan, mut dst: [u8], check_opaque: bool) -> bool {
+    let windows = plan.windows.view_of()
+    let weights = plan.weights.view_of()
+    let dst_w = windows.len().to_u32()
+    let lo = plan.int_lo
+    let hi = plan.int_hi
+    let c = plan.int_count
+    let off = plan.int_off.to_u64()
+    if plan.mode == .Up2 && c == 1 {
+        let ok = if check_opaque { opaque_fast(src) } else { true }
+        dup_pixels_2x(src, mut dst, (dst_w / 2).to_u64())
+        return ok
+    }
+    if lo > 0 { horiz_scalar_range(src, windows, weights, 0, lo, mut dst) }
+    let s_off = windows[lo.to_u64()].start.to_u64() * 4
+    let d_off = lo.to_u64() * 4
+    let span = (hi - lo).to_u64()
+    let done: u32 = lo
+    let fused_ok = true
+    let checked_s_end = s_off
+    let did_fuse = false
+    if plan.mode == .Down2 {
+        let n4 = (span / 4) * 4
+        if n4 > 0 {
+            let need_s = s_off + (n4 * 2 + c.to_u64() - 2) * 4
+            let s_sub = src[s_off..need_s]
+            let d_end = d_off + n4 * 4
+            fused_ok = if c == 2 {
+                horiz_2x_box_vec(s_sub, mut dst[d_off..d_end], 0, n4)
+            } else if c == 4 {
+                horiz_2x_sym4_vec(s_sub, mut dst[d_off..d_end], 0, n4, weights[off], weights[off + 1])
+            } else if c == 8 {
+                horiz_2x_sym8_vec(s_sub, mut dst[d_off..d_end], 0, n4, weights[off], weights[off + 1], weights[off + 2], weights[off + 3])
+            } else if c == 10 {
+                horiz_2x_sym10_vec(s_sub, mut dst[d_off..d_end], 0, n4, weights[off], weights[off + 1], weights[off + 2], weights[off + 3], weights[off + 4])
+            } else if c == 12 {
+                horiz_2x_sym12_vec(s_sub, mut dst[d_off..d_end], 0, n4, weights[off], weights[off + 1], weights[off + 2], weights[off + 3], weights[off + 4], weights[off + 5])
+            } else {
+                horiz_2x_sym18_vec(s_sub, mut dst[d_off..d_end], 0, n4, weights, off)
+            }
+            did_fuse = true
+            checked_s_end = need_s
+            done = lo + n4.to_u32()
+        }
+    } else if plan.mode == .Down3 {
+        if c == 3 {
+            let n2 = (span / 2) * 2
+            if n2 > 0 {
+                horiz_3x_sym3_vec(src[s_off..s_off + n2 * 12], mut dst[d_off..d_off + n2 * 4], 0, n2, weights[off])
+                done = lo + n2.to_u32()
+            }
+        } else {
+            let n4 = (span / 4) * 4
+            if n4 > 0 {
+                let need_s = s_off + (n4 * 3 + c.to_u64() - 3) * 4
+                let s_sub = src[s_off..need_s]
+                let d_end = d_off + n4 * 4
+                if c == 5 {
+                    horiz_3x_sym5_vec(s_sub, mut dst[d_off..d_end], 0, n4, weights[off], weights[off + 1], weights[off + 2])
+                } else if c == 11 {
+                    horiz_3x_sym11_z2_vec(s_sub, mut dst[d_off..d_end], 0, n4, weights[off], weights[off + 1], weights[off + 3], weights[off + 4], weights[off + 5])
+                } else {
+                    horiz_3x_sym17_z25_vec(s_sub, mut dst[d_off..d_end], 0, n4, weights[off], weights[off + 1], weights[off + 3], weights[off + 4], weights[off + 6], weights[off + 7], weights[off + 8])
+                }
+                done = lo + n4.to_u32()
+            }
+        }
+    } else if plan.mode == .Up2 {
+        let n2 = ((span / 2) / 2) * 2
+        if n2 > 0 {
+            let need_s = s_off + (n2 + c.to_u64() - 1) * 4
+            let s_sub = src[s_off..need_s]
+            let d_end = d_off + n2 * 8
+            if c == 2 {
+                horiz_up2_2_vec(s_sub, mut dst[d_off..d_end], 0, n2, weights[off], weights[off + 1])
+            } else if c == 4 {
+                horiz_up2_4_vec(s_sub, mut dst[d_off..d_end], 0, n2, weights[off], weights[off + 1], weights[off + 2], weights[off + 3])
+            } else {
+                horiz_up2_6_vec(s_sub, mut dst[d_off..d_end], 0, n2, weights[off], weights[off + 1], weights[off + 2], weights[off + 3], weights[off + 4], weights[off + 5])
+            }
+            done = lo + (n2 * 2).to_u32()
+        }
+    }
+    if done < dst_w { horiz_scalar_range(src, windows, weights, done, dst_w, mut dst) }
+    if !check_opaque { return true }
+    if did_fuse {
+        return fused_ok && opaque_fast(src[0..s_off]) && opaque_fast(src[checked_s_end..src.len()])
+    }
+    opaque_fast(src)
+}
+
+// --- General horizontal kernels (pre-sliced inner loops, 4 rows sharing coefficients) ---
+
+priv fn horiz_row_general(
+    src: [u8], windows: [Window], weights: [i32], pw: [i32], po: [u32], has_pairs: bool, mut dst: [u8],
+) {
+    let width = windows.len()
+    let bias4 = std.simd.i32x4.splat(1 << 21)
+    for x in 0..width {
+        let window = windows[x]
+        let count = window.count.to_u64()
+        let rgba: u32 = if !has_pairs || count < 2 {
+            apply_window(src, 0, 4, weights, window)
+        } else {
+            let base = window.offset.to_u64()
+            let pos = window.start.to_u64() * 4
+            let p_off = po[x].to_u64()
+            let pairs = count / 2
+            let acc8 = std.simd.i32x8.splat(0)
+            if pos <= src.len() && pairs * 8 <= src.len() - pos && p_off <= pw.len() && pairs * 8 <= pw.len() - p_off {
+                let ss = src[pos..pos + pairs * 8]
+                let pws = pw[p_off..p_off + pairs * 8]
+                for p in 0..pairs {
+                    acc8 = va8(acc8, vm8(expand8(ss, p * 8), std.simd.i32x8.load_slice(pws, p * 8)))
+                }
+            }
+            let a = acc8.to_array()
+            let sum = va4(
+                va4(bias4, std.simd.i32x4.from_array([a[0], a[1], a[2], a[3]])),
+                std.simd.i32x4.from_array([a[4], a[5], a[6], a[7]]),
+            )
+            let t = pairs * 2
+            if t < count {
+                sum = va4(sum, vm4(expand4(src, pos + t * 4), std.simd.i32x4.splat(weights[base + t])))
+            }
+            pack4(sum)
+        }
+        std.bytes.store_u32_le_slice(mut dst, x * 4, rgba)
+    }
+}
+
+priv fn horiz_4rows_general(
+    r0: [u8], r1: [u8], r2: [u8], r3: [u8],
+    windows: [Window], weights: [i32], pw: [i32], po: [u32], has_pairs: bool,
+    mut dst: [u8], o0: u64, o1: u64, o2: u64, o3: u64,
+) {
+    if has_pairs {
+        horiz_4rows_pairs(r0, r1, r2, r3, windows, weights, pw, po, mut dst, o0, o1, o2, o3)
+        return
+    }
+    let width = windows.len()
+    for x in 0..width {
+        let window = windows[x]
+        let count = window.count.to_u64()
+        let base = window.offset.to_u64()
+        let pos = window.start.to_u64() * 4
+        let at = x * 4
+        let s0 = std.simd.i32x4.splat(1 << 21)
+        let s1 = s0; let s2 = s0; let s3 = s0
+        for i in 0..count {
+            let w = std.simd.i32x4.splat(weights[base + i])
+            let pi = pos + i * 4
+            s0 = va4(s0, vm4(expand4(r0, pi), w))
+            s1 = va4(s1, vm4(expand4(r1, pi), w))
+            s2 = va4(s2, vm4(expand4(r2, pi), w))
+            s3 = va4(s3, vm4(expand4(r3, pi), w))
+        }
+        std.bytes.store_u32_le_slice(mut dst, o0 + at, pack4(s0))
+        std.bytes.store_u32_le_slice(mut dst, o1 + at, pack4(s1))
+        std.bytes.store_u32_le_slice(mut dst, o2 + at, pack4(s2))
+        std.bytes.store_u32_le_slice(mut dst, o3 + at, pack4(s3))
+    }
+}
+
+/// Fast 4-row paired horizontal pass (no `has_pairs` branch; pre-sliced 2x-unrolled loop over
+/// zero-padded odd tap pairs; eliminates odd-tap branch and inner bounds checks for interior pixels).
+@overflow(wrap)
+pub fn horiz_4rows_pairs(
+    r0: [u8], r1: [u8], r2: [u8], r3: [u8],
+    windows: [Window], weights: [i32], pw: [i32], po: [u32],
+    mut dst: [u8], o0: u64, o1: u64, o2: u64, o3: u64,
+) {
+    let width = windows.len()
+    let dlen = dst.len()
+    if width == 0 || po.len() < width || width > dlen / 4 { return }
+    let dlim = dlen - width * 4
+    if o0 > dlim || o1 > dlim || o2 > dlim || o3 > dlim { return }
+    let rlen = std.num.min<u64>(std.num.min<u64>(r0.len(), r1.len()), std.num.min<u64>(r2.len(), r3.len()))
+    let pwlen = pw.len()
+    let pos_s = po[0..width]
+    let bias8 = std.simd.i32x8.splat(1 << 21)
+    let packed = [0u8; 16]
+    for x in 0..width {
+        let window = windows[x]
+        let count = window.count.to_u64()
+        let pos = window.start.to_u64() * 4
+        let at = x * 4
+        let np = (count + 1) >> 1
+        let plen = np * 8
+        let p_off = pos_s[x].to_u64()
+        if count >= 2 && pos <= rlen && plen <= rlen - pos && p_off <= pwlen && plen <= pwlen - p_off {
+            let s0 = std.simd.i32x8.splat(0)
+            let s1 = s0; let s2 = s0; let s3 = s0
+            let p2 = np >> 1
+            let pl2 = p2 * 16
+            if p2 > 0 {
+                let sr0 = r0[pos..pos + pl2]; let sr1 = r1[pos..pos + pl2]
+                let sr2 = r2[pos..pos + pl2]; let sr3 = r3[pos..pos + pl2]
+                let pws = pw[p_off..p_off + pl2]
+                for g in 0..p2 {
+                    let pi = g * 16
+                    let w0 = std.simd.i32x8.load_slice(pws, pi)
+                    s0 = va8(s0, vm8(expand8(sr0, pi), w0))
+                    s1 = va8(s1, vm8(expand8(sr1, pi), w0))
+                    s2 = va8(s2, vm8(expand8(sr2, pi), w0))
+                    s3 = va8(s3, vm8(expand8(sr3, pi), w0))
+                    let w1 = std.simd.i32x8.load_slice(pws, pi + 8)
+                    s0 = va8(s0, vm8(expand8(sr0, pi + 8), w1))
+                    s1 = va8(s1, vm8(expand8(sr1, pi + 8), w1))
+                    s2 = va8(s2, vm8(expand8(sr2, pi + 8), w1))
+                    s3 = va8(s3, vm8(expand8(sr3, pi + 8), w1))
+                }
+            }
+            if (np & 1) != 0 {
+                let w0 = std.simd.i32x8.load_slice(pw, p_off + pl2)
+                s0 = va8(s0, vm8(expand8(r0, pos + pl2), w0))
+                s1 = va8(s1, vm8(expand8(r1, pos + pl2), w0))
+                s2 = va8(s2, vm8(expand8(r2, pos + pl2), w0))
+                s3 = va8(s3, vm8(expand8(r3, pos + pl2), w0))
+            }
+            let sum01 = va8(va8(tr8_lo3(s0, s1), tr8_hi3(s0, s1)), bias8)
+            let sum23 = va8(va8(tr8_lo3(s2, s3), tr8_hi3(s2, s3)), bias8)
+            store_q22_16(sum01, sum23, mut packed, 0)
+            std.bytes.store_u32_le_slice(mut dst, o0 + at, std.bytes.load_u32_le(packed, 0))
+            std.bytes.store_u32_le_slice(mut dst, o1 + at, std.bytes.load_u32_le(packed, 4))
+            std.bytes.store_u32_le_slice(mut dst, o2 + at, std.bytes.load_u32_le(packed, 8))
+            std.bytes.store_u32_le_slice(mut dst, o3 + at, std.bytes.load_u32_le(packed, 12))
+        } else {
+            let base = window.offset.to_u64()
+            if base > weights.len() || count > weights.len() - base || pos > rlen || count * 4 > rlen - pos { return }
+            let s0 = std.simd.i32x4.splat(1 << 21)
+            let s1 = s0; let s2 = s0; let s3 = s0
+            for i in 0..count {
+                let w = std.simd.i32x4.splat(weights[base + i])
+                let pi = pos + i * 4
+                s0 = va4(s0, vm4(expand4(r0, pi), w))
+                s1 = va4(s1, vm4(expand4(r1, pi), w))
+                s2 = va4(s2, vm4(expand4(r2, pi), w))
+                s3 = va4(s3, vm4(expand4(r3, pi), w))
+            }
+            std.bytes.store_u32_le_slice(mut dst, o0 + at, pack4(s0))
+            std.bytes.store_u32_le_slice(mut dst, o1 + at, pack4(s1))
+            std.bytes.store_u32_le_slice(mut dst, o2 + at, pack4(s2))
+            std.bytes.store_u32_le_slice(mut dst, o3 + at, pack4(s3))
+        }
+    }
+}

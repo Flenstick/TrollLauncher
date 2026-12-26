@@ -1,0 +1,75 @@
+namespace image
+
+pub const DEFAULT_MAX_PIXELS: u64 = 32_000_000
+/// Hard ceiling for a single RGBA8 buffer, even with a caller-supplied cap.
+pub const MAX_RASTER_PIXELS: u64 = 268_435_456 / 4
+pub const DEFAULT_MAX_CHUNKS: u64 = 4096
+pub const ABI_HEADER_BYTES: u64 = 16
+
+@derive(Eq, Show, Copy)
+pub enum Format { Png, Jpeg, Gif, Webp, Bmp, Qoi, Ppm }
+
+pub fn Format.mime(f: Format) -> str {
+    match f {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Gif => "image/gif",
+        .Webp => "image/webp",
+        .Bmp => "image/bmp",
+        .Qoi => "image/qoi",
+        .Ppm => "image/x-portable-pixmap",
+    }
+}
+
+/// Dimensions and the source sample layout. Indexed PNG and GIF have one channel;
+/// transparency is reported separately. EXIF orientation is deliberately not applied.
+@derive(Eq, Show, Copy)
+pub struct Header {
+    format: Format,
+    w: u32,
+    h: u32,
+    channels: u8,
+    has_alpha: bool,
+}
+
+@derive(Eq, Show, Copy)
+pub struct Caps {
+    max_pixels: u64 = DEFAULT_MAX_PIXELS,
+    max_chunks: u64 = DEFAULT_MAX_CHUNKS,
+}
+
+pub fn Caps.default() -> Caps { Caps {} }
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Malformed,
+    Unsupported,
+    PixelLimit { w: u32, h: u32 },
+}
+
+@derive(Eq, Show, Copy)
+pub struct Limits {
+    max_width: u32 = 2000,
+    max_height: u32 = 2000,
+    max_base64_bytes: u64 = 5_242_880,
+    auto_resize: bool = true,
+    background: u32 = 0x00ff_ffff,
+    max_pixels: u64 = DEFAULT_MAX_PIXELS,
+    max_chunks: u64 = DEFAULT_MAX_CHUNKS,
+}
+
+pub fn Limits.default() -> Limits { Limits {} }
+
+pub struct Image {
+    w: u32,
+    h: u32,
+    pixels: Vec<u8>,
+}
+
+pub enum NormalizeResult {
+    Unchanged,
+    Content { bytes: Vec<u8>, mime: str },
+    SizeError { w: u32, h: u32, input_base64_bytes: u64 },
+    DecodeError,
+    Unsupported,
+}

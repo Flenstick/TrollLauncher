@@ -1,0 +1,431 @@
+/// Цикл окна: читает движок из stdin, отвечает командами в stdout, готовит картинки и крутит скины.
+namespace trolllauncher_blood.view
+
+const LATER: u64 = 9_000_000_000_000
+
+/// Картинка, которая нужна окну: ключ, откуда взять, размер и что с ней сделать.
+priv struct Want { key: str, src: str, w: u64, h: u64, fit: bool, how: trolllauncher_blood.host.How, sig: str }
+
+/// Аватарка одного размера; `look` — подложка и скругление, от которых она зависит.
+priv fn one(look: str, key: str, src: str, id: str, size: u64, corner: f32) -> Want {
+    Want { key: key.clone(), src: src.clone(), w: size * 2, h: size * 2, fit: false, how: .One { id: id.clone(), size, corner }, sig: "$src $look" }
+}
+
+/// Всё, что видно сейчас (и сборки с лицом, которые видны почти всегда).
+priv fn wants(s: State) -> Vec<Want> {
+    let out: Vec<Want> = []
+    let skin = "${s.t.raised} ${s.round}"
+    for i in s.list { out.push(Want { key: "inst/${i.id}", src: i.icon.clone(), w: 192, h: 192, fit: false, how: .Avatars { id: i.id.clone() }, sig: "${i.icon} $skin" }) }
+    if s.page == 5 {
+        for m in s.mods { out.push(if m.icon != "" { one(skin, "m34/${m.icon}", m.icon, m.name, 34, 8.0) } else { one(skin, "p34/${m.name}", "", m.name, 34, 8.0) }) }
+        for f in s.shots { out.push(Want { key: "shot/$f", src: f.clone(), w: 560, h: 315, fit: false, how: .Shot, sig: "${s.round}" }) }
+    }
+    if s.page == 2 { for h in s.hits { if h.icon != "" { out.push(one(skin, "m80/${h.icon}", h.icon, h.id, 80, 14.0)) } } }
+    for k in s.skins {
+        out.push(Want { key: "f/${k.id}", src: "file:${k.file}", w: 0, h: 0, fit: false, how: .Face, sig: k.file.clone() })
+        if s.page == 3 { out.push(Want { key: k.id.clone(), src: "file:${k.file}", w: 0, h: 0, fit: false, how: .Skin { slim: k.slim }, sig: "${k.file} ${k.slim}" }) }
+    }
+    if s.cat && s.cat_file != "" { out.push(Want { key: "cat", src: "file:${s.cat_file}", w: 0, h: 0, fit: false, how: .Plain, sig: s.cat_file.clone() }) }
+    for i in 0..s.icon_pack.len() { if s.icon_pack[i] != "" { out.push(Want { key: "pk/$i", src: s.icon_pack[i].clone(), w: 64, h: 64, fit: true, how: .Plain, sig: "${s.icon_pack[i]} ${if s.icon_tint { "${s.t.text}" } else { "" }}" }) } }
+    // картинки окошек
+    let rows: Vec<(str, str, u64, bool)> = []
+    for v in [s.dlg.clone(), s.dl.clone(), s.ed.clone()] { for k in ["top", "c", "foot"] { pics_in(part(v, k), mut rows) } }
+    if s.page == 4 { pics_in(s.set, mut rows) }
+    for r in rows {
+        if r.1.starts_with("face:") { continue }
+        if r.3 { out.push(Want { key: r.0.clone(), src: r.1.clone(), w: 1120, h: 3000, fit: true, how: .Plain, sig: r.1.clone() }); continue }
+        let pix = r.1.starts_with("pix:")
+        let seed = if pix { r.1[4..r.1.len()].clone() } else { r.1.clone() }
+        out.push(one(skin, r.0, if pix { "" } else { seed }, seed, std.num.max(r.2, 8u64), r.2.to_f32() * 0.19))
+    }
+    out
+}
+
+pub fn covered(s: State) -> bool { s.drop.id != "" || ju(s.mnu, "n") > 0 || jb(s.dl, "on") || js(s.dlg, "k") != "" || s.ed_on }
+
+/// Строка, из которой открыли список.
+priv fn drop_row(s: State, w: str, id: str) -> std.json.Value {
+    let from: Vec<std.json.Value> = match w {
+        "dlg" => [part(s.dlg, "top"), part(s.dlg, "c"), part(s.dlg, "foot")]
+        "ed" => [part(s.ed, "top"), part(s.ed, "c")]
+        "dl" => [part(s.dl, "c")]
+        "cf" => [s.cf.clone()]
+        _ => [s.set.clone()]
+    }
+    for v in from { let r = row_by(v, id); if !(r is .Null) { return r } }
+    .Null
+}
+priv fn event(s: State, w: str, id: str, v: str) -> str { cmd_with("ev", [("w", w.clone()), ("k", js(s.dlg, "k")), ("id", id.clone())], [("v", v.clone())]) }
+priv fn plain_num(x: f32) -> str { let k = std.f32.round(std.f32.abs(x) * 100.0).to_u64(); "${if x < 0.0 { "-" } else { "" }}${k / 100}.${trolllauncher_blood.core.two(k % 100)}" }
+
+priv fn shut(mut s: State, w: str) {
+    match w {
+        "drop" => s.drop = Drop {}
+        "menu" => { s.mnu_was = std.mem.replace(mut s.mnu, .Null); s.out.push(cmd("close", [("w", "menu")])) }
+        "dl" => s.out.push(cmd_with("dl", [], [("on", "false")]))
+        _ => s.out.push(cmd("close", [("w", w.clone())]))
+    }
+}
+
+/// Плавное вращение большого скина: рука тянет, после неё фигура докручивается и переходит на спокойный ход.
+priv fn whirl(mut s: State, dt: f32) {
+    if s.held {
+        let was = s.yaw
+        s.yaw += (s.yaw_to - s.yaw) * (1.0 - std.f32.exp(-dt / 0.055))
+        let now = std.num.clamp<f32>((s.yaw - was) / std.f32.max(dt, 0.001), -5.0, 5.0)
+        s.spin += (now - s.spin) * (1.0 - std.f32.exp(-dt / 0.08))
+    } else {
+        s.spin += (0.22 - s.spin) * (1.0 - std.f32.exp(-dt / 0.7))
+        s.yaw += s.spin * dt
+        s.yaw_to = s.yaw
+    }
+    if s.walk { s.step += 4.5 * dt } else if s.step != 0.0 {
+        // шаг заканчивается, а не обрывается
+        let left = s.step % 3.14159265
+        s.step = if left < 4.5 * dt || left > 3.14159265 - 4.5 * dt { 0.0 } else { s.step + 4.5 * dt }
+    }
+    for i in 0..s.turns.len() {
+        let to: f32 = if s.over == i { 1.0 } else { 0.0 }
+        s.turns[i] += std.num.clamp<f32>(to - s.turns[i], -dt / 0.75, dt / 0.75)
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+    let assets = trolllauncher_blood.host.assets()
+    let m = std.sync.Mutex.new(trolllauncher_blood.host.Shared {})
+    let code = scope {
+        let works = fork { trolllauncher_blood.host.work_loop(m) }
+        let all = trolllauncher_blood.themes.all()
+        let st = State { t: all[0].p, t_old: all[0].p, themes: move all, typed: std.Map.new<str, str>(), imgs: std.Map.new<str, ui.ImageId>(), dims: std.Map.new<str, (f32, f32)>(), now: (std.time.wall_ns() / 1_000_000_000).to_u64() }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let rc: u8 = 0
+        let started = false
+        let last: u64 = 0
+        let buf = std.bytes.Bytes.new()
+        let seen: u64 = 0
+        let jobs: u64 = 0
+        let asked: std.Map<str, Want> = std.Map.new<str, Want>()
+        // Развёртки скинов и котик держатся здесь: их приходится поворачивать и перекрашивать.
+        let skins: std.Map<str, trolllauncher_blood.art.Pic> = std.Map.new<str, trolllauncher_blood.art.Pic>()
+        let cat: Option<trolllauncher_blood.art.Pic> = .None
+        let (painted, turned, tinted, faced, packed, drawn) = ("", "", "", "", "", "")
+        let turned_to: Vec<f32> = []
+        let (scale, scroll) = (0.0f32, 0.0f32)
+        while r.next(mut st,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, "TrollLauncher", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: 800.0 }, min: .Some(ui.app.Size { w: 980.0, h: 640.0 }) }, motion: if s.motion && !s.calm { .Full } else { .Instant } })
+                if !s.gone { sh.fd(0i32, Msg.Feed) }
+                sh.every("tick", std.time.millis(if s.toast_ticks > 0 || s.want_at < LATER { 250 } else { 1000 }), Msg.Tick)
+                let turning = s.held || s.over < 9999
+                for x in s.turns { if x > 0.0 { turning = true } }
+                if s.page == 3 && !s.ed_on && (s.motion || turning) && !s.calm { sh.every("spin", std.time.millis(16), Msg.Frame) }
+                if jobs > 0 { sh.every("pics", std.time.millis(30), Msg.Nothing) }
+                // дуга «запуск…» крутится только до появления игры
+                let wait = false
+                for x in s.runs { if !x.up { wait = true } }
+                if wait && s.motion { sh.every("wait", std.time.millis(33), Msg.Nothing) }
+            },
+            { _, s, mut v => if s.theme == "" { box(mut v, "bg", 0.0, 0.0, v.width(), v.height(), ui.Style { bg: col(s.t.bg) }) } else { draw(s, mut v) } },
+            { mut s, move msg, mut cmds => match move msg {
+                .Nothing => {}
+                .Feed => {
+                    let n = std.sys.Stdio.read_in_max(mut buf, 262144) ?? 0
+                    // движка больше нет — окну делать нечего
+                    if n == 0 { s.gone = true; cmds.quit() }
+                    let from: u64 = 0
+                    while seen < buf.len() {
+                        if buf.byte(seen) == 10u8 {
+                            take(mut s, buf.to_str_range(from, seen) ?? "")
+                            from = seen + 1
+                        }
+                        seen += 1
+                    }
+                    if from > 0 { buf.consume(from); seen -= from }
+                }
+                .Tick => {
+                    s.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+                    s.ticks += 1
+                    if s.toast_ticks > 0 { s.toast_ticks -= 1 }
+                }
+                .Frame => {
+                    let now = std.time.wall_ns().to_u64()
+                    let dt = if last == 0 || now < last { 0.016 } else { std.f32.min((now - last).to_f32() / 1_000_000_000.0, 0.05) }
+                    last = now
+                    whirl(mut s, dt)
+                }
+                .Turn { dx, end } => { if !s.held { s.held = true; s.yaw_to = s.yaw }; s.yaw_to += dx * 0.009; if end { s.held = false } }
+                .Walk => { s.walk = !s.walk }
+                .SkinOver(i) => s.over = i
+                .SkinTab(k) => s.skin_tab = k
+                .Do { line } => s.out.push(move line)
+                .Pop { line, x, y } => s.out.push(trolllauncher_blood.core.with_point(line, x, y))
+                .Ev { w, id, v } => s.out.push(event(s, w, id, v))
+                .Type { w, id, rev, text } => {
+                    s.out.push(event(s, w, id, quoted(text)))
+                    s.last_w = w.clone()
+                    s.last_id = id.clone()
+                    s.last_text = text.clone()
+                    s.typed.insert("$id#$rev", move text)
+                }
+                .Slide { w, id, v, end } => {
+                    let n = plain_num(v)
+                    if end { s.out.push(event(s, w, id, "[$n]")); s.slide_end = true }
+                    else if s.slide_id != id || s.slide_v != v { s.out.push(event(s, w, id, n)); s.slide_end = false }
+                    s.slide_id = move id
+                    s.slide_v = v
+                }
+                .Drop { w, id, x, y, wd } => {
+                    let names: Vec<str> = []
+                    let sel: u64 = 0
+                    if w == "page" {
+                        match id {
+                            "sort" => { for n in SORTS { names.push(n.clone()) }; sel = s.lib_sort }
+                            "order" => { for n in ORDER_NAMES { names.push(n.clone()) }; sel = s.b_sort }
+                            _ => { for i in s.list { names.push("${i.name} · ${trolllauncher_blood.core.loader_name(i.loader)} ${i.game}") }; sel = at_id(s, s.target) }
+                        }
+                    } else { let r = drop_row(s, w, id); names = strs(r, "n"); sel = ju(r, "v") }
+                    s.drop = Drop { w: move w, id: move id, x, y, wd, names: move names, sel }
+                }
+                .Pick(i) => {
+                    let d = std.mem.replace(mut s.drop, Drop {})
+                    if d.w != "page" { s.out.push(event(s, d.w, d.id, "$i")) }
+                    else { match d.id {
+                        "sort" => { s.lib_sort = i; s.sub_n += 1 }
+                        "order" => s.out.push(cmd_with("find", [], [("sort", "$i")]))
+                        _ => if i < s.list.len() { s.out.push(cmd("find", [("target", s.list[i].id.clone())])) }
+                    } }
+                }
+                .Shut { w } => shut(mut s, w)
+                .Esc => {
+                    if s.drop.id != "" { shut(mut s, "drop") }
+                    else if ju(s.mnu, "n") > 0 { shut(mut s, "menu") }
+                    else if js(s.dlg, "k") != "" { shut(mut s, "dlg") }
+                    else if jb(s.dl, "on") { shut(mut s, "dl") }
+                    else if s.ed_on && !jb(part(s.ed, "s"), "dirty") { shut(mut s, "ed") }
+                }
+                .Enter => if s.last_id != "" { s.out.push(event(s, s.last_w, s.last_id, "[${quoted(s.last_text)}]")) }
+                .Undo => s.out.push(cmd("edit", [("m", "undo")]))
+                .Redo => s.out.push(cmd("edit", [("m", "redo")]))
+                .Ed { d3, what, x, y, w, h } => paint_at(mut s, d3, what, x, y, w, h)
+                .Go(p) => if p == 6 {
+                    // «Добавить» на странице сборки: обзор сразу для неё
+                    s.out.push(cmd("find", [("target", s.cur.clone())]))
+                    go(mut s, 2, "", true)
+                } else { go(mut s, p, "", true) }
+                .Open { id } => { let i = at_id(s, id); if i < s.list.len() && s.list[i].horizon { s.out.push(cmd("hz", [("id", move id)])) } else { go(mut s, 5, id, true) } }
+                .Section(i) => { if s.section != i { s.sub_n += 1 }; s.section = i; go(mut s, 4, "", true) }
+                .Back => { try { let p = s.back.pop()?; s.fwd.push((s.page, s.cur.clone())); show(mut s, p.0, p.1, true) } catch { _ => {} } }
+                .Fwd => { try { let p = s.fwd.pop()?; s.back.push((s.page, s.cur.clone())); show(mut s, p.0, p.1, true) } catch { _ => {} } }
+                .Copy => { s.copy = std.text.join(s.log, "\n"); s.toast = "Журнал скопирован"; s.toast_bad = false; s.toast_ticks = 15; s.toast_n += 1 }
+                .Win(k) => if k == 1 { cmds.quit() } else { s.win = k + 1 }
+                .Tab(k) => { s.tab = k; s.sub_n += 1; s.out.push(cmd_with("tab", [], [("t", "$k")])) }
+                .Kind(k) => s.kind = k
+                .ModFind { text } => s.mod_find = move text
+                .LibFind { text } => s.lib_find = move text
+                .LibTab(k) => { s.lib_tab = k; s.sub_n += 1 }
+                .BFind { text } => { s.b_find = move text; s.out.push(cmd("find", [("q", s.b_find.clone())])) }
+                .AllThemes => s.all_themes = !s.all_themes
+                .Select { id } => {
+                    // второй щелчок подряд запускает, как в Prism
+                    let ms = (std.time.wall_ns() / 1_000_000).to_u64()
+                    if s.sel == id && ms < s.sel_at + 400 { if live(s, id) == 0 { s.out.push(cmd("play", [("id", id.clone())])) }; s.sel_at = 0 } else { s.sel_at = ms }
+                    if s.sel != id { s.out.push(cmd("sel", [("id", id.clone())])) }
+                    s.sel = move id
+                }
+                .Lift { id, y, end } => {
+                    if end && s.lift != "" && id != "" && s.side.len() > 1 {
+                        let wide = s.nav == 1
+                        let row = std.f32.max(36.0 * s.dense, 30.0) + 2.0
+                        let k = if wide { slot_of(s, 76.0 + 4.0 * row + 11.0 * s.line + 4.0, row) } else { slot_of(s, 262.0, 46.0) }
+                        let after = k > 0
+                        let near = s.list[s.side[if after { k - 1 } else { 0 }]].id.clone()
+                        if near != id { s.out.push(cmd_with("order", [("a", id.clone()), ("b", near)], [("after", if after { "true" } else { "false" })])) }
+                    }
+                    s.lift = if end { "" } else { move id }
+                    s.lift_y = y
+                }
+            } },
+        ) {
+            if r.has_open_error(ui.app.MAIN) { rc = 2; break }
+            if st.out.len() > 0 || !started {
+                let all = if started { "" } else { "{\"do\":\"ready\"}\n" }
+                started = true
+                for l in st.out { all.push(l); all.push("\n") }
+                st.out = []
+                try { std.sys.Stdio.write_out_no_sigpipe(all)? } catch { _ => break }
+            }
+            let fresh = false
+            // ── какие картинки нужны и что уже пришло ──
+            if st.want_at <= st.ticks {
+                st.want_at = LATER
+                let list = wants(st)
+                let ask = ""
+                for w in list {
+                    if asked.get_view_str(w.key) is .Some(old) { if old.sig == w.sig { continue } }
+                    if w.src == "" { queue(m, st, w, "") }
+                    else if w.src.starts_with("file:") { let f = w.src[5..w.src.len()].clone(); queue(m, st, w, f) }
+                    else { ask.push(cmd_with("pic", [("n", w.key.clone()), ("src", w.src.clone())], [("w", "${w.w}"), ("h", "${w.h}"), ("fit", if w.fit { "true" } else { "false" })])); ask.push("\n") }
+                    asked.insert(w.key.clone(), w.clone())
+                }
+                if ask != "" { try { std.sys.Stdio.write_out_no_sigpipe(ask)? } catch { _ => break } }
+                // картинок накопилось много — освободить те, что больше не видны
+                if asked.len() > 400 {
+                    let keep: std.Map<str, bool> = std.Map.new<str, bool>()
+                    for w in list { keep.insert(w.key.clone(), true) }
+                    for k in asked.keys() {
+                        if keep.contains_str(k) { continue }
+                        let _ = asked.remove(k) ?? list[0].clone()
+                        if img(st, k) is .Some(id) { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(id) }; let _ = st.imgs.remove(k) ?? ui.ImageId.none() }
+                    }
+                }
+            }
+            for g in std.mem.replace(mut st.got, []) {
+                if asked.get_view_str(g.0) is .Some(w) { if g.1 != "" || w.how is .One { .. } | .Avatars { .. } { queue(m, st, w.clone(), g.1) } }
+            }
+            // ── шрифт, масштаб, прокрутка, значки ──
+            let face_sig = "${st.font} ${std.text.join(st.font_files, "|")}"
+            if faced != face_sig && st.theme != "" {
+                faced = move face_sig
+                let names = [REGULAR, MEDIUM, SEMI, BOLD]
+                let files: Vec<str> = []
+                for f in FACES { if f.id == st.font { st.line = f.line; for x in f.files { files.push("$assets/$x") } } }
+                if files.len() == 0 {
+                    for x in st.font_files {
+                        let end = x.len()
+                        while end > 0 && x.byte(end - 1) != 35u8 { end -= 1 }
+                        files.push(if end > 0 { x[0..end - 1].clone() } else { x.clone() })
+                    }
+                    let first = if files.len() > 0 { files[0].clone() } else { "" }
+                    let raw = std.sys.Fs.read(first) ?? []
+                    st.line = if raw.len() > 0 { trolllauncher_blood.art.line_height(raw, 0) } else { 1.2102 }
+                }
+                for i in 0..4u64 {
+                    // нет такого шрифта в системе — остаётся Inter
+                    let path = if i < files.len() { files[i].clone() } else { "" }
+                    if path == "" || !(std.sys.Fs.exists(path) ?? false) { path = "$assets/${FACES[0].files[i]}" }
+                    r.font(names[i], path, 0u8)
+                }
+                r.font(MONO, "$assets/Hack-Regular.ttf", 0u8)
+                fresh = true
+            }
+            if scale != st.scale && st.scale > 0.0 { scale = st.scale; let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.set_ui_scale((scale * 1000.0).to_u64()) }; fresh = true }
+            if scroll != st.scroll && st.scroll > 0.0 { scroll = st.scroll; let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.set_title("\u{1}w${(scroll * 100.0).to_u64()}") } }
+            if packed != "${st.icons}" {
+                packed = "${st.icons}"
+                st.glyphs = []
+                if st.icons == 5 {
+                    for name in EMOJI {
+                        let id = ui.ImageId.none()
+                        if trolllauncher_blood.art.load("$assets/emoji/$name.png") is .Some(p) { put(mut r, mut st, "em/$name", p); id = img(st, "em/$name") ?? id }
+                        st.glyphs.push(id)
+                    }
+                }
+                if st.icons == 6 { for i in 0..PACK.len() { st.glyphs.push(img(st, "pk/$i") ?? ui.ImageId.none()) } }
+                fresh = true
+            }
+            // ── готовые картинки — в видеопамять, по несколько за кадр ──
+            let ready: Vec<(str, trolllauncher_blood.art.Pic)> = []
+            jobs = m.with { mut h =>
+                while h.pics.len() > 0 && ready.len() < 24 { try { ready.push(h.pics.remove(0)?) } catch { std.NotFound { .. } => break } }
+                h.jobs.len() + h.pics.len() + if h.busy { 1 } else { 0 }
+            }
+            for (key, p) in move ready {
+                fresh = true
+                if key == "cat" { cat = .Some(move p); painted = ""; continue }
+                if key.starts_with("skin/") { skins.insert(move key, move p); turned = ""; continue }
+                if key.starts_with("pk/") {
+                    if st.icon_tint { trolllauncher_blood.art.paint_over(mut p, st.t.text) }
+                    packed = ""
+                }
+                if key.starts_with("md/") { st.dims.insert(key.clone(), (p.w.to_f32(), p.h.to_f32())) }
+                put(mut r, mut st, key, p)
+            }
+            let look = "${st.t.content} ${st.cat_op}"
+            if painted != look && cat is .Some(p) {
+                let c = trolllauncher_blood.art.Pic { w: p.w, h: p.h, px: p.px.clone() }
+                trolllauncher_blood.art.fade(mut c, st.t.content, st.cat_op)
+                st.cat_w = p.w.to_f32()
+                st.cat_h = p.h.to_f32()
+                put(mut r, mut st, "cat", c)
+                painted = move look
+                fresh = true
+            }
+            if tinted != "${st.t.accent} ${st.t.panel}" {
+                let (a, p) = (st.t.accent, st.t.panel)
+                put(mut r, mut st, "logo24", trolllauncher_blood.art.logo(24, 30, lighten(a, 0.18), a, darken(a, 0.25)))
+                put(mut r, mut st, "catbtn", trolllauncher_blood.art.cat_button(false))
+                put(mut r, mut st, "catoff", trolllauncher_blood.art.cat_button(true))
+                put(mut r, mut st, "deco", trolllauncher_blood.art.deco([mix(p, a, 0.10), mix(p, a, 0.16), mix(p, a, 0.08)]))
+                tinted = "${st.t.accent} ${st.t.panel}"
+                fresh = true
+            }
+            // ── скины ──
+            if st.page == 3 && st.skin < st.skins.len() {
+                let id = st.skins[st.skin].id.clone()
+                let slim = st.skins[st.skin].slim
+                let sig = "$id $slim ${st.yaw} ${st.step}"
+                if sig != turned && skins.get_view_str("skin/$id") is .Some(tex) {
+                    put(mut r, mut st, "big", trolllauncher_blood.art.figure(tex, slim, 372, 516, st.yaw, -0.06, st.step))
+                    // пока крутится, картинку покажет следующий же кадр — второй раз рисовать незачем
+                    if turned == "" || !st.motion || st.calm { fresh = true }
+                    turned = move sig
+                }
+                while turned_to.len() < st.turns.len() { turned_to.push(0.0) }
+                for i in 0..st.turns.len() {
+                    if st.turns[i] == turned_to[i] { continue }
+                    if skins.get_view_str("skin/${st.skins[i].id}") is .Some(tex) {
+                        let x = st.turns[i]
+                        // мягкий разгон и торможение
+                        let e = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+                        put(mut r, mut st, "s/${st.skins[i].id}", trolllauncher_blood.art.figure(tex, st.skins[i].slim, 268, 332, trolllauncher_blood.art.TILE_YAW + (trolllauncher_blood.art.TILE_OVER - trolllauncher_blood.art.TILE_YAW) * e, -0.1, 0.0))
+                        turned_to[i] = x
+                    }
+                }
+            }
+            // ── редактор скина ──
+            if st.ed_file != "" {
+                if trolllauncher_blood.art.load(st.ed_file) is .Some(p) { st.ed_px = p.px.clone(); st.ed_n += 1 }
+                st.ed_file = ""
+            }
+            if st.ed_on && st.ed_px.len() == 64 * 64 * 4 {
+                let info = r.window(ui.app.MAIN) ?? ui.WindowInfo { w: 1280.0, h: 800.0 }
+                let b = ed_box(info.w, info.h)
+                let sig = "${st.ed_n} ${st.ed_yaw} ${st.ed_pitch} ${st.ed_zoom} ${b.view} ${b.body}"
+                if sig != drawn {
+                    let tex = trolllauncher_blood.art.Pic { w: 64, h: 64, px: st.ed_px.clone() }
+                    let k = trolllauncher_blood.art.K.to_f32()
+                    let unit = std.f32.min((b.body - 40.0) / 36.0, (b.view - 40.0) / 20.0) * st.ed_zoom * k
+                    put(mut r, mut st, "ed3", trolllauncher_blood.art.pose(tex, st.ed_slim, (b.view * k).to_u64(), (b.body * k).to_u64(), unit, st.ed_yaw, st.ed_pitch, 0.0, 0.0, st.ed_over))
+                    put(mut r, mut st, "ed2", trolllauncher_blood.art.sheet2d(tex, st.ed_slim, st.ed_layer, CELL))
+                    drawn = move sig
+                    fresh = true
+                }
+            }
+            if st.win > 0 {
+                let what = match st.win { 1 => "\u{1}m", 3 => "\u{1}x", _ => "\u{1}i" }
+                let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.set_title(what) }
+                st.win = 0
+            }
+            if st.copy != "" { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(st.copy) }; st.copy = "" }
+            if fresh { r.invalidate(ui.app.MAIN) }
+        }
+        if !st.gone && rc == 0 { std.sys.Stdio.write_out_no_sigpipe("{\"do\":\"quit\"}\n") ?? () }
+        m.with { mut h => h.stop = true }
+        works.join_ok()
+        rc
+    }
+    let _ = std.sync.Mutex.into_inner(move m)
+    code
+}
+
+priv fn queue(m: std.sync.Mutex<trolllauncher_blood.host.Shared>, s: State, w: Want, file: str) {
+    m.with { mut h => h.jobs.push(trolllauncher_blood.host.Job { key: w.key.clone(), file: file.clone(), how: w.how.clone(), raised: s.t.raised, round: s.round }) }
+}
+
+priv fn put(mut r: ui.app.Runner<ui.app.Main, Msg>, mut st: State, key: str, p: trolllauncher_blood.art.Pic) needs { ui.WindowHost } {
+    let old = img(st, key) ?? ui.ImageId.none()
+    let made: Option<ui.ImageId> = .None
+    let _ = r.with_window(ui.app.MAIN) { mut w => made = .Some(w.replace_image(old, p.px.view_of(), p.w, p.h)) }
+    if made is .Some(id) { st.imgs.insert(key.clone(), id) }
+}

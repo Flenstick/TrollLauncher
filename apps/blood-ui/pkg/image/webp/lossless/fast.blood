@@ -1,0 +1,560 @@
+/// `WebpAlphaState` and specialized alpha, single-channel, and direct RGB(A) decode loops.
+namespace image
+
+@derive(Copy)
+priv struct WebpAlphaState {
+    byte: u64,
+    acc: u64,
+    fill: u32,
+    index: u64,
+}
+
+/// Tight literal loop for a constant alpha tree using the triple table.
+/// Returns at a non-literal code or end of input for the caller to resolve.
+@inline @overflow(wrap)
+priv fn webp_fast_alpha_triple(
+    alpha_value: u32,
+    combo: view WebpCombo,
+    mut pixels: [u32],
+    data: [u8],
+    init: WebpAlphaState,
+) -> WebpAlphaState {
+    if data.len < 8 || init.fill > 63 { return init }
+    let safe = data.len - 8
+    let byte = init.byte
+    let acc = init.acc
+    let fill = init.fill
+    let index = init.index
+    while index < pixels.len {
+        if fill < 16 {
+            if byte > safe { break }
+            acc |= std.bytes.load_u64_le(data, byte) << (fill & 63)
+            byte += (63 - fill).to_u64() >> 3
+            fill |= 56
+        }
+        let triple = combo.triple[acc & 1023u64]
+        let tt = triple & 15
+        if tt == 0 { break }
+        acc >>= tt
+        fill -= tt
+        pixels[index] = alpha_value | (triple >> 4)
+        index += 1
+    }
+    acc &= (1u64 << (fill & 63)) - 1
+    WebpAlphaState { byte, acc, fill, index }
+}
+
+/// Tight literal loop for a constant alpha tree using the green+red table.
+/// Returns at a non-literal code or end of input for the caller to resolve.
+@overflow(wrap)
+priv fn webp_fast_alpha_pair(
+    combo: view WebpCombo,
+    red_root: [u32],
+    blue_root: [u32],
+    sub_pool: [u32],
+    mut pixels: [u32],
+    data: [u8],
+    init: WebpAlphaState,
+) -> WebpAlphaState {
+    if data.len < 8 || init.fill > 63 || red_root.len < 256 || blue_root.len < 256 { return init }
+    let safe = data.len - 8
+    let byte = init.byte
+    let acc = init.acc
+    let fill = init.fill
+    let index = init.index
+    while index < pixels.len {
+        if fill < 40 {
+            if byte > safe { break }
+            acc |= std.bytes.load_u64_le(data, byte) << (fill & 63)
+            byte += (63 - fill).to_u64() >> 3
+            fill |= 56
+        }
+        let pair = combo.pair[acc & 1023u64]
+        let t = pair & 15
+        if pair & 0x10 != 0 {
+            let rest = acc >> t.to_u64()
+            let r = webp_lookup_flat(red_root, sub_pool, rest)
+            let rest2 = rest >> r.to_u64()
+            let b = webp_lookup_flat(blue_root, sub_pool, rest2)
+            acc = rest2 >> b.to_u64()
+            fill -= (t + r + b) & 63
+            pixels[index] = (pair & 0xff00_ff00) | ((r >> 8) << 16) | (b >> 8)
+            index += 1
+            continue
+        }
+        if t == 0 { break }
+        let rest = acc >> t.to_u64()
+        let b = webp_lookup_flat(blue_root, sub_pool, rest)
+        acc = rest >> b.to_u64()
+        fill -= (t + b) & 63
+        pixels[index] = (pair & 0xffff_ff00) | (b >> 8)
+        index += 1
+    }
+    acc &= (1u64 << (fill & 63)) - 1
+    WebpAlphaState { byte, acc, fill, index }
+}
+
+/// Constant-alpha literal loop using a 12-bit G+R `wide_pair` (4096 entries) and
+/// 10-bit B in `combo.triple` (1024 entries), with conditional `if fill < 42` 64-bit refill.
+@overflow(wrap)
+priv fn webp_fast_alpha_pair12(
+    wide_pair: [u32],
+    combo: view WebpCombo,
+    red_root: [u32],
+    sub_pool: [u32],
+    mut pixels: [u32],
+    data: [u8],
+    init: WebpAlphaState,
+) -> WebpAlphaState {
+    if data.len() < 8 || init.fill > 63 || wide_pair.len() < 4096 || red_root.len() < 256 { return init }
+    let safe = data.len() - 8
+    let byte = init.byte
+    let acc = init.acc
+    let fill = init.fill
+    let index = init.index
+    let n = pixels.len()
+    while index < n {
+        if fill < 42 {
+            if byte > safe { break }
+            acc |= std.bytes.load_u64_le(data, byte) << (fill & 63)
+            byte += (63 - fill).to_u64() >> 3
+            fill |= 56
+        }
+        let pair = wide_pair[acc & 4095u64]
+        let t = pair & 15
+        if pair & 0x10 != 0 {
+            let rest = acc >> t.to_u64()
+            let r = webp_lookup_flat(red_root, sub_pool, rest)
+            let rest2 = rest >> r.to_u64()
+            let be = combo.triple[rest2 & 1023u64]
+            let b = if (be & 0x80) == 0 { be } else {
+                let mask = (1u64 << (be & 0x7f)) - 1
+                sub_pool[(be >> 8).to_u64() + ((rest2 >> 8) & mask)]
+            }
+            acc = rest2 >> b.to_u64()
+            fill -= (t + r + b) & 63
+            pixels[index] = (pair & 0xff00_ff00) | ((r >> 8) << 16) | (b >> 8)
+            index += 1
+            continue
+        }
+        if t == 0 { break }
+        let rest = acc >> t.to_u64()
+        let be = combo.triple[rest & 1023u64]
+        let b = if (be & 0x80) == 0 { be } else {
+            let mask = (1u64 << (be & 0x7f)) - 1
+            sub_pool[(be >> 8).to_u64() + ((rest >> 8) & mask)]
+        }
+        acc = rest >> b.to_u64()
+        fill -= (t + b) & 63
+        pixels[index] = (pair & 0xffff_ff00) | (b >> 8)
+        index += 1
+    }
+    acc &= (1u64 << (fill & 63)) - 1
+    WebpAlphaState { byte, acc, fill, index }
+}
+
+/// Shared varying-alpha literal loop parameterized over `(gr_tbl, ba_tbl)` width (`mask = 2047`
+/// for 11-bit wide tables or `1023` for 10-bit `WebpCombo`), `refill_min`, and second-pixel `fill >= 22` guard.
+@inline(always)
+@overflow(wrap)
+priv fn webp_fast_alpha_var_core(
+    gr_tbl: [u32],
+    ba_tbl: [u32],
+    mask: u64,
+    refill_min: u32,
+    check_second_fill: bool,
+    red_root: [u32],
+    blue_root: [u32],
+    alpha_root: [u32],
+    sub_pool: [u32],
+    mut pixels: [u32],
+    data: [u8],
+    init: WebpAlphaState,
+) -> WebpAlphaState {
+    let tbl_len = mask + 1u64
+    if data.len() < 8 || init.fill > 63 || gr_tbl.len() < tbl_len || ba_tbl.len() < tbl_len || red_root.len() < 256 || blue_root.len() < 256 || alpha_root.len() < 256 { return init }
+    let safe = data.len() - 8
+    let byte = init.byte; let acc = init.acc; let fill = init.fill; let index = init.index
+    let n = pixels.len()
+    while index < n {
+        if fill < refill_min {
+            if byte > safe { break }
+            acc |= std.bytes.load_u64_le(data, byte) << (fill & 63)
+            byte += (63 - fill).to_u64() >> 3; fill |= 56
+        }
+        let pair = gr_tbl[acc & mask]
+        let r0 = acc >> pair.to_u64()
+        if (pair & 0x7f) - 1 < 63 {
+            let ba = ba_tbl[r0 & mask]
+            if (ba & 0x7f) - 1 < 63 {
+                acc = r0 >> ba.to_u64()
+                fill -= (pair & 15) + (ba & 15)
+                pixels[index] = (pair & 0x00ff_ff00) | (ba & 0xff00_0000) | ((ba >> 8) & 255)
+                index += 1
+                if index < n && (!check_second_fill || fill >= 22) {
+                    let p2 = gr_tbl[acc & mask]
+                    let s0 = acc >> p2.to_u64()
+                    if (p2 & 0x7f) - 1 < 63 {
+                        let ba2 = ba_tbl[s0 & mask]
+                        if (ba2 & 0x7f) - 1 < 63 {
+                            acc = s0 >> ba2.to_u64()
+                            fill -= (p2 & 15) + (ba2 & 15)
+                            pixels[index] = (p2 & 0x00ff_ff00) | (ba2 & 0xff00_0000) | ((ba2 >> 8) & 255)
+                            index += 1
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        if pair == 0 { break }
+        let gr_bits = pair & 0x00ff_ff00
+        let gr_len = pair & 15
+        if (pair & 0x40) != 0 {
+            let r = webp_lookup_flat(red_root, sub_pool, r0)
+            gr_bits = (pair & 0x0000_ff00) | ((r >> 8) << 16)
+            gr_len += r & 15
+        }
+        let r1 = acc >> gr_len
+        let ba = ba_tbl[r1 & mask]
+        if (ba & 0x7f) - 1 < 63 {
+            acc = r1 >> ba.to_u64(); fill -= gr_len + (ba & 15)
+            pixels[index] = gr_bits | (ba & 0xff00_0000) | ((ba >> 8) & 255)
+            index += 1; continue
+        }
+        let bl: u32 = if ba != 0 { ba & 15 } else { 0 }
+        let bsym: u32 = if ba != 0 { (ba >> 8) & 255 } else { let b = webp_lookup_flat(blue_root, sub_pool, r1); bl = b & 15; b >> 8 }
+        let a = webp_lookup_flat(alpha_root, sub_pool, r1 >> bl)
+        let al = a & 15
+        acc = r1 >> (bl + al); fill -= gr_len + bl + al
+        pixels[index] = gr_bits | bsym | ((a >> 8) << 24)
+        index += 1
+    }
+    acc &= (1u64 << (fill & 63)) - 1
+    WebpAlphaState { byte, acc, fill, index }
+}
+
+/// Varying-alpha literal loop using 11-bit G+R (`wide[0..2048]`) and 11-bit B+A (`wide[2048..4096]`),
+/// with conditional `if fill < 56` 64-bit refill and 2 fast pixels per iteration.
+@overflow(wrap)
+priv fn webp_fast_alpha_var11(
+    wide: [u32],
+    red_root: [u32],
+    blue_root: [u32],
+    alpha_root: [u32],
+    sub_pool: [u32],
+    mut pixels: [u32],
+    data: [u8],
+    init: WebpAlphaState,
+) -> WebpAlphaState {
+    if wide.len() < 4096 { return init }
+    webp_fast_alpha_var_core(wide[0..2048], wide[2048..4096], 2047u64, 56, true, red_root, blue_root, alpha_root, sub_pool, mut pixels, data, init)
+}
+
+/// Decodes a WebP lossless LZ77 length or distance prefix code (`c < 24` or `c < 40`).
+@inline(always) @overflow(wrap)
+priv fn webp_lz_code(c: u32, mut acc: u64, mut fill: u32) -> u32 {
+    if c < 4 { return c + 1 }
+    let ex = (c - 2) >> 1
+    let v = (acc & ((1u64 << ex) - 1)).to_u32()
+    acc >>= ex; fill -= ex
+    ((2 + (c & 1)) << ex) + v + 1
+}
+
+/// Executes one non-literal WebP lossless symbol (LZ77 copy for `code < 280`, or color-cache
+/// lookup for `code >= 280`) shared by the three fast decoder loops.
+/// Returns `0` on success, `1` to break to the slow path (restoring cursor state), or `2` on
+/// malformed input (leaving `acc` restored for LZ errors or masked to `fill` for cache errors).
+@inline(always) @overflow(wrap)
+priv fn webp_nonlit_step(
+    code: u32, n: u32, width: u32, count: u64, safe: u64, d_simp: u32,
+    has_cache: bool, cache_shift: u32, dist_root: [u32], sub_pool: [u32], data: [u8],
+    mut cache: [u32], mut pixels: [u32],
+    mut byte: u64, mut acc: u64, mut fill: u32, mut index: u64, mut last_cached: u64,
+) -> u32 {
+    if code < 280 {
+        let sb = byte; let sa = acc; let sf = fill
+        acc >>= n; fill -= n
+        let length = webp_lz_code(code - 256, mut acc, mut fill).to_u64()
+        if fill < 34 {
+            if byte > safe { byte = sb; acc = sa; fill = sf; return 1u32 }
+            acc |= std.bytes.load_u64_le(data, byte) << (fill & 63)
+            byte += (63 - fill).to_u64() >> 3; fill |= 56
+        }
+        let ds = webp_lookup_flat(dist_root, sub_pool, acc)
+        let dlen = ds & 15
+        if dlen == 0 && d_simp == 0 { byte = sb; acc = sa; fill = sf; return 1u32 }
+        acc >>= dlen; fill -= dlen
+        let dc = ds >> 8
+        if dc >= 40 { byte = sb; acc = sa; fill = sf; return 2u32 }
+        let dist_code = webp_lz_code(dc, mut acc, mut fill)
+        let distance = webp_distance(width, dist_code).to_u64()
+        if distance == 0 || distance > index || length > count - index {
+            byte = sb; acc = sa; fill = sf; return 2u32
+        }
+        webp_copy_match(mut pixels, index, distance, length)
+        if has_cache && length >= distance + 16 {
+            if last_cached < index { webp_fill_cache(pixels, last_cached, index, mut cache, cache_shift) }
+            if distance > 1 { webp_fill_cache(pixels, index + length - distance, index + length, mut cache, cache_shift) }
+            last_cached = index + length
+        }
+        index += length
+        return 0u32
+    }
+    if !has_cache { acc &= (1u64 << (fill & 63)) - 1; return 2u32 }
+    if last_cached < index {
+        webp_fill_cache(pixels, last_cached, index, mut cache, cache_shift)
+        last_cached = index
+    }
+    let key = (code - 280).to_u64()
+    if key >= cache.len() { acc &= (1u64 << (fill & 63)) - 1; return 2u32 }
+    acc >>= n; fill -= n
+    pixels[index] = cache[key]
+    index += 1
+    0u32
+}
+
+/// Unified fast loop for single-channel streams (R, B, A all singleton trees, e.g.
+/// palette images and VP8 alpha planes). Handles literals, LZ77 matches, and color
+/// cache inline with 64-bit branchless refill so matches never bounce back to the
+/// outer dispatcher. Returns `(state, last_cached, err)` where `err == 1` means malformed.
+@overflow(wrap)
+priv fn webp_fast_single_channel(
+    base_px: u32,
+    width: u32,
+    end: u64,
+    green_tbl: [u32],
+    dist_root: [u32],
+    sub_pool: [u32],
+    d_simp: u32,
+    mut cache: [u32],
+    cache_shift: u32,
+    last_cached0: u64,
+    mut pixels: [u32],
+    data: [u8],
+    init: WebpAlphaState,
+) -> (WebpAlphaState, u64, u32) {
+    let count = pixels.len()
+    let gmask: u64 = if green_tbl.len() >= 1024 { 1023u64 } else { 255u64 }
+    if data.len() < 8 || init.fill > 63 || green_tbl.len() <= gmask || dist_root.len() < 256 || init.index >= end || end > count {
+        return (init, last_cached0, 0u32)
+    }
+    let safe = data.len() - 8
+    let byte = init.byte; let acc = init.acc; let fill = init.fill; let index = init.index
+    let last_cached = last_cached0
+    let has_cache = cache.len() != 0
+    while index < end {
+        if fill < 40 {
+            if byte > safe { break }
+            acc |= std.bytes.load_u64_le(data, byte) << (fill & 63)
+            byte += (63 - fill).to_u64() >> 3
+            fill |= 56
+        }
+        let raw_ge = green_tbl[acc & gmask]
+        let ge = if (raw_ge & 0x80) == 0 { raw_ge } else {
+            let mask = (1u64 << (raw_ge & 0x7f)) - 1
+            sub_pool[(raw_ge >> 8).to_u64() + ((acc >> 8) & mask)]
+        }
+        let n = ge & 15
+        if n == 0 { break }
+        let code = ge >> 8
+        if code < 256 {
+            acc >>= n; fill -= n
+            pixels[index] = base_px | (code << 8)
+            index += 1
+            continue
+        }
+        let st = webp_nonlit_step(
+            code, n, width, count, safe, d_simp, has_cache, cache_shift,
+            dist_root, sub_pool, data, mut cache, mut pixels,
+            mut byte, mut acc, mut fill, mut index, mut last_cached,
+        )
+        if st == 1u32 { break }
+        if st != 0u32 { return (WebpAlphaState { byte, acc, fill, index }, last_cached, 1u32) }
+    }
+    acc &= (1u64 << (fill & 63)) - 1
+    (WebpAlphaState { byte, acc, fill, index }, last_cached, 0u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn webp_direct_lookup(fast: [u16], sub_pool: [u32], base: u64, sb: u64, bits: u64) -> u32 {
+    let e = fast[base + (bits & 255u64)].to_u32()
+    if e & 0x10 != 0 {
+        sub_pool[sb + ((e >> 5) - 1).to_u64() + ((bits >> 8) & ((1u64 << ((e & 7) + 1)) - 1))]
+    } else {
+        e
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn webp_fast_direct_lz_core(
+    alpha_value: u32, width: u32, end: u64, fast: [u16], green_root: [u32], dist_root: [u32],
+    sub_pool: [u32], sb0: u64, sb1: u64, sb2: u64, sb3: u64, d_simp: u32,
+    mut cache: [u32], cache_shift: u32, last_cached0: u64,
+    mut pixels: [u32], data: [u8], init: WebpAlphaState, has_alpha: bool,
+) -> (WebpAlphaState, u64, u32) {
+    let count = pixels.len()
+    let min_fast: u64 = if has_alpha { 1024u64 } else { 768u64 }
+    if data.len() < 8 || init.fill > 63 || fast.len() < min_fast || green_root.len() < 256 || dist_root.len() < 256 || init.index >= end || end > count {
+        return (init, last_cached0, 0u32)
+    }
+    let safe = data.len() - 8
+    let byte = init.byte; let acc = init.acc; let fill = init.fill; let index = init.index
+    let last_cached = last_cached0
+    let has_cache = cache.len() != 0
+    while index < end {
+        if byte > safe { break }
+        acc |= std.bytes.load_u64_le(data, byte) << (fill & 63)
+        byte += (63 - fill).to_u64() >> 3; fill |= 56
+        let ge = fast[acc & 255u64].to_u32()
+        let is_nonlit = false; let full_ge: u32 = 0
+        if ge & 0x10 != 0 {
+            if ge == 0x10 {
+                full_ge = webp_lookup_flat(green_root, sub_pool, acc)
+                if (full_ge & 15) == 0 { break }
+                if full_ge >= 0x10000 { is_nonlit = true } else { ge = full_ge }
+            } else {
+                ge = sub_pool[sb0 + ((ge >> 5) - 1).to_u64() + ((acc >> 8) & ((1u64 << ((ge & 7) + 1)) - 1))]
+                if ge >= 0x10000 { full_ge = ge; is_nonlit = true }
+            }
+        }
+        if !is_nonlit {
+            let r0 = acc >> ge.to_u64()
+            let re = webp_direct_lookup(fast, sub_pool, 256u64, sb1, r0)
+            let r1 = r0 >> re.to_u64()
+            let be = webp_direct_lookup(fast, sub_pool, 512u64, sb2, r1)
+            let r2 = r1 >> be.to_u64()
+            if has_alpha {
+                let rem_fill = fill - ((ge + re + be) & 63)
+                if rem_fill < 15 {
+                    if byte > safe { break }
+                    r2 |= std.bytes.load_u64_le(data, byte) << (rem_fill & 63)
+                    byte += (63 - rem_fill).to_u64() >> 3; rem_fill |= 56
+                }
+                let ae = webp_direct_lookup(fast, sub_pool, 768u64, sb3, r2)
+                acc = r2 >> ae.to_u64(); fill = rem_fill - (ae & 15)
+                pixels[index] = ((ae >> 8) << 24) | ((re >> 8) << 16) | (ge & 0xff00) | (be >> 8)
+            } else {
+                acc = r2; fill -= (ge + re + be) & 63
+                pixels[index] = alpha_value | ((re >> 8) << 16) | (ge & 0xff00) | (be >> 8)
+            }
+            index += 1; continue
+        }
+        let n = full_ge & 15; let code = full_ge >> 8
+        let st = webp_nonlit_step(
+            code, n, width, count, safe, d_simp, has_cache, cache_shift,
+            dist_root, sub_pool, data, mut cache, mut pixels,
+            mut byte, mut acc, mut fill, mut index, mut last_cached,
+        )
+        if st == 1u32 { break }
+        if st != 0u32 { return (WebpAlphaState { byte, acc, fill, index }, last_cached, 1u32) }
+    }
+    acc &= (1u64 << (fill & 63)) - 1
+    (WebpAlphaState { byte, acc, fill, index }, last_cached, 0u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn webp_fast_direct_core(
+    alpha_value: u32, fast: [u16], sub_pool: [u32], sb0: u64, sb1: u64, sb2: u64, sb3: u64,
+    mut pixels: [u32], data: [u8], init: WebpAlphaState, has_alpha: bool,
+) -> WebpAlphaState {
+    let min_fast: u64 = if has_alpha { 1024u64 } else { 768u64 }
+    if data.len < 8 || init.fill > 63 || fast.len < min_fast { return init }
+    let safe = data.len - 8
+    let byte = init.byte; let acc = init.acc; let fill = init.fill; let index = init.index
+    let n = pixels.len
+    while index < n {
+        if byte > safe { break }
+        acc |= std.bytes.load_u64_le(data, byte) << (fill & 63)
+        byte += (63 - fill).to_u64() >> 3; fill |= 56
+        let ge = fast[acc & 255u64].to_u32()
+        if ge & 0x10 != 0 {
+            if ge == 0x10 { break }
+            ge = sub_pool[sb0 + ((ge >> 5) - 1).to_u64() + ((acc >> 8) & ((1u64 << ((ge & 7) + 1)) - 1))]
+            if ge >= 0x10000 { break }
+        }
+        let r0 = acc >> ge.to_u64()
+        let re = webp_direct_lookup(fast, sub_pool, 256u64, sb1, r0)
+        let r1 = r0 >> re.to_u64()
+        let be = webp_direct_lookup(fast, sub_pool, 512u64, sb2, r1)
+        let r2 = r1 >> be.to_u64()
+        if has_alpha {
+            let rem_fill = fill - ((ge + re + be) & 63)
+            if rem_fill < 15 {
+                if byte > safe { break }
+                r2 |= std.bytes.load_u64_le(data, byte) << (rem_fill & 63)
+                byte += (63 - rem_fill).to_u64() >> 3; rem_fill |= 56
+            }
+            let ae = webp_direct_lookup(fast, sub_pool, 768u64, sb3, r2)
+            acc = r2 >> ae.to_u64(); fill = rem_fill - (ae & 15)
+            pixels[index] = ((ae >> 8) << 24) | ((re >> 8) << 16) | (ge & 0xff00) | (be >> 8)
+        } else {
+            acc = r2; fill -= (ge + re + be) & 63
+            pixels[index] = alpha_value | ((re >> 8) << 16) | (ge & 0xff00) | (be >> 8)
+        }
+        index += 1
+    }
+    acc &= (1u64 << (fill & 63)) - 1
+    WebpAlphaState { byte, acc, fill, index }
+}
+
+/// Unified compact-u16 direct RGB + LZ77 + color-cache loop for constant alpha.
+@overflow(wrap)
+priv fn webp_fast_direct_rgb_lz(
+    alpha_value: u32, width: u32, end: u64, fast: [u16], green_root: [u32], dist_root: [u32],
+    sub_pool: [u32], sb0: u64, sb1: u64, sb2: u64, d_simp: u32,
+    mut cache: [u32], cache_shift: u32, last_cached0: u64,
+    mut pixels: [u32], data: [u8], init: WebpAlphaState,
+) -> (WebpAlphaState, u64, u32) {
+    webp_fast_direct_lz_core(alpha_value, width, end, fast, green_root, dist_root, sub_pool, sb0, sb1, sb2, 0u64, d_simp, mut cache, cache_shift, last_cached0, mut pixels, data, init, false)
+}
+/// Varying-alpha literal loop using `combo.pair` (G+R) and `combo.triple` (B+A),
+/// with bit-6 (`0x40`) sentinel, conditional `if fill < 55` 64-bit refill, and 2 fast pixels per iteration.
+@overflow(wrap)
+priv fn webp_fast_alpha_var(
+    combo: view WebpCombo,
+    red_root: [u32],
+    blue_root: [u32],
+    alpha_root: [u32],
+    sub_pool: [u32],
+    mut pixels: [u32],
+    data: [u8],
+    init: WebpAlphaState,
+) -> WebpAlphaState {
+    webp_fast_alpha_var_core(combo.pair, combo.triple, 1023u64, 55, false, red_root, blue_root, alpha_root, sub_pool, mut pixels, data, init)
+}
+
+/// Direct compact-u16 8-bit literal loop for constant alpha. Uses one contiguous
+/// 1.5 KB `[G, R, B]` slice per group and unconditional 64-bit branchless refill,
+/// eliminating combo-table cache thrashing and pair-hit branch mispredictions.
+@overflow(wrap)
+priv fn webp_fast_direct_rgb(
+    alpha_value: u32, fast: [u16], sub_pool: [u32], sb0: u64, sb1: u64, sb2: u64,
+    mut pixels: [u32], data: [u8], init: WebpAlphaState,
+) -> WebpAlphaState {
+    webp_fast_direct_core(alpha_value, fast, sub_pool, sb0, sb1, sb2, 0u64, mut pixels, data, init, false)
+}
+
+/// Direct compact-u16 8-bit literal loop for varying alpha (2 KB `[G, R, B, A]`
+/// per group). Refills a second time only when G+R+B exceeded 41 bits.
+@overflow(wrap)
+priv fn webp_fast_direct_rgba(
+    fast: [u16], sub_pool: [u32], sb0: u64, sb1: u64, sb2: u64, sb3: u64,
+    mut pixels: [u32], data: [u8], init: WebpAlphaState,
+) -> WebpAlphaState {
+    webp_fast_direct_core(0u32, fast, sub_pool, sb0, sb1, sb2, sb3, mut pixels, data, init, true)
+}
+
+/// Direct compact-u16 8-bit literal + LZ77 + color-cache loop for varying alpha.
+@overflow(wrap)
+priv fn webp_fast_direct_rgba_lz(
+    width: u32, end: u64, fast: [u16], green_root: [u32], dist_root: [u32], sub_pool: [u32],
+    sb0: u64, sb1: u64, sb2: u64, sb3: u64, d_simp: u32,
+    mut cache: [u32], cache_shift: u32, last_cached0: u64,
+    mut pixels: [u32], data: [u8], init: WebpAlphaState,
+) -> (WebpAlphaState, u64, u32) {
+    webp_fast_direct_lz_core(0u32, width, end, fast, green_root, dist_root, sub_pool, sb0, sb1, sb2, sb3, d_simp, mut cache, cache_shift, last_cached0, mut pixels, data, init, true)
+}

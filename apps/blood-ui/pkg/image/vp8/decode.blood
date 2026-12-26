@@ -1,0 +1,840 @@
+namespace image
+
+@overflow(wrap)
+priv fn vp8_parse_segment_header(mut dec: Vp8Decoder) {
+    dec.segment_header.use_segment = vp8_read_bit(mut dec.fp, 128) != 0
+    if !dec.segment_header.use_segment {
+        dec.segment_header.update_map = false
+        return
+    }
+    dec.segment_header.update_map = vp8_read_bit(mut dec.fp, 128) != 0
+    if vp8_read_bit(mut dec.fp, 128) != 0 {
+        dec.segment_header.relative_delta = vp8_read_bit(mut dec.fp, 128) == 0
+        for i in 0..4u32 { dec.segment_header.quantizer[i] = vp8_read_optional(mut dec.fp, 128, 7) }
+        for i in 0..4u32 { dec.segment_header.filter_strength[i] = vp8_read_optional(mut dec.fp, 128, 6) }
+    }
+    if !dec.segment_header.update_map { return }
+    for i in 0..3u32 {
+        dec.segment_header.prob[i] = if vp8_read_bit(mut dec.fp, 128) != 0 { vp8_read_uint(mut dec.fp, 128, 8) } else { 255 }
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_parse_filter_header(mut dec: Vp8Decoder) {
+    dec.filter_header.simple = vp8_read_bit(mut dec.fp, 128) != 0
+    dec.filter_header.level = vp8_read_uint(mut dec.fp, 128, 6).to_i32()
+    dec.filter_header.sharpness = vp8_read_uint(mut dec.fp, 128, 3)
+    dec.filter_header.use_lf_delta = vp8_read_bit(mut dec.fp, 128) != 0
+    if dec.filter_header.use_lf_delta && vp8_read_bit(mut dec.fp, 128) != 0 {
+        for i in 0..4u32 { dec.filter_header.ref_lf_delta[i] = vp8_read_optional(mut dec.fp, 128, 6) }
+        for i in 0..4u32 { dec.filter_header.mode_lf_delta[i] = vp8_read_optional(mut dec.fp, 128, 6) }
+    }
+    if dec.filter_header.level != 0 { vp8_compute_filter_params(mut dec) }
+}
+
+@overflow(wrap)
+priv fn vp8_parse_partitions(data: [u8], mut dec: Vp8Decoder) fails { Error } {
+    require(data, 10, dec.first_partition_len.to_u64())?
+    let first_at: u64 = 10
+    dec.fp = vp8_partition(data[first_at..first_at + dec.first_partition_len.to_u64()])
+    let _color_space = vp8_read_bit(mut dec.fp, 128)
+    let _clamp = vp8_read_bit(mut dec.fp, 128)
+    vp8_parse_segment_header(mut dec)
+    vp8_parse_filter_header(mut dec)
+    dec.n_op = 1u32 << vp8_read_uint(mut dec.fp, 128, 2)
+    let table_bytes = 3 * (dec.n_op - 1).to_u64()
+    let table_at = first_at + dec.first_partition_len.to_u64()
+    require(data, table_at, table_bytes)?
+    let remaining = data.len - table_at - table_bytes
+    let lengths = [0u64; 8]
+    lengths[dec.n_op - 1] = remaining
+    for i in 0..dec.n_op - 1 {
+        let len = le24(data, table_at + i.to_u64() * 3).to_u64()
+        if len > lengths[dec.n_op - 1] { fail Error.Malformed }
+        lengths[i] = len
+        lengths[dec.n_op - 1] = lengths[dec.n_op - 1] - len
+    }
+    let at = table_at + table_bytes
+    for i in 0..dec.n_op {
+        require(data, at, lengths[i])?
+        dec.op.push(vp8_partition(data[at..at + lengths[i]]))
+        dec.part_start[i] = at
+        dec.part_len[i] = lengths[i]
+        at += lengths[i]
+    }
+    if at != data.len { fail Error.Malformed }
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_clamp_index(value: i32, maximum: i32) -> u32 {
+    if value < 0 { return 0 }
+    if value > maximum { return maximum.to_u32() }
+    value.to_u32()
+}
+
+@overflow(wrap)
+priv fn vp8_parse_quant(mut dec: Vp8Decoder) {
+    let base = vp8_read_uint(mut dec.fp, 128, 7).to_i32()
+    let y1dc = vp8_read_optional(mut dec.fp, 128, 4)
+    let y2dc = vp8_read_optional(mut dec.fp, 128, 4)
+    let y2ac = vp8_read_optional(mut dec.fp, 128, 4)
+    let uvdc = vp8_read_optional(mut dec.fp, 128, 4)
+    let uvac = vp8_read_optional(mut dec.fp, 128, 4)
+    for i in 0..4u32 {
+        let q = if dec.segment_header.use_segment {
+            if dec.segment_header.relative_delta { vp8_clamp_index(base + dec.segment_header.quantizer[i], 127).to_i32() } else { dec.segment_header.quantizer[i] }
+        } else { base }
+        let y2ac_value = VP8_DEQUANT_AC[vp8_clamp_index(q + y2ac, 127)].to_u32() * 155 / 100
+        dec.quant[i] = Vp8Quant {
+            y1dc: VP8_DEQUANT_DC[vp8_clamp_index(q + y1dc, 127)],
+            y1ac: VP8_DEQUANT_AC[vp8_clamp_index(q, 127)],
+            y2dc: (VP8_DEQUANT_DC[vp8_clamp_index(q + y2dc, 127)].to_u32() * 2).to_u16(),
+            y2ac: (if y2ac_value < 8 { 8 } else { y2ac_value }).to_u16(),
+            uvdc: VP8_DEQUANT_DC[vp8_clamp_index(q + uvdc, 117)],
+            uvac: VP8_DEQUANT_AC[vp8_clamp_index(q + uvac, 127)],
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_parse_token_prob(mut dec: Vp8Decoder) {
+    for i in 0..1056u32 {
+        if vp8_read_bit(mut dec.fp, VP8_TOKEN_UPDATE[i].to_u32()) != 0 {
+            dec.token_prob[i] = vp8_read_uint(mut dec.fp, 128, 8).to_u8()
+        }
+    }
+    dec.use_skip_prob = vp8_read_bit(mut dec.fp, 128) != 0
+    if dec.use_skip_prob { dec.skip_prob = vp8_read_uint(mut dec.fp, 128, 8) }
+    vp8_sync_probs64(mut dec)
+}
+
+@overflow(wrap)
+priv fn vp8_sync_probs64(mut dec: Vp8Decoder) {
+    for plane in 0..4u32 {
+        for n in 0..16u32 {
+            let band = VP8_BANDS[n.to_u64()].to_u32()
+            for ctx in 0..3u32 {
+                let src = ((((plane << 3) + band) * 3 + ctx) * 11).to_u64()
+                let dst = ((plane << 6) | (n << 2) | ctx).to_u64()
+                dec.probs64[dst] = std.bytes.load_u64_le(dec.token_prob, src)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn vp8_checked_i16(value: i32) -> i16 fails { Error } {
+    if value < -32768 || value > 32767 { fail Error.Malformed }
+    value.to_i16()
+}
+
+@cold
+@overflow(wrap)
+priv fn vp8_read_cat3456(data: [u8], p89a: u32, pos: u64, value0: u64, rm1: u32, bits: i32) -> (u32, u64, u64, u32, i32, u32) {
+    let st = Vp8Fast { pos, value: value0, range_m1: if rm1 > 255 { rm1 & 255 } else { rm1 }, bits, eof: false }
+    let b1 = vp8_fast_read(data, mut st, p89a & 255)
+    let p910 = if b1 == 0 { (p89a >> 8) & 255 } else { (p89a >> 16) & 255 }
+    let cat = 2 * b1 + vp8_fast_read(data, mut st, p910)
+    let v: u32 = 0
+    for i in 0..12u32 {
+        let p = VP8_CAT3456[(cat * 12 + i).to_u64()].to_u32()
+        if p == 0 { break }
+        v = 2 * v + vp8_fast_read_branchless(data, mut st, p)
+    }
+    (v + 3 + (8u32 << cat), st.pos, st.value, st.range_m1, st.bits, if st.eof { 1u32 } else { 0u32 })
+}
+
+/// Safe per-bit-refill fallback for `vp8_parse_residuals4_nz_body` (used when `data.len() < 8`, either `quant` lane exceeds `3276`, or `state.range_m1` is outside `127..=254`).
+/// `resume` packs `n4 | (ctx << 8) | (nz << 16)`.
+@cold
+@overflow(wrap)
+priv fn vp8_parse_residuals4_nz_tail(
+    data: [u8],
+    mut dec: Vp8Decoder,
+    mut state: Vp8Fast,
+    flags: u32,
+    quant: u32,
+    resume: u32,
+) -> u8 {
+    let plane = flags & 3
+    let plane_off = plane << 6
+    let base = (flags >> 8).to_u64()
+    if base > 384 { return 255 }
+    let n4 = resume & 124
+    if n4 > 64 { return 255 }
+    let ctx = (resume >> 8) & 3
+    if ctx > 2 { ctx = 2 }
+    let nz = (resume >> 16) & 31
+    let quant_dc = quant & 0xffff
+    let quant_ac = quant >> 16
+    let q = if n4 == 0 { quant_dc } else { quant_ac }
+    let st = Vp8Fast { pos: state.pos, value: state.value, range_m1: if state.range_m1 > 255 { state.range_m1 & 255 } else { state.range_m1 }, bits: state.bits, eof: state.eof }
+    let wlo = dec.probs64[(plane_off | (n4 & 60) | ctx).to_u64()]
+    let zigzag: u64 = 0xfeb7_adc9_6325_8410u64
+    while n4 != 64 {
+        let pos4 = n4
+        n4 += 4
+        if vp8_fast_read(data, mut st, ((wlo >> 8) & 255).to_u32()) == 0 {
+            if n4 == 64 { break }
+            q = quant_ac
+            ctx = 0
+            wlo = dec.probs64[(plane_off | (n4 & 60)).to_u64()]
+            continue
+        }
+        let value: u32 = 0
+        let next_ctx: u32 = 2
+        if vp8_fast_read(data, mut st, ((wlo >> 16) & 255).to_u32()) == 0 {
+            value = 1
+            next_ctx = 1
+        } else if vp8_fast_read(data, mut st, ((wlo >> 24) & 255).to_u32()) == 0 {
+            if vp8_fast_read(data, mut st, ((wlo >> 32) & 255).to_u32()) == 0 {
+                value = 2
+            } else {
+                value = 3 + vp8_fast_read_branchless(data, mut st, ((wlo >> 40) & 255).to_u32())
+            }
+        } else if vp8_fast_read(data, mut st, ((wlo >> 48) & 255).to_u32()) == 0 {
+            if vp8_fast_read(data, mut st, ((wlo >> 56) & 255).to_u32()) == 0 {
+                value = 5 + vp8_fast_read_branchless(data, mut st, 159)
+            } else {
+                let b0 = vp8_fast_read_branchless(data, mut st, 165)
+                let b1 = vp8_fast_read_branchless(data, mut st, 145)
+                value = 7 + (b0 << 1) + b1
+            }
+        } else {
+            let band = VP8_BANDS[(pos4 >> 2).to_u64()].to_u32()
+            let pbase = (((plane << 3) + band) * 3 + ctx).to_u64() * 11
+            let p89a = dec.token_prob[pbase + 8].to_u32() | (dec.token_prob[pbase + 9].to_u32() << 8) | (dec.token_prob[pbase + 10].to_u32() << 16)
+            let (v, p, val, rm, bi, eof_f) = vp8_read_cat3456(data, p89a, st.pos, st.value, st.range_m1, st.bits)
+            value = v; st.pos = p; st.value = val; st.range_m1 = rm; st.bits = bi
+            if eof_f != 0 { st.eof = true }
+        }
+        let z = (zigzag >> pos4.to_u64()) & 15
+        let coefficient = value * q
+        let sign = vp8_fast_read_half(data, mut st)
+        let neg = 0u32 - sign
+        let signed = ((coefficient ^ neg) + sign).to_i32()
+        if (signed + 32768).to_u32() > 65535 {
+            vp8_fast_save(mut state, st)
+            return 255
+        }
+        dec.coeff[base + z] = signed.to_i16()
+        nz = n4 >> 2
+        if n4 == 64 { break }
+        q = quant_ac
+        ctx = next_ctx
+        wlo = dec.probs64[(plane_off | (n4 & 60) | ctx).to_u64()]
+        if vp8_fast_read(data, mut st, (wlo & 255).to_u32()) == 0 { break }
+    }
+    vp8_fast_save(mut state, st)
+    nz.to_u8()
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_parse_residuals4_nz_core(
+    data: [u8],
+    mut dec: Vp8Decoder,
+    mut state: Vp8Fast,
+    base: u64,
+    pidx0: u32,
+    wlo0: u64,
+    q_cur0: u32,
+    q_ac: u32,
+) -> u8 {
+    let pidx = pidx0
+    let st = Vp8Fast { pos: state.pos, value: state.value, range_m1: state.range_m1, bits: state.bits, eof: state.eof }
+    let nz: u32 = 1
+    let zigzag: u64 = 0xfeb7_adc9_6325_8410u64
+    let wlo = wlo0
+    let q_cur = q_cur0
+    loop {
+        if vp8_fast_read(data, mut st, ((wlo >> 8) & 255).to_u32()) == 0 {
+            pidx = (pidx + 4) & 252
+            q_cur = q_ac
+            if (pidx & 60) == 0 { break }
+            wlo = dec.probs64[pidx.to_u64()]
+            continue
+        }
+        let pos4 = pidx & 60
+        let q = q_cur
+        q_cur = q_ac
+        if vp8_fast_read(data, mut st, ((wlo >> 16) & 255).to_u32()) == 0 {
+            let z = (zigzag >> pos4.to_u64()) & 15
+            let neg = vp8_fast_read_sign(data, mut st)
+            dec.coeff[base + z] = ((q ^ neg) - neg).to_i32().to_i16()
+            nz = (pos4 >> 2) + 1
+            pidx = (pidx & 252) + 5
+            if (pidx & 60) == 0 { break }
+            wlo = dec.probs64[(pidx & 255).to_u64()]
+            if vp8_fast_read(data, mut st, (wlo & 255).to_u32()) == 0 { break }
+            continue
+        }
+        let value: u32 = 0
+        if vp8_fast_read(data, mut st, ((wlo >> 24) & 255).to_u32()) == 0 {
+            if vp8_fast_read(data, mut st, ((wlo >> 32) & 255).to_u32()) == 0 {
+                value = 2
+            } else {
+                value = 3 + vp8_fast_read_branchless(data, mut st, ((wlo >> 40) & 255).to_u32())
+            }
+        } else if vp8_fast_read(data, mut st, ((wlo >> 48) & 255).to_u32()) == 0 {
+            if vp8_fast_read(data, mut st, ((wlo >> 56) & 255).to_u32()) == 0 {
+                value = 5 + vp8_fast_read_branchless(data, mut st, 159)
+            } else {
+                let b0 = vp8_fast_read_branchless(data, mut st, 165)
+                let b1 = vp8_fast_read_branchless(data, mut st, 145)
+                value = 7 + (b0 << 1) + b1
+            }
+        } else {
+            let band = VP8_BANDS[(pos4 >> 2).to_u64()].to_u32()
+            let pbase = ((((pidx >> 6) << 3) + band) * 3 + (pidx & 3)).to_u64() * 11
+            let p89a = dec.token_prob[pbase + 8].to_u32() | (dec.token_prob[pbase + 9].to_u32() << 8) | (dec.token_prob[pbase + 10].to_u32() << 16)
+            let (v, p, val, rm, bi, eof_f) = vp8_read_cat3456(data, p89a, st.pos, st.value, st.range_m1, st.bits)
+            st.pos = p; st.value = val; st.range_m1 = rm; st.bits = bi
+            if eof_f != 0 { st.eof = true }
+            let z = (zigzag >> pos4.to_u64()) & 15
+            let neg = vp8_fast_read_sign(data, mut st)
+            let signed = (((v * q) ^ neg) - neg).to_i32()
+            if (signed + 32768).to_u32() > 65535 {
+                vp8_fast_save(mut state, st)
+                return 255
+            }
+            dec.coeff[base + z] = signed.to_i16()
+            nz = (pos4 >> 2) + 1
+            pidx = (pidx & 252) + 6
+            if (pidx & 60) == 0 { break }
+            wlo = dec.probs64[(pidx & 255).to_u64()]
+            if vp8_fast_read(data, mut st, (wlo & 255).to_u32()) == 0 { break }
+            continue
+        }
+        let z = (zigzag >> pos4.to_u64()) & 15
+        let neg = vp8_fast_read_sign(data, mut st)
+        dec.coeff[base + z] = (((value * q) ^ neg) - neg).to_i32().to_i16()
+        nz = (pos4 >> 2) + 1
+        pidx = (pidx & 252) + 6
+        if (pidx & 60) == 0 { break }
+        wlo = dec.probs64[(pidx & 255).to_u64()]
+        if vp8_fast_read(data, mut st, (wlo & 255).to_u32()) == 0 { break }
+    }
+    vp8_fast_save(mut state, st)
+    nz.to_u8()
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_parse_residuals4_nz_body(
+    data: [u8], mut dec: Vp8Decoder, mut state: Vp8Fast, flags: u32, quant: u32,
+) -> u8 {
+    let base = (flags >> 8).to_u64()
+    if base > 384 { return 255 }
+    let n4 = (flags >> 5) & 4
+    let ctx0 = (flags >> 5) & 3
+    if ctx0 > 2 { ctx0 = 2 }
+    if data.len() < 8 || (quant & 0xffff) > 3276 || (quant >> 16) > 3276 || state.range_m1 < 127 || state.range_m1 > 254 {
+        return vp8_parse_residuals4_nz_tail(data, mut dec, mut state, flags, quant, n4 | (ctx0 << 8) | (1u32 << 16))
+    }
+    let pidx = ((flags & 3) << 6) | n4 | ctx0
+    let wlo = dec.probs64[(pidx & 255).to_u64()]
+    let q_ac = quant >> 16
+    let q_cur = if n4 == 0 { quant & 0xffff } else { q_ac }
+    vp8_parse_residuals4_nz_core(data, mut dec, mut state, base, pidx, wlo, q_cur, q_ac)
+}
+
+/// Continue parsing a 4x4 residual block after the initial `not_eob = 1` bit
+/// has already been consumed.
+@overflow(wrap)
+priv fn vp8_parse_residuals4_nz(
+    data: [u8],
+    mut dec: Vp8Decoder,
+    mut state: Vp8Fast,
+    flags: u32,
+    quant: u32,
+) -> u8 {
+    vp8_parse_residuals4_nz_body(data, mut dec, mut state, flags, quant)
+}
+
+@overflow(wrap)
+priv fn vp8_parse_residuals(data: [u8], mut b: Vp8Fast, mbx: u32, mut dec: Vp8Decoder) -> bool fails { Error } {
+    let st = Vp8Fast { pos: b.pos, value: b.value, range_m1: b.range_m1, bits: b.bits, eof: b.eof }
+    let quant = dec.quant[dec.segment]
+    let use_y16 = dec.use_pred_y16
+    let up_idx = mbx.to_u64()
+    let up_mb = dec.up_mb[up_idx]
+    let up_ny16 = up_mb.nz_y16
+    let y2_dirty = false
+    if use_y16 {
+        if dec.left_mb.nz_y16 > 1 || up_ny16 > 1 { fail Error.Malformed }
+        let context = dec.left_mb.nz_y16.to_u32() + up_ny16.to_u32()
+        let prob0 = (dec.probs64[(64u32 | context).to_u64()] & 255).to_u32()
+        let ret: u8 = if vp8_fast_read(data, mut st, prob0) == 0 { 0 } else {
+            vp8_parse_residuals4_nz(data, mut dec, mut st, 1 | (context << 5) | (384 << 8), quant.y2dc.to_u32() | (quant.y2ac.to_u32() << 16))
+        }
+        if ret == 255 { vp8_fast_save(mut b, st); fail Error.Malformed }
+        let nz: u8 = if ret != 0 { 1 } else { 0 }
+        dec.left_mb.nz_y16 = nz
+        up_ny16 = nz
+        y2_dirty = nz != 0
+        dec.y2_dirty = y2_dirty
+        if y2_dirty { vp8_inverse_wht(mut dec)? }
+    }
+    let y1_flags = if use_y16 { 128u32 } else { 3u32 }
+    let y1_pbase = if use_y16 { 4u32 } else { 192u32 }
+    let lm = dec.left_mb.nz_mask.to_u32()
+    let um = up_mb.nz_mask.to_u32()
+    let unz_bits = um & 15
+    let lnz_bits: u32 = 0
+    let qy1_dc = quant.y1dc.to_u32()
+    let qy1_ac = quant.y1ac.to_u32()
+    let qy1 = qy1_dc | (qy1_ac << 16)
+    let qy1_cur0 = if use_y16 { qy1_ac } else { qy1_dc }
+    let fast_y1 = data.len() >= 8 && qy1_dc <= 3276 && qy1_ac <= 3276 && st.range_m1 >= 127 && st.range_m1 <= 254
+    let any_nz: u32 = 0
+    let nz_dc = dec.nz_dc_mask
+    let nz_ac = dec.nz_ac_mask
+    let zigzag: u64 = 0xfeb7_adc9_6325_8410u64
+    let base: u32 = 0
+    let bit: u32 = 1
+    // Non-escaping reader state across the 4x4 Y1 loop so `--release` keeps it inline and in registers.
+    let lst = st
+    for y in 0..4u32 {
+        let nz = (lm >> y) & 1
+        let next_u: u32 = 0
+        for x in 0..4u32 {
+            let ux = (unz_bits >> x) & 1
+            let ctx = nz + ux
+            let pidx = y1_pbase | ctx
+            let wlo = dec.probs64[(pidx & 255).to_u64()]
+            let ret: u8 = if vp8_fast_read(data, mut lst, (wlo & 255).to_u32()) == 0 {
+                0
+            } else if fast_y1 {
+                let b64 = base.to_u64()
+                let blk_nz: u32 = 1
+                let q_cur = qy1_cur0
+                loop {
+                    if vp8_fast_read(data, mut lst, ((wlo >> 8) & 255).to_u32()) == 0 {
+                        pidx = (pidx + 4) & 252
+                        q_cur = qy1_ac
+                        if (pidx & 60) == 0 { break }
+                        wlo = dec.probs64[pidx.to_u64()]
+                        continue
+                    }
+                    let pos4 = pidx & 60
+                    let q = q_cur
+                    q_cur = qy1_ac
+                    if vp8_fast_read(data, mut lst, ((wlo >> 16) & 255).to_u32()) == 0 {
+                        let z = (zigzag >> pos4.to_u64()) & 15
+                        let neg = vp8_fast_read_sign(data, mut lst)
+                        dec.coeff[((b64 + z) & 255)] = ((q ^ neg) - neg).to_i32().to_i16()
+                        blk_nz = (pos4 >> 2) + 1
+                        pidx = (pidx & 252) + 5
+                        if (pidx & 60) == 0 { break }
+                        wlo = dec.probs64[(pidx & 255).to_u64()]
+                        if vp8_fast_read(data, mut lst, (wlo & 255).to_u32()) == 0 { break }
+                        continue
+                    }
+                    let value: u32 = 0
+                    if vp8_fast_read(data, mut lst, ((wlo >> 24) & 255).to_u32()) == 0 {
+                        if vp8_fast_read(data, mut lst, ((wlo >> 32) & 255).to_u32()) == 0 {
+                            value = 2
+                        } else {
+                            value = 3 + vp8_fast_read_branchless(data, mut lst, ((wlo >> 40) & 255).to_u32())
+                        }
+                    } else if vp8_fast_read(data, mut lst, ((wlo >> 48) & 255).to_u32()) == 0 {
+                        if vp8_fast_read(data, mut lst, ((wlo >> 56) & 255).to_u32()) == 0 {
+                            value = 5 + vp8_fast_read_branchless(data, mut lst, 159)
+                        } else {
+                            let b0 = vp8_fast_read_branchless(data, mut lst, 165)
+                            let b1 = vp8_fast_read_branchless(data, mut lst, 145)
+                            value = 7 + (b0 << 1) + b1
+                        }
+                    } else {
+                        let band = VP8_BANDS[(pos4 >> 2).to_u64()].to_u32()
+                        let pbase = ((((pidx >> 6) << 3) + band) * 3 + (pidx & 3)).to_u64() * 11
+                        let p89a = dec.token_prob[pbase + 8].to_u32() | (dec.token_prob[pbase + 9].to_u32() << 8) | (dec.token_prob[pbase + 10].to_u32() << 16)
+                        let (v, p, val, rm, bi, eof_f) = vp8_read_cat3456(data, p89a, lst.pos, lst.value, lst.range_m1, lst.bits)
+                        lst.pos = p; lst.value = val; lst.range_m1 = rm; lst.bits = bi
+                        if eof_f != 0 { lst.eof = true }
+                        let z = (zigzag >> pos4.to_u64()) & 15
+                        let neg = vp8_fast_read_sign(data, mut lst)
+                        let signed = (((v * q) ^ neg) - neg).to_i32()
+                        if (signed + 32768).to_u32() > 65535 {
+                            vp8_fast_save(mut b, lst)
+                            dec.up_mb[up_idx] = Vp8Mb { pred: up_mb.pred, nz_mask: up_mb.nz_mask, nz_y16: up_ny16 }
+                            fail Error.Malformed
+                        }
+                        dec.coeff[((b64 + z) & 255)] = signed.to_i16()
+                        blk_nz = (pos4 >> 2) + 1
+                        pidx = (pidx & 252) + 6
+                        if (pidx & 60) == 0 { break }
+                        wlo = dec.probs64[(pidx & 255).to_u64()]
+                        if vp8_fast_read(data, mut lst, (wlo & 255).to_u32()) == 0 { break }
+                        continue
+                    }
+                    let z = (zigzag >> pos4.to_u64()) & 15
+                    let neg = vp8_fast_read_sign(data, mut lst)
+                    dec.coeff[((b64 + z) & 255)] = (((value * q) ^ neg) - neg).to_i32().to_i16()
+                    blk_nz = (pos4 >> 2) + 1
+                    pidx = (pidx & 252) + 6
+                    if (pidx & 60) == 0 { break }
+                    wlo = dec.probs64[(pidx & 255).to_u64()]
+                    if vp8_fast_read(data, mut lst, (wlo & 255).to_u32()) == 0 { break }
+                }
+                blk_nz.to_u8()
+            } else {
+                let cst = lst
+                let r = vp8_parse_residuals4_nz_tail(data, mut dec, mut cst, y1_flags | (ctx << 5) | (base << 8), qy1, ((y1_flags >> 5) & 4) | (ctx << 8) | (1u32 << 16))
+                lst = cst
+                if r == 255 {
+                    vp8_fast_save(mut b, lst)
+                    dec.up_mb[up_idx] = Vp8Mb { pred: up_mb.pred, nz_mask: up_mb.nz_mask, nz_y16: up_ny16 }
+                    fail Error.Malformed
+                }
+                r
+            }
+            if ret != 0 {
+                any_nz |= 1
+                next_u |= 1u32 << x
+                nz = 1
+                if ret >= 2 { nz_ac |= bit }
+            } else {
+                nz = 0
+            }
+            if (ret != 0 || y2_dirty) && dec.coeff[(base & 255).to_u64()] != 0 { nz_dc |= bit }
+            base += 16
+            bit <<= 1
+        }
+        unz_bits = next_u
+        lnz_bits |= nz << y
+    }
+    st = lst
+    let chroma_left = lm >> 4
+    let chroma_up = um >> 4
+    let cl_mask: u32 = 0
+    let cu_mask: u32 = 0
+    let quv = quant.uvdc.to_u32() | (quant.uvac.to_u32() << 16)
+    for c in [0u32, 2] {
+        let cu0 = (chroma_up >> c) & 1
+        let cu1 = (chroma_up >> (c + 1)) & 1
+        for y in 0..2u32 {
+            let nz = (chroma_left >> (y + c)) & 1
+            for x in 0..2u32 {
+                let ux = if x == 0 { cu0 } else { cu1 }
+                let ctx = nz + ux
+                let prob0 = (dec.probs64[(128u32 | ctx).to_u64()] & 255).to_u32()
+                let ret: u8 = if vp8_fast_read(data, mut st, prob0) == 0 { 0 } else {
+                    vp8_parse_residuals4_nz(data, mut dec, mut st, 2 | (ctx << 5) | (base << 8), quv)
+                }
+                if ret == 255 {
+                    vp8_fast_save(mut b, st)
+                    dec.up_mb[up_idx] = Vp8Mb { pred: up_mb.pred, nz_mask: up_mb.nz_mask, nz_y16: up_ny16 }
+                    fail Error.Malformed
+                }
+                let has_nz: u32 = if ret != 0 { 1 } else { 0 }
+                any_nz |= has_nz
+                if x == 0 { cu0 = has_nz } else { cu1 = has_nz }
+                nz = has_nz
+                if ret != 0 {
+                    if ret >= 2 { nz_ac |= bit }
+                    if dec.coeff[base.to_u64()] != 0 { nz_dc |= bit }
+                }
+                base += 16
+                bit <<= 1
+            }
+            cl_mask |= nz << (y + c)
+        }
+        cu_mask |= (cu0 << c) | (cu1 << (c + 1))
+    }
+    vp8_fast_save(mut b, st)
+    dec.left_mb.nz_mask = (lnz_bits | (cl_mask << 4)).to_u8()
+    dec.up_mb[up_idx] = Vp8Mb { pred: up_mb.pred, nz_mask: (unz_bits | (cu_mask << 4)).to_u8(), nz_y16: up_ny16 }
+    dec.nz_dc_mask = nz_dc
+    dec.nz_ac_mask = nz_ac
+    any_nz == 0 && nz_dc == 0
+}
+@overflow(wrap)
+@inline(always)
+priv fn vp8_parse_pred_y16(fp_data: [u8], mut fp: Vp8Fast, mbx: u32, mut dec: Vp8Decoder) {
+    let mode = if vp8_fast_read(fp_data, mut fp, 156) == 0 {
+        if vp8_fast_read(fp_data, mut fp, 163) == 0 { 0 } else { 2 }
+    } else if vp8_fast_read_sign(fp_data, mut fp) == 0 { 3 } else { 1 }
+    let m8 = mode.to_u8()
+    let p4: [u8; 4] = [m8, m8, m8, m8]
+    let up_idx = mbx.to_u64()
+    let up_mb = dec.up_mb[up_idx]
+    dec.up_mb[up_idx] = Vp8Mb { pred: p4, nz_mask: up_mb.nz_mask, nz_y16: up_mb.nz_y16 }
+    dec.left_mb.pred = p4
+    dec.pred_y16 = mode
+}
+
+@overflow(wrap)
+priv fn vp8_parse_pred_y4(fp_data: [u8], mut fp: Vp8Fast, mbx: u32, mut dec: Vp8Decoder) {
+    let st = Vp8Fast { pos: fp.pos, value: fp.value, range_m1: fp.range_m1, bits: fp.bits, eof: fp.eof }
+    let up_idx = mbx.to_u64()
+    let up_mb = dec.up_mb[up_idx]
+    let up: [u32; 4] = [
+        if up_mb.pred[0] <= 9 { up_mb.pred[0].to_u32() } else { 0 },
+        if up_mb.pred[1] <= 9 { up_mb.pred[1].to_u32() } else { 0 },
+        if up_mb.pred[2] <= 9 { up_mb.pred[2].to_u32() } else { 0 },
+        if up_mb.pred[3] <= 9 { up_mb.pred[3].to_u32() } else { 0 },
+    ]
+    let left_p = dec.left_mb.pred
+    for j in 0..4u32 {
+        let lpj = left_p[j.to_u64()]
+        let mode = if lpj <= 9 { lpj.to_u32() } else { 0 }
+        for i in 0..4u32 {
+            let base = (up[i.to_u64()] * 10 + mode).to_u64() * 9
+            let w = std.bytes.load_u64_le(VP8_PRED_PROB, base)
+            mode = if vp8_fast_read(fp_data, mut st, (w & 255).to_u32()) == 0 { 0 }
+                else if vp8_fast_read(fp_data, mut st, ((w >> 8) & 255).to_u32()) == 0 { 1 }
+                else if vp8_fast_read(fp_data, mut st, ((w >> 16) & 255).to_u32()) == 0 { 2 }
+                else if vp8_fast_read(fp_data, mut st, ((w >> 24) & 255).to_u32()) == 0 {
+                    if vp8_fast_read(fp_data, mut st, ((w >> 32) & 255).to_u32()) == 0 { 3 }
+                    else if vp8_fast_read(fp_data, mut st, ((w >> 40) & 255).to_u32()) == 0 { 4 } else { 5 }
+                } else if vp8_fast_read(fp_data, mut st, ((w >> 48) & 255).to_u32()) == 0 { 6 }
+                else if vp8_fast_read(fp_data, mut st, ((w >> 56) & 255).to_u32()) == 0 { 7 }
+                else if vp8_fast_read(fp_data, mut st, VP8_PRED_PROB[base + 8].to_u32()) == 0 { 8 } else { 9 }
+            dec.pred_y4[(j * 4 + i).to_u64()] = mode.to_u8()
+            up[i.to_u64()] = mode
+        }
+        left_p[j.to_u64()] = mode.to_u8()
+    }
+    dec.left_mb.pred = left_p
+    dec.up_mb[up_idx] = Vp8Mb {
+        pred: [up[0].to_u8(), up[1].to_u8(), up[2].to_u8(), up[3].to_u8()],
+        nz_mask: up_mb.nz_mask,
+        nz_y16: up_mb.nz_y16,
+    }
+    vp8_fast_save(mut fp, st)
+}
+
+@inline(always) @overflow(wrap)
+priv fn vp8_reconstruct_mb_body(data: [u8], mut tok: Vp8Fast, fp_data: [u8], mut fp: Vp8Fast, mbx: u32, mby: u32, mut dec: Vp8Decoder) -> bool fails { Error } {
+    if tok.range_m1 < 127 || tok.range_m1 > 254 || fp.range_m1 < 127 || fp.range_m1 > 254 { fail Error.Malformed }
+    if dec.segment_header.update_map {
+        dec.segment = if vp8_fast_read(fp_data, mut fp, dec.segment_header.prob[0] & 255) == 0 { vp8_fast_read(fp_data, mut fp, dec.segment_header.prob[1] & 255) }
+            else { vp8_fast_read(fp_data, mut fp, dec.segment_header.prob[2] & 255) + 2 }
+    } else if dec.segment >= 4 {
+        fail Error.Malformed
+    }
+    let skip = dec.use_skip_prob && vp8_fast_read(fp_data, mut fp, dec.skip_prob & 255) != 0
+    let z16 = std.simd.i16x16.splat(0); let dirty = (dec.nz_ac_mask | dec.nz_dc_mask) & 0x00ff_ffff
+    while dirty != 0 { std.simd.i16x16.store_slice(z16, mut dec.coeff, (dirty.trailing_zeros() * 16).to_u64()); dirty &= dirty - 1 }
+    if dec.y2_dirty { std.simd.i16x16.store_slice(z16, mut dec.coeff, 384); dec.y2_dirty = false }
+    let up_idx = mbx.to_u64()
+    if up_idx >= dec.up_mb.len() { fail Error.Malformed }
+    dec.nz_dc_mask = 0; dec.nz_ac_mask = 0
+    dec.use_pred_y16 = vp8_fast_read(fp_data, mut fp, 145) != 0
+    if dec.use_pred_y16 { vp8_parse_pred_y16(fp_data, mut fp, mbx, mut dec) } else { vp8_parse_pred_y4(fp_data, mut fp, mbx, mut dec) }
+    dec.pred_c8 = if vp8_fast_read(fp_data, mut fp, 142) == 0 { 0 } else if vp8_fast_read(fp_data, mut fp, 114) == 0 { 2 } else if vp8_fast_read(fp_data, mut fp, 183) == 0 { 3 } else { 1 }
+    let residual_skip = if skip {
+        let up_mb = dec.up_mb[up_idx]
+        let ny16 = if dec.use_pred_y16 { dec.left_mb.nz_y16 = 0; 0u8 } else { up_mb.nz_y16 }
+        dec.left_mb.nz_mask = 0
+        dec.up_mb[up_idx] = Vp8Mb { pred: up_mb.pred, nz_mask: 0, nz_y16: ny16 }
+        true
+    } else {
+        vp8_parse_residuals(data, mut tok, mbx, mut dec)?
+    }
+    vp8_reconstruct_macroblock(mbx, mby, mut dec)
+    residual_skip
+}
+
+@overflow(wrap)
+priv fn vp8_reconstruct_mb_core(data: [u8], mut tok: Vp8Fast, fp_data: [u8], mut fp: Vp8Fast, mbx: u32, mby: u32, mut dec: Vp8Decoder) -> bool fails { Error } {
+    vp8_prepare_ybr(mbx, mby, mut dec)
+    let residual_skip = vp8_reconstruct_mb_body(data, mut tok, fp_data, mut fp, mbx, mby, mut dec)?
+    vp8_store_macroblock(mbx, mby, mut dec)
+    residual_skip
+}
+
+priv fn vp8_load_tok_fast(part: u32, mut dec: Vp8Decoder) -> Vp8Fast {
+    if !dec.tok_ready[part] {
+        dec.tok_ready[part] = true
+        dec.tok_pos[part] = 0
+        dec.tok_code[part] = 0
+        dec.tok_range[part] = 254
+        dec.tok_nbits[part] = 0
+        dec.tok_eof[part] = false
+    }
+    Vp8Fast {
+        pos: dec.tok_pos[part],
+        value: dec.tok_code[part],
+        range_m1: dec.tok_range[part],
+        bits: dec.tok_nbits[part].to_i32() - 8,
+        eof: dec.tok_eof[part],
+    }
+}
+
+priv fn vp8_save_tok_fast(part: u32, b: Vp8Fast, mut dec: Vp8Decoder) {
+    dec.tok_pos[part] = b.pos
+    dec.tok_code[part] = b.value
+    dec.tok_range[part] = b.range_m1
+    dec.tok_nbits[part] = (b.bits + 8).to_u32()
+    dec.tok_eof[part] = b.eof
+    dec.op[part].eof = b.eof
+}
+
+/// Decode a VP8 frame. `mode_flags`: bit 0 = `image_rs`, bit 1 = `stream_fancy`.
+/// Parse and validate VP8 frame partitions, quantizers, and token probabilities
+/// before allocating or growing the destination RGBA buffer.
+priv fn vp8_decode_init_headers(
+    data: [u8],
+    width: u32,
+    height: u32,
+    first_partition_len: u32,
+) -> Vp8Decoder fails { Error } {
+    let dec = vp8_decoder(data, width, height, first_partition_len)
+    vp8_parse_partitions(data, mut dec)?
+    vp8_parse_quant(mut dec)
+    let _refresh_last = vp8_read_bit(mut dec.fp, 128)
+    vp8_parse_token_prob(mut dec)
+    if dec.fp.eof { fail Error.Malformed }
+    dec
+}
+
+/// Decode a VP8 frame body into `dec` (and `dst` when `stream_fancy` is set).
+/// `mode_flags`: bit 0 = `image_rs`, bit 1 = `stream_fancy`.
+@overflow(wrap)
+priv fn vp8_decode_frame_body(
+    data: [u8],
+    mut dec: Vp8Decoder,
+    first_partition_len: u32,
+    mode_flags: u32,
+    left: u32,
+    top: u32,
+    canvas_w: u32,
+    alpha: [u8],
+    mut dst: [u8],
+) fails { Error } {
+    let image_rs = (mode_flags & 1) != 0
+    let stream_fancy = (mode_flags & 2) != 0
+    dec.y_stride = dec.mbw * 16
+    dec.c_stride = dec.mbw * 8
+    let ys = dec.y_stride.to_u64()
+    let cs = dec.c_stride.to_u64()
+    let use_strip = stream_fancy && !image_rs && dec.mbh >= 2
+    for _ in 0..dec.mbw { dec.up_mb.push(Vp8Mb { pred: [0; 4], nz_mask: 0, nz_y16: 0 }) }
+    let fp_data = data[10..10 + first_partition_len.to_u64()]; let fp_fast = vp8_partition_to_fast(dec.fp)
+    let row_filter = dec.filter_header.level != 0 && !dec.filter_header.simple && !image_rs
+    let simple_row_filter = dec.filter_header.level != 0 && dec.filter_header.simple && !image_rs
+    let no_filter = dec.filter_header.level == 0
+    let emitted_y: u32 = 0
+    if use_strip {
+        // Rolling strip: 8 retained + 16 active luma rows; 8 retained + 8 active chroma rows (+8B SIMD tail pad).
+        dec.y = Vec.filled(ys * 24, 0u8)
+        dec.cb = Vec.filled(cs * 16 + 8, 0u8)
+        dec.cr = Vec.filled(cs * 16 + 8, 0u8)
+        dec.per_mb_filter = Vec.filled(dec.mbw.to_u64(), Vp8FilterParam { level: 0, ilevel: 0, hlevel: 0, inner: false })
+        let top_y: Vec<u8> = Vec.filled(ys, 0u8)
+        let top_cb: Vec<u8> = Vec.filled(cs, 0u8)
+        let top_cr: Vec<u8> = Vec.filled(cs, 0u8)
+        for mby in 0..dec.mbh {
+            dec.left_mb = Vp8Mb { pred: [0; 4], nz_mask: 0, nz_y16: 0 }
+            let part_index = mby & (dec.n_op - 1)
+            let part_at = dec.part_start[part_index]
+            let token_data = data[part_at..part_at + dec.part_len[part_index]]
+            let tok = vp8_load_tok_fast(part_index, mut dec)
+            let has_top = mby > 0
+            for mbx in 0..dec.mbw {
+                vp8_prepare_ybr_top(mbx, has_top, top_y.view_of(), top_cb.view_of(), top_cr.view_of(), mut dec)
+                let skip = vp8_reconstruct_mb_body(token_data, mut tok, fp_data, mut fp_fast, mbx, mby, mut dec)?
+                vp8_store_macroblock_at(8 * ys + mbx.to_u64() * 16, 8 * cs + mbx.to_u64() * 8, mut dec)
+                let index = dec.segment * 2 + if dec.use_pred_y16 { 0 } else { 1 }
+                dec.per_mb_filter[mbx.to_u64()] = Vp8FilterParam {
+                    inner: dec.filter_params[index].inner || !skip,
+                    ..dec.filter_params[index]
+                }
+            }
+            vp8_save_tok_fast(part_index, tok, mut dec)
+            let has_next = mby + 1 < dec.mbh
+            if has_next {
+                top_y.copy_from_slice(0, dec.y.view_of(), 23 * ys, ys)
+                top_cb.copy_from_slice(0, dec.cb.view_of(), 15 * cs, cs)
+                top_cr.copy_from_slice(0, dec.cr.view_of(), 15 * cs, cs)
+            }
+            if row_filter { vp8_normal_filter_strip(mut dec, 8 * ys, 8 * cs, 0, has_top) }
+            else if simple_row_filter { vp8_simple_filter_strip(mut dec, 8 * ys, 0, has_top) }
+            let y_img_base: u32 = if has_top { mby * 16 - 8 } else { 0 }
+            let y_strip_base: u32 = if has_top { 0 } else { 8 }
+            let c_img_base: u32 = if has_top { (mby - 1) * 8 } else { 0 }
+            let c_strip_base: u32 = if has_top { 0 } else { 8 }
+            let target = if has_next { std.num.min<u32>(mby * 16 + 8, dec.height) } else { dec.height }
+            if target > emitted_y {
+                vp8_fancy_rows_strip(dec, emitted_y, target, y_img_base, y_strip_base, c_img_base, c_strip_base, left, top, canvas_w, alpha, mut dst)
+                emitted_y = target
+            }
+            if has_next {
+                dec.y.copy_within(0, 16 * ys, 8 * ys)
+                dec.cb.copy_within(0, 8 * cs, 8 * cs)
+                dec.cr.copy_within(0, 8 * cs, 8 * cs)
+            }
+        }
+        dec.fp.eof = fp_fast.eof
+        if dec.fp.eof { fail Error.Malformed }
+        for part in 0..dec.n_op { if dec.op[part].eof { fail Error.Malformed } }
+        return
+    }
+    dec.y = Vec.filled(ys * dec.mbh.to_u64() * 16, 0u8)
+    dec.cb = Vec.filled(cs * dec.mbh.to_u64() * 8 + (if stream_fancy { 8u64 } else { 0u64 }), 0u8)
+    dec.cr = Vec.filled(cs * dec.mbh.to_u64() * 8 + (if stream_fancy { 8u64 } else { 0u64 }), 0u8)
+    dec.per_mb_filter = Vec.filled(dec.mbw.to_u64() * dec.mbh.to_u64(), Vp8FilterParam { level: 0, ilevel: 0, hlevel: 0, inner: false })
+    for mby in 0..dec.mbh {
+        dec.left_mb = Vp8Mb { pred: [0; 4], nz_mask: 0, nz_y16: 0 }
+        let part_index = mby & (dec.n_op - 1)
+        let part_at = dec.part_start[part_index]
+        let token_data = data[part_at..part_at + dec.part_len[part_index]]
+        let tok = vp8_load_tok_fast(part_index, mut dec)
+        let row_mb = mby.to_u64() * dec.mbw.to_u64()
+        for mbx in 0..dec.mbw {
+            let skip = vp8_reconstruct_mb_core(token_data, mut tok, fp_data, mut fp_fast, mbx, mby, mut dec)?
+            let index = dec.segment * 2 + if dec.use_pred_y16 { 0 } else { 1 }
+            dec.per_mb_filter[row_mb + mbx.to_u64()] = Vp8FilterParam {
+                inner: dec.filter_params[index].inner || !skip,
+                ..dec.filter_params[index]
+            }
+        }
+        vp8_save_tok_fast(part_index, tok, mut dec)
+        if (row_filter || simple_row_filter) && mby > 0 {
+            if row_filter { vp8_normal_filter_row(mut dec, mby - 1) }
+            else { vp8_simple_filter_row(mut dec, mby - 1) }
+            if stream_fancy && mby >= 2 {
+                let target = std.num.min<u32>((mby - 1) * 16, dec.height)
+                if target > emitted_y {
+                    vp8_fancy_rows(dec, emitted_y, target, left, top, canvas_w, alpha, mut dst)
+                    emitted_y = target
+                }
+            }
+        } else if no_filter && stream_fancy && mby >= 1 {
+            let target = std.num.min<u32>(mby * 16, dec.height)
+            if target > emitted_y {
+                vp8_fancy_rows(dec, emitted_y, target, left, top, canvas_w, alpha, mut dst)
+                emitted_y = target
+            }
+        }
+    }
+    dec.fp.eof = fp_fast.eof
+    if dec.fp.eof { fail Error.Malformed }
+    for part in 0..dec.n_op { if dec.op[part].eof { fail Error.Malformed } }
+    if dec.filter_header.level != 0 {
+        if row_filter {
+            if dec.mbh > 0 { vp8_normal_filter_row(mut dec, dec.mbh - 1) }
+        } else if simple_row_filter {
+            if dec.mbh > 0 { vp8_simple_filter_row(mut dec, dec.mbh - 1) }
+        } else if dec.filter_header.simple {
+            if image_rs { vp8_simple_filter_image_rs(mut dec) } else { vp8_simple_filter(mut dec) }
+        } else {
+            vp8_normal_filter_image_rs(mut dec)
+        }
+    }
+    if stream_fancy && emitted_y < dec.height {
+        vp8_fancy_rows(dec, emitted_y, dec.height, left, top, canvas_w, alpha, mut dst)
+    }
+}
+
+priv fn vp8_decode_frame(data: [u8], width: u32, height: u32, first_partition_len: u32, image_rs: bool) -> Vp8Decoder fails { Error } {
+    let dec = vp8_decode_init_headers(data, width, height, first_partition_len)?
+    let empty_alpha: [u8] = b""
+    let empty_dst_buf: Vec<u8> = []
+    let empty_dst = empty_dst_buf.view_of_mut()
+    vp8_decode_frame_body(data, mut dec, first_partition_len, if image_rs { 1u32 } else { 0u32 }, 0, 0, 0, empty_alpha, mut empty_dst)?
+    dec
+}

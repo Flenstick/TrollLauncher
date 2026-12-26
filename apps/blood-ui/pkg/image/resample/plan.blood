@@ -1,0 +1,355 @@
+/// Filter-kernel weights, plan types, and axis planning for `resample.blood`.
+namespace image
+
+@derive(Copy, Eq)
+priv enum PlanMode { General, Down2, Down3, Up2 }
+
+priv struct FilterPlan {
+    windows: Vec<Window>,
+    weights: Vec<i32>,
+    pair_weights: Vec<i32>,
+    pair_offset: Vec<u32>,
+    has_pairs: bool,
+    mode: PlanMode,
+    int_lo: u32,
+    int_hi: u32,
+    int_count: u32,
+    int_off: u32,
+    int_sym: bool,
+    live_start: Vec<u32>,
+    ring_span: u32,
+    preserves_255: bool,
+}
+
+priv fn radius(filter: Filter) -> f64 {
+    match filter {
+        .Nearest => 0.0,
+        .Box => 0.5,
+        .Bilinear | .Hamming => 1.0,
+        .Bicubic => 2.0,
+        .Lanczos => 3.0,
+        .Mks2013 => 2.5,
+        .Mks2021 => 4.5,
+    }
+}
+
+priv fn sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let a = std.f64.PI * x
+    std.f64.sin(a) / a
+}
+
+/// The signed half-open box matters when a sample lies exactly on an edge.
+/// MKS: John Costella's Magic Kernel Sharp, 2013 and 2021 versions.
+priv fn filter_weight(filter: Filter, distance: f64) -> f64 {
+    let x = if distance < 0.0 { -distance } else { distance }
+    match filter {
+        .Nearest | .Box => if distance > -0.5 && distance <= 0.5 { 1.0 } else { 0.0 },
+        .Bilinear => if x < 1.0 { 1.0 - x } else { 0.0 },
+        .Hamming => {
+            if x == 0.0 { return 1.0 }
+            if x >= 1.0 { return 0.0 }
+            let a = std.f64.PI * x
+            std.f64.sin(a) / a * (0.54f32.to_f64() + 0.46f32.to_f64() * std.f64.cos(a))
+        },
+        .Bicubic => {
+            if x < 1.0 { ((1.5 * x - 2.5) * x) * x + 1.0 }
+            else if x < 2.0 { (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 }
+            else { 0.0 }
+        },
+        .Lanczos => if x < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 },
+        .Mks2013 => {
+            if x < 0.5 { 17.0 / 16.0 - 7.0 / 4.0 * (x * x) }
+            else if x < 1.5 { (1.0 - x) * (7.0 / 4.0 - x) }
+            else if x < 2.5 { -0.125 * (x - 2.5) * (x - 2.5) }
+            else { 0.0 }
+        },
+        .Mks2021 => {
+            if x < 0.5 { 577.0 / 576.0 - 239.0 / 144.0 * (x * x) }
+            else if x < 1.5 { 35.0 / 36.0 * (x - 1.0) * (x - 239.0 / 140.0) }
+            else if x < 2.5 { 1.0 / 6.0 * (x - 2.0) * (65.0 / 24.0 - x) }
+            else if x < 3.5 { 1.0 / 36.0 * (x - 3.0) * (x - 3.75) }
+            else if x < 4.5 { -1.0 / 288.0 * ((x - 4.5) * (x - 4.5)) }
+            else { 0.0 }
+        },
+    }
+}
+
+@inline
+priv fn win_end(win: Window) -> u32 {
+    if win.count == 0 { 0 } else { win.start + win.count }
+}
+
+priv fn supports_fast_horiz(mode: PlanMode, int_sym: bool, c: u32, off: u64, ws: [i32]) -> bool {
+    if !int_sym { return false }
+    if mode == .Down2 {
+        return (c == 2 && ws[off] == 2_097_152) || c == 4 || c == 8 || c == 10 || c == 12 || c == 18
+    }
+    if mode == .Down3 {
+        return (c == 3 && ws[off] == ws[off + 1]) || c == 5
+            || (c == 11 && ws[off + 2] == 0)
+            || (c == 17 && ws[off + 2] == 0 && ws[off + 5] == 0)
+    }
+    if mode == .Up2 {
+        return c == 1 || c == 2 || c == 4 || c == 6
+    }
+    false
+}
+
+priv fn plan_axis(src: u32, dst: u32, filter: Filter, w: u32, h: u32, pack_pairs: bool) -> FilterPlan fails { Error } {
+    let scale = src.to_f32().to_f64() / dst.to_f64()
+    let stretch = std.f64.max(1.0, scale)
+    let inverse = 1.0 / stretch
+    let reach = radius(filter) * stretch
+    let max_raw = std.num.min<u64>(src.to_u64(), 2 * reach.ceil().to_u64() + 1)
+    let capacity = dst.to_u64() * max_raw
+    // Account for weights (4B), windows (12B), vertical live_start (4B), and
+    // per-row scratch raw_f (8B) + raw_q (4B) so peak plan bytes stay <= PLAN_BYTES.
+    let live_bytes = if !pack_pairs { 4 * dst.to_u64() } else { 0 }
+    let scratch_bytes = 12 * max_raw
+    let base_bytes = capacity * 4 + 12 * dst.to_u64() + live_bytes + scratch_bytes
+    if base_bytes > PLAN_BYTES { fail Error.PixelLimit { w, h } }
+    let exact_k: u32 = if src <= 16_777_216 && dst > 0 && src.to_u64() == dst.to_u64() * 2 && scale == 2.0 {
+        2
+    } else if src <= 16_777_216 && dst > 0 && src.to_u64() == dst.to_u64() * 3 && scale == 3.0 {
+        3
+    } else {
+        0
+    }
+    let exact_up2 = src <= 16_777_216 && src > 0 && dst.to_u64() == src.to_u64() * 2 && scale == 0.5
+    let init_w_cap = if exact_k != 0 || exact_up2 { std.num.min<u64>(capacity, max_raw * 32) } else { capacity }
+    let windows: Vec<Window> = Vec.with_capacity(dst.to_u64())
+    let weights: Vec<i32> = Vec.with_capacity(init_w_cap)
+    let raw_f: Vec<f64> = Vec.with_capacity(max_raw)
+    let raw_q: Vec<i32> = Vec.with_capacity(max_raw)
+
+    let period: u32 = 0
+    if exact_k != 0 {
+        period = 1
+    } else if exact_up2 {
+        period = 2
+    } else if src <= 16_777_216 && dst > 0 && src > 0 {
+        let ga = src; let gb = dst
+        while gb != 0 { let t = ga % gb; ga = gb; gb = t }
+        let p = dst / ga
+        if p <= 32 { period = p }
+    }
+    let p_u64 = period.to_u64()
+    let p_pow2 = period != 0 && (period & (period - 1)) == 0
+    let p_mask = if p_pow2 { p_u64 - 1 } else { 0u64 }
+    let c_has = [false; 32]
+    let c_delta = [0.0f64; 32]
+    let c_raw = [0u32; 32]
+    let c_off = [0u32; 32]
+    let c_tlo = [0u32; 32]
+    let c_tcnt = [0u32; 32]
+    let c_p255 = [true; 32]
+
+    let max_count: u32 = 0
+    let preserves_255 = true
+    for out in 0..dst {
+        let center = (out.to_f64() + 0.5) * scale
+        let first = std.f64.max(0.0, center - reach + 0.5).to_u32()
+        let end = std.f64.min(src.to_f64(), center + reach + 0.5).to_u32()
+        let raw_cnt = end - first
+        let delta = first.to_f64() - center
+        let is_int = first > 0 && end < src
+        if period != 0 && is_int {
+            let slot = if p_pow2 { out.to_u64() & p_mask } else { out.to_u64() % p_u64 }
+            if c_has[slot] && delta == c_delta[slot] && raw_cnt == c_raw[slot] {
+                windows.push(Window { start: first + c_tlo[slot], offset: c_off[slot], count: c_tcnt[slot] })
+                if c_tcnt[slot] > max_count { max_count = c_tcnt[slot] }
+                if !c_p255[slot] { preserves_255 = false }
+                continue
+            }
+        }
+        raw_f.clear()
+        raw_q.clear()
+        let total: f64 = 0.0
+        for i in first..end {
+            let v = filter_weight(filter, (i.to_f64() - center + 0.5) * inverse)
+            raw_f.push(v)
+            total += v
+        }
+        let norm: i64 = 0
+        let sum_w: i64 = 0
+        for i in 0..raw_cnt.to_u64() {
+            let scaled = if total == 0.0 { 0 } else { (raw_f[i] / total * 4194304.0).round().to_i32() }
+            norm += if scaled < 0 { -scaled.to_i64() } else { scaled.to_i64() }
+            sum_w += scaled.to_i64()
+            raw_q.push(scaled)
+        }
+        if norm * 255 + 2097152 > std.i32.MAX.to_i64() { fail Error.PixelLimit { w, h } }
+        let p255 = ((255 * sum_w + 2097152) >> 22) == 255
+        if !p255 { preserves_255 = false }
+        let t_lo: u32 = 0
+        let t_hi: u32 = raw_cnt
+        while t_lo < t_hi && raw_q[t_lo.to_u64()] == 0 { t_lo += 1 }
+        while t_hi > t_lo && raw_q[(t_hi - 1).to_u64()] == 0 { t_hi -= 1 }
+        let t_cnt = t_hi - t_lo
+        let w_off = weights.len().to_u32()
+        for i in t_lo..t_hi { weights.push(raw_q[i.to_u64()]) }
+        windows.push(Window { start: first + t_lo, offset: w_off, count: t_cnt })
+        if t_cnt > max_count { max_count = t_cnt }
+        if period != 0 && is_int {
+            let slot = if p_pow2 { out.to_u64() & p_mask } else { out.to_u64() % p_u64 }
+            c_has[slot] = true; c_delta[slot] = delta; c_raw[slot] = raw_cnt; c_off[slot] = w_off
+            c_tlo[slot] = t_lo; c_tcnt[slot] = t_cnt; c_p255[slot] = p255
+        }
+    }
+    let has_c0 = c_has[0]; let c0_off = c_off[0]; let c0_tcnt = c_tcnt[0]
+    let has_c1 = c_has[1]; let c1_off = c_off[1]; let c1_tcnt = c_tcnt[1]
+
+    let mode: PlanMode = .General
+    let int_lo: u32 = 0
+    let int_hi: u32 = 0
+    let int_count: u32 = 0
+    let int_off: u32 = 0
+    let int_sym = false
+
+    if exact_k != 0 && has_c0 && c0_tcnt > 0 && dst >= 4 {
+        let lo: u32 = 0
+        while lo < dst && (windows[lo.to_u64()].offset != c0_off || windows[lo.to_u64()].count != c0_tcnt) { lo += 1 }
+        let hi = lo
+        if lo < dst {
+            let exp = windows[lo.to_u64()].start
+            while hi < dst && windows[hi.to_u64()].offset == c0_off && windows[hi.to_u64()].count == c0_tcnt && windows[hi.to_u64()].start == exp {
+                hi += 1
+                exp += exact_k
+            }
+        }
+        if hi > lo + 4 {
+            let sym = true
+            for k in 0..c0_tcnt / 2 {
+                if weights[c0_off.to_u64() + k.to_u64()] != weights[c0_off.to_u64() + (c0_tcnt - 1 - k).to_u64()] { sym = false }
+            }
+            mode = if exact_k == 2 { .Down2 } else { .Down3 }
+            int_lo = lo; int_hi = hi; int_count = c0_tcnt; int_off = c0_off
+            int_sym = sym
+        }
+    } else if exact_up2 && has_c0 && has_c1 && c0_tcnt > 0 && c0_tcnt == c1_tcnt && dst >= 8 {
+        if c0_tcnt == 1 && weights[c0_off.to_u64()] == 4194304 && weights[c1_off.to_u64()] == 4194304 {
+            let all_dup = true
+            for j in 0..src {
+                let w0 = windows[(j * 2).to_u64()]
+                let w1 = windows[(j * 2 + 1).to_u64()]
+                if w0.count != 1 || w1.count != 1 || w0.start != j || w1.start != j
+                    || weights[w0.offset.to_u64()] != 4194304 || weights[w1.offset.to_u64()] != 4194304
+                {
+                    all_dup = false
+                }
+            }
+            if all_dup {
+                mode = .Up2; int_lo = 0; int_hi = dst; int_count = 1; int_off = c0_off; int_sym = true
+            }
+        } else {
+            let rev_ok = true
+            for k in 0..c1_tcnt {
+                if weights[c1_off.to_u64() + k.to_u64()] != weights[c0_off.to_u64() + (c1_tcnt - 1 - k).to_u64()] { rev_ok = false }
+            }
+            if rev_ok {
+                let lo: u32 = 1
+                while lo + 1 < dst {
+                    let wo = windows[lo.to_u64()]
+                    let we = windows[(lo + 1).to_u64()]
+                    if wo.offset == c1_off && wo.count == c1_tcnt && we.offset == c0_off && we.count == c0_tcnt && wo.start == we.start { break }
+                    lo += 2
+                }
+                let hi = lo
+                if lo + 1 < dst {
+                    let exp = windows[lo.to_u64()].start
+                    while hi + 1 < dst {
+                        let wo = windows[hi.to_u64()]
+                        let we = windows[(hi + 1).to_u64()]
+                        if wo.offset != c1_off || wo.count != c1_tcnt || we.offset != c0_off || we.count != c0_tcnt || wo.start != exp || we.start != exp { break }
+                        hi += 2
+                        exp += 1
+                    }
+                }
+                if hi > lo + 4 {
+                    mode = .Up2; int_lo = lo; int_hi = hi; int_count = c1_tcnt; int_off = c1_off
+                    int_sym = true
+                }
+            }
+        }
+    }
+
+    // Build pair_weights whenever the horizontal axis will run the general 4-row kernel
+    // (including Down3/Up2 widths without a specialized symmetric horizontal kernel).
+    let need_pairs = pack_pairs && !supports_fast_horiz(mode, int_sym, int_count, int_off.to_u64(), weights.view_of())
+    let pair_cap = ((max_count.to_u64() + 1) / 2) * dst.to_u64() * 8
+    let pair_bytes = pair_cap * 4 + dst.to_u64() * 4
+    let do_pairs = need_pairs && max_count >= 2 && pair_bytes <= 16_777_216 && base_bytes + pair_bytes <= PLAN_BYTES
+    let p_alloc = if !do_pairs { 0u64 } else if period != 0 && dst > 16 { std.num.min<u64>(pair_cap, ((max_count.to_u64() + 1) / 2) * (p_u64 * 4 + 16) * 8) } else { pair_cap }
+    let pair_weights: Vec<i32> = Vec.with_capacity(p_alloc)
+    let pair_offset: Vec<u32> = Vec.with_capacity(if do_pairs { dst.to_u64() } else { 0 })
+    if do_pairs {
+        let cp_has = [false; 32]
+        let cp_wo = [0u32; 32]
+        let cp_wc = [0u32; 32]
+        let cp_off = [0u32; 32]
+        for out in 0..dst {
+            let win = windows[out.to_u64()]
+            if period != 0 {
+                let slot = if p_pow2 { out.to_u64() & p_mask } else { out.to_u64() % p_u64 }
+                if cp_has[slot] && win.offset == cp_wo[slot] && win.count == cp_wc[slot] {
+                    pair_offset.push(cp_off[slot]); continue
+                }
+            }
+            let w_off = win.offset.to_u64()
+            let cnt = win.count.to_u64()
+            let po_val = pair_weights.len().to_u32()
+            pair_offset.push(po_val)
+            let t: u64 = 0
+            while t + 2 <= cnt {
+                let w0 = weights[w_off + t]
+                let w1 = weights[w_off + t + 1]
+                for _ in 0..4u32 { pair_weights.push(w0) }
+                for _ in 0..4u32 { pair_weights.push(w1) }
+                t += 2
+            }
+            if t < cnt {
+                let w0 = weights[w_off + t]
+                for _ in 0..4u32 { pair_weights.push(w0) }
+                for _ in 0..4u32 { pair_weights.push(0i32) }
+            }
+            if period != 0 {
+                let slot = if p_pow2 { out.to_u64() & p_mask } else { out.to_u64() % p_u64 }
+                cp_has[slot] = true; cp_wo[slot] = win.offset; cp_wc[slot] = win.count; cp_off[slot] = po_val
+            }
+        }
+    }
+    // Leading-zero trimming can make windows[y].start non-monotonic near filter zero-crossings
+    // (e.g. Mks2013/Mks2021 upscales). Precompute the monotonic suffix minimum `live_start`
+    // and exact live ring span so streaming drivers never skip, leave unfilled, or overwrite
+    // an earlier source row that a later output row still reads.
+    let live_start: Vec<u32> = Vec.filled(if !pack_pairs { dst.to_u64() } else { 0 }, src)
+    let ring_span: u32 = max_count
+    if !pack_pairs && dst > 0 {
+        let min_s = src
+        let rev = dst.to_u64()
+        while rev > 0 {
+            rev -= 1
+            let win = windows[rev]
+            if win.count > 0 && win.start < min_s { min_s = win.start }
+            live_start[rev] = min_s
+        }
+        let max_e: u32 = 0
+        for y in 0..dst {
+            let yu = y.to_u64()
+            let e = win_end(windows[yu])
+            if e > max_e { max_e = e }
+            let hi_e = if mode == .Up2 && y + 1 < dst {
+                std.num.max<u32>(max_e, win_end(windows[yu + 1]))
+            } else {
+                max_e
+            }
+            let ls = live_start[yu]
+            if hi_e > ls && hi_e - ls > ring_span { ring_span = hi_e - ls }
+        }
+    }
+    FilterPlan {
+        windows, weights, pair_weights, pair_offset, has_pairs: do_pairs,
+        mode, int_lo, int_hi, int_count, int_off, int_sym, live_start, ring_span, preserves_255,
+    }
+}

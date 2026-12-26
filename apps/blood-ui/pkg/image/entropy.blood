@@ -1,0 +1,232 @@
+namespace image.entropy
+
+/// Packed LSB-first canonical codes shared by the PNG residual and VP8L
+/// writers. A singleton alphabet has one length to describe, but consumes
+/// no bits per pixel. Otherwise the low nibble is the code's bit count.
+@derive(Copy)
+pub struct Codes {
+    words: [u32; 280],
+    single: Option<u32>,
+}
+
+@inline
+pub fn reverse_code(bits: u32, length: u32) -> u32 {
+    let code: u32 = 0
+    for i in 0..length { code = (code << 1) | ((bits >> i) & 1) }
+    code
+}
+
+/// One stable 8-bit LSD radix pass over the live leaf indices.
+priv fn radix_pass(src: [u32; 280], mut dst: [u32; 280], count: u32, weights: [u64; 559], shift: u32) {
+    let counts = [0u32; 256]
+    let sh = shift.to_u64()
+    for k in 0..count {
+        let bucket = (weights[src[k]] >> sh) & 255u64
+        counts[bucket] += 1
+    }
+    let total: u32 = 0
+    for b in 0..256u32 {
+        let c = counts[b]
+        counts[b] = total
+        total += c
+    }
+    for k in 0..count {
+        let node = src[k]
+        let bucket = (weights[node] >> sh) & 255u64
+        dst[counts[bucket]] = node
+        counts[bucket] += 1
+    }
+}
+
+/// The largest alphabet has 280 leaves / 559 nodes. Internal nodes follow
+/// both children so one backwards walk assigns all depths. Leaves are
+/// radix-sorted by weight and merged through two sorted queues, so each
+/// tree build is O(n) rather than rescanning the active set per pop.
+/// If a code is too long, halve the weights, keeping every live symbol.
+/// The balanced end of that sequence always fits (19 symbols at 7 bits,
+/// or 280 at 15 bits).
+pub fn canonical(freq: [u32], limit: u32) -> Codes
+    requires freq.len() <= 280 && limit >= 1 && limit <= 15
+{
+    let n = freq.len().to_u32()
+    let weight = [0u64; 559]
+    let live: u32 = 0
+    for i in 0..n {
+        let w = freq[i]
+        weight[i] = w.to_u64()
+        if w != 0 { live += 1 }
+    }
+    assert live <= (1u32 << limit)
+    let length = [0u32; 559]
+    let words = [0u32; 280]
+    while true {
+        let order = [0u32; 280]
+        let scratch = [0u32; 280]
+        let count: u32 = 0
+        for i in 0..n {
+            if weight[i] != 0 {
+                order[count] = i
+                count += 1
+            }
+        }
+        if count < 2 {
+            let single: u32 = if count == 1 { order[0] } else { 0 }
+            return Codes { words, single: .Some(single) }
+        }
+        radix_pass(order, mut scratch, count, weight, 0)
+        radix_pass(scratch, mut order, count, weight, 8)
+        radix_pass(order, mut scratch, count, weight, 16)
+        radix_pass(scratch, mut order, count, weight, 24)
+        let parent = [0u32; 559]
+        let queue = [0u32; 280]
+        let leaf: u32 = 0
+        let head: u32 = 0
+        let tail: u32 = 0
+        let next = n
+        let remaining = count
+        while remaining > 1 {
+            let take_a = leaf < count && (head == tail || weight[order[leaf]] <= weight[queue[head]])
+            let a: u32 = if take_a {
+                let node = order[leaf]
+                leaf += 1
+                node
+            } else {
+                let node = queue[head]
+                head += 1
+                node
+            }
+            let take_b = leaf < count && (head == tail || weight[order[leaf]] <= weight[queue[head]])
+            let b: u32 = if take_b {
+                let node = order[leaf]
+                leaf += 1
+                node
+            } else {
+                let node = queue[head]
+                head += 1
+                node
+            }
+            parent[a] = next
+            parent[b] = next
+            weight[next] = weight[a] + weight[b]
+            queue[tail] = next
+            tail += 1
+            next += 1
+            remaining -= 1
+        }
+        let longest: u32 = 0
+        let cursor = next
+        while cursor != 0 {
+            cursor -= 1
+            length[cursor] = if parent[cursor] == 0 { 0 } else { length[parent[cursor]] + 1 }
+            if length[cursor] > longest { longest = length[cursor] }
+        }
+        if longest <= limit { break }
+        for i in 0..n { weight[i] = (weight[i] + 1) / 2 }
+    }
+    let starts = [0u32; 16]
+    for i in 0..n {
+        let bits = length[i]
+        if bits != 0 { starts[bits] += 1 }
+    }
+    let first: u32 = 0
+    for i in 1..16u32 {
+        let count = starts[i]
+        starts[i] = first
+        first = (first + count) << 1
+    }
+    for i in 0..n {
+        let bits = length[i]
+        if bits != 0 {
+            words[i] = (reverse_code(starts[bits], bits) << 4) | bits
+            starts[bits] += 1
+        }
+    }
+    Codes { words, single: .None }
+}
+
+pub struct Writer {
+    priv bytes: Vec<u8>,
+    priv acc: u64 = 0,
+    priv used: u64 = 0,
+}
+
+pub fn Writer.new(capacity: u64) -> Writer {
+    Writer { bytes: Vec.with_capacity_u8(capacity), acc: 0, used: 0 }
+}
+
+pub fn Writer.push_bytes(mut w: Writer, data: [u8])
+    requires w.used == 0
+{
+    w.bytes.push_bytes(data)
+}
+
+/// Flush whole pending bytes into the backing buffer and return `(bytes, acc, used)` with `used < 8`.
+pub fn Writer.flush_parts(move w: Writer) -> (Vec<u8>, u64, u64) {
+    let bytes = move w.bytes
+    let acc = w.acc
+    let used = w.used
+    while used >= 8 {
+        bytes.push((acc & 255).to_u8())
+        acc >>= 8
+        used -= 8
+    }
+    (move bytes, acc, used)
+}
+
+/// Reassemble a writer from a byte buffer and at most seven trailing bits.
+pub fn Writer.from_parts(move bytes: Vec<u8>, acc: u64, used: u64) -> Writer
+    requires used < 8
+{
+    Writer { bytes: move bytes, acc: acc & ((1u64 << used) - 1u64), used }
+}
+
+/// Insert at most 60 bits. When a word fills, the spill consists only
+/// of high bits from this insertion. The shift is then in 1..60, even
+/// for an exact fill; no shift by 64 or intermediate padding is needed.
+@inline
+@overflow(wrap)
+priv fn Writer.append(mut w: Writer, value: u64, width: u64)
+    requires width <= 60
+{
+    let live = w.used
+    w.acc |= value << live
+    w.used += width
+    if w.used >= 64 {
+        w.bytes.push_u64_le(w.acc)
+        w.acc = value >> (64 - live)
+        w.used -= 64
+    }
+}
+
+@inline
+pub fn Writer.put(mut w: Writer, value: u32, width: u32)
+    requires width <= 60
+{
+    let bits = width.to_u64()
+    w.append(value.to_u64() & ((1u64 << bits) - 1u64), bits)
+}
+
+@inline
+pub fn Writer.code(mut w: Writer, packed: u32) {
+    w.put(packed >> 4, packed & 15)
+}
+
+/// Pack the two halves independently. Four codes of up to 15 bits
+/// share one reservoir update, for both PNG and lossless WebP.
+@inline
+@overflow(wrap)
+pub fn Writer.quad(mut w: Writer, a: u32, b: u32, c: u32, d: u32) {
+    let lo = (a >> 4) | ((b >> 4) << (a & 15))
+    let hi = (c >> 4) | ((d >> 4) << (c & 15))
+    let n = (a & 15) + (b & 15)
+    let width = n + (c & 15) + (d & 15)
+    w.append(lo.to_u64() | (hi.to_u64() << n), width.to_u64())
+}
+
+pub fn Writer.finish(move w: Writer) -> Vec<u8> {
+    let (bytes, acc, used) = w.flush_parts()
+    if used > 0 {
+        bytes.push((acc & 255).to_u8())
+    }
+    move bytes
+}

@@ -453,7 +453,7 @@ fn centered_job(text: &str, size: f32, col: Color32, width: f32, rows: usize) ->
 
 impl App {
     /// Группа сборки для сетки: первая не «Избранное» (её id в движке — `group:favorites`), иначе "" — «Без группы».
-    fn group_of(&self, inst: &Inst) -> String {
+    pub(crate) fn group_of(&self, inst: &Inst) -> String {
         if crate::horizon::is_horizon(&inst.id) {
             return "horizon".into();
         }
@@ -464,7 +464,7 @@ impl App {
             .unwrap_or_default()
     }
 
-    fn group_name(&self, id: &str) -> String {
+    pub(crate) fn group_name(&self, id: &str) -> String {
         if id.is_empty() {
             return "Без группы".into();
         }
@@ -476,7 +476,7 @@ impl App {
         self.prefs.prism_sel.as_deref().and_then(|id| self.inst(id)).or(self.instances.first()).cloned()
     }
 
-    fn select(&mut self, id: &str) {
+    pub(crate) fn select(&mut self, id: &str) {
         if self.prefs.prism_sel.as_deref() != Some(id) {
             self.prefs.prism_sel = Some(id.to_string());
             crate::prefs::save(&self.prefs);
@@ -776,7 +776,7 @@ impl App {
     }
 
     /// Действия сборки: 0 запустить/остановить, 1 изменить, 2 группа, 3 папка, 4 экспорт, 5 копия, 6 удалить.
-    fn prism_action(&mut self, ui: &Ui, id: &str, k: u8) {
+    pub(crate) fn prism_action(&mut self, ui: &Ui, id: &str, k: u8) {
         match k {
             0 => self.play(ui, id),
             1 => self.go(ui, Page::Instance(id.to_string())),

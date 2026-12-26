@@ -202,19 +202,24 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::build(&cc.egui_ctx)
+    }
+
+    /// Состояние лаунчера без окна: им же пользуется мост к окну на Blood (bridge.rs).
+    pub fn build(ctx: &egui::Context) -> Self {
         let mut prefs = crate::prefs::load();
         // для скриншотов и проверки: TL_PRESET=<id> — включить макет при старте (без сохранения)
         let mut font_pending = false;
         if let Some(pr) = std::env::var("TL_PRESET").ok().and_then(|id| crate::look::preset(&id)) {
-            crate::look::FONTS.start(&cc.egui_ctx);
+            crate::look::FONTS.start(ctx);
             font_pending = !crate::look::apply_preset(&mut prefs, pr);
         }
-        crate::look::apply(&cc.egui_ctx, &prefs);
+        crate::look::apply(ctx, &prefs);
         if prefs.scale != 1.0 {
-            cc.egui_ctx.set_zoom_factor(prefs.scale);
+            ctx.set_zoom_factor(prefs.scale);
         }
-        egui_extras::install_image_loaders(&cc.egui_ctx);
-        cc.egui_ctx.include_bytes(crate::backend::SFATM_ICON, crate::backend::SFATM_ICON_BYTES);
+        egui_extras::install_image_loaders(ctx);
+        ctx.include_bytes(crate::backend::SFATM_ICON, crate::backend::SFATM_ICON_BYTES);
         let page = match std::env::var("TL_PAGE").as_deref() {
             Ok("library") => Page::Library,
             Ok("browse") => Page::Browse,
@@ -226,7 +231,7 @@ impl App {
         };
         let tab: usize = std::env::var("TL_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         Self {
-            be: Backend::new(cc.egui_ctx.clone()),
+            be: Backend::new(ctx.clone()),
             ready: false,
             init_error: None,
             page,
@@ -332,7 +337,7 @@ impl App {
     }
 
     /// Макет со шрифтом системы ждал списка шрифтов — применить, когда список готов.
-    fn resolve_pending_font(&mut self, ctx: &egui::Context) {
+    pub(crate) fn resolve_pending_font(&mut self, ctx: &egui::Context) {
         if !self.font_pending {
             return;
         }
@@ -497,7 +502,7 @@ impl App {
         self.default_user.and_then(|d| self.accounts.iter().find(|a| a.id == d)).or(self.accounts.first())
     }
 
-    fn handle_msgs(&mut self, ctx: &egui::Context, now: f64) {
+    pub(crate) fn handle_msgs(&mut self, ctx: &egui::Context, now: f64) {
         while let Ok(m) = self.be.rx.try_recv() {
             match m {
                 Msg::Ready => {
@@ -835,7 +840,7 @@ impl App {
         !self.running.is_empty() && self.perf.as_ref().is_none_or(|p| p.s.pause_ui_while_playing)
     }
 
-    fn tick(&mut self, ui: &Ui) {
+    pub(crate) fn tick(&mut self, ui: &Ui) {
         let now = Self::now(ui);
         self.handle_msgs(&ui.ctx().clone(), now);
         if self.ready {

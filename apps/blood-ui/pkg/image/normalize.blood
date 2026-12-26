@@ -1,0 +1,122 @@
+namespace image
+
+pub fn base64_len(byte_len: u64) -> u64 {
+    std.enc.base64_encoded_len(byte_len, std.enc.Base64.Standard)
+}
+
+@derive(Copy)
+pub struct CandidateSize {
+    w: u32,
+    h: u32,
+}
+
+priv fn size_error(bytes: [u8], w: u32, h: u32) -> NormalizeResult {
+    NormalizeResult.SizeError { w, h, input_base64_bytes: base64_len(bytes.len) }
+}
+
+pub fn next_candidate_size(previous: CandidateSize) -> CandidateSize {
+    CandidateSize {
+        w: if previous.w == 1 { 1 } else { (previous.w.to_u64() * 3 / 4).to_u32() },
+        h: if previous.h == 1 { 1 } else { (previous.h.to_u64() * 3 / 4).to_u32() },
+    }
+}
+
+priv fn has_transparency(source: view Image) -> bool {
+    let columns = if source.w < 64 { source.w } else { 64 }
+    let rows = if source.h < 64 { source.h } else { 64 }
+    let transparent: u32 = 0
+    for row in 0..rows {
+        let y = ((2 * row.to_u64() + 1) * source.h.to_u64() / (2 * rows.to_u64())).to_u32()
+        for column in 0..columns {
+            let x = ((2 * column.to_u64() + 1) * source.w.to_u64() / (2 * columns.to_u64())).to_u32()
+            if source.pixels[(y.to_u64() * source.w.to_u64() + x.to_u64()) * 4 + 3] < 250 { transparent += 1 }
+        }
+    }
+    transparent * 100 > columns * rows * 5
+}
+
+priv fn jpeg_under_limit(source: view Image, qualities: [u32], budget: u64) -> Option<Vec<u8>> fails { Error } {
+    for quality in qualities {
+        let bytes = jpeg_encode(source, quality)?
+        if base64_len(bytes.len()) <= budget { return .Some(move bytes) }
+    }
+    .None
+}
+
+/// All quality attempts share one matte. Opaque input never needs another raster.
+priv fn jpeg_candidate(source: view Image, background: u32, qualities: [u32], budget: u64) -> Option<Vec<u8>> fails { Error } {
+    if source.w > 65535 || source.h > 65535 { return .None }
+    if opaque_pixels(source.pixels) { return jpeg_under_limit(source, qualities, budget)? }
+    let matte = flatten_rgba(source, background)?
+    jpeg_under_limit(matte, qualities, budget)?
+}
+
+priv fn normalize_valid(bytes: [u8], limits: Limits) -> NormalizeResult fails { Error } {
+    let caps = Caps { max_pixels: limits.max_pixels, max_chunks: limits.max_chunks }
+    let source = image_source(bytes, caps)?
+    let format = source.header.format
+    let decoded = decode_source(bytes, move source, caps, .ImageRs)?
+    let fits = decoded.w <= limits.max_width && decoded.h <= limits.max_height && base64_len(bytes.len) <= limits.max_base64_bytes
+    let small_png = base64_len(bytes.len) <= 384 * 1024 || decoded.w.to_u64() * decoded.h.to_u64() <= 256 * 256
+    if fits && (!limits.auto_resize || format != .Png || small_png) { return .Unchanged }
+    if !limits.auto_resize || limits.max_width == 0 || limits.max_height == 0 { return size_error(bytes, decoded.w, decoded.h) }
+    let transparent = format != .Jpeg && has_transparency(decoded)
+    if fits {
+        if transparent { return .Unchanged }
+        if jpeg_candidate(decoded, limits.background, [80], base64_len(bytes.len) - 1)? is .Some(jpeg) {
+            return .Content { bytes: move jpeg, mime: "image/jpeg" }
+        }
+        return .Unchanged
+    }
+    let scale = std.f64.min(1.0, std.f64.min(limits.max_width.to_f64() / decoded.w.to_f64(), limits.max_height.to_f64() / decoded.h.to_f64()))
+    let initial_w = (decoded.w.to_f64() * scale).round().to_u32()
+    let initial_h = (decoded.h.to_f64() * scale).round().to_u32()
+    let size = CandidateSize {
+        w: if initial_w < 1 { 1 } else { initial_w },
+        h: if initial_h < 1 { 1 } else { initial_h },
+    }
+    for attempt in 0..32 {
+        if attempt != 0 {
+            let next = next_candidate_size(size)
+            if size.w == next.w && size.h == next.h { break }
+            size = next
+        }
+        let resized_result: Result<Image, Error> = try { .Ok(resize_with_cap(decoded, size.w, size.h, limits.max_pixels)?) } catch { err => .Err(err) }
+        let resized = match move resized_result {
+            .Ok { value } => value,
+            .Err { error } => match error {
+                .PixelLimit { .. } => continue,
+                _ => fail error,
+            },
+        }
+        let png_first = transparent || size.w.to_u64() * size.h.to_u64() <= 256 * 256
+        for encoder in 0..2u32 {
+            if png_first && encoder == 1 || !png_first && encoder == 0 {
+                if jpeg_candidate(resized, limits.background, [80, 70, 55, 40], limits.max_base64_bytes)? is .Some(jpeg) {
+                    return .Content { bytes: move jpeg, mime: "image/jpeg" }
+                }
+            } else {
+                let png_result: Result<Vec<u8>, Error> = try { .Ok(png_encode(resized)?) } catch { err => .Err(err) }
+                match move png_result {
+                    .Ok { value } => {
+                        let png = value
+                        if base64_len(png.len()) <= limits.max_base64_bytes { return .Content { bytes: move png, mime: "image/png" } }
+                    },
+                    .Err { error } => match error {
+                        .PixelLimit { .. } => { let _ignored = error },
+                        _ => fail error,
+                    },
+                }
+            }
+        }
+    }
+    size_error(bytes, decoded.w, decoded.h)
+}
+
+pub fn normalize(bytes: [u8], limits: Limits) -> NormalizeResult {
+    try { normalize_valid(bytes, limits)? } catch {
+        Error.PixelLimit { w, h } => size_error(bytes, w, h),
+        Error.Malformed => .DecodeError,
+        Error.Unsupported => .Unsupported,
+    }
+}

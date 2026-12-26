@@ -67,9 +67,14 @@ impl App {
 				TEXT_DIM(),
 			);
 		}
+		let now = ctx.input(|i| i.time);
+		self.take_files(now, dropped.iter().map(|f| f.path().to_path_buf()).collect());
+	}
+
+	/// Разобрать брошенные в окно файлы: сборки — на импорт, моды — в окно «Добавить моды».
+	pub(crate) fn take_files(&mut self, now: f64, paths: Vec<PathBuf>) {
 		let mut unsupported = 0;
-		for file in dropped {
-			let path = file.path().to_path_buf();
+		for path in paths {
 			match classify(&path) {
 				DropKind::Pack => {
 					self.be.import_pack_path(path, self.prefs.cf_key.clone())
@@ -89,7 +94,7 @@ impl App {
 			}
 		}
 		if unsupported > 0 {
-			self.toasts.push(Toast { text: format!("Не поддерживается файлов: {unsupported}. Перетащите .mrpack, .zip, .jar или папку сборки."), error: true, born: ctx.input(|i| i.time) });
+			self.toasts.push(Toast { text: format!("Не поддерживается файлов: {unsupported}. Перетащите .mrpack, .zip, .jar или папку сборки."), error: true, born: now });
 		}
 	}
 

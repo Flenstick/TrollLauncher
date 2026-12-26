@@ -1,0 +1,131 @@
+namespace image.jpeg
+
+/// Huffman entry layout: low 16 bits hold the signed EXTEND value when
+/// packed, bits 16..23 the symbol byte, bits 24..27 the consumed bit count
+/// (code plus payload when packed, code length otherwise; 16 is stored as 0
+/// because no entry consumes zero bits), and bit 28 marks an unpacked entry
+/// whose payload still follows in the stream. Packed entries leave the high
+/// nibble clear so `entry >> 24` yields consumed bits without a mask. The
+/// primary table's unfilled slots and subtable pointers set bit 31, and
+/// subtables also set bit 30.
+pub const HUFF_UNPACKED: u32 = 0x1000_0000
+pub const HUFF_SUBTABLE: u32 = 0x4000_0000
+pub const HUFF_SLOW: u32 = 0x8000_0000
+
+pub const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// ZIGZAG padded with 63 so a malformed overrun clamps without a branch,
+/// and masked to 63 by the reader so the coefficient slot is statically safe.
+pub const NATURAL_PAD: [u8; 128] = {
+    let out = [63; 128]
+    for i in 0..64 { out[i] = ZIGZAG[i] }
+    out
+}
+
+@derive(Copy)
+pub struct Metadata {
+    w: u32,
+    h: u32,
+    max_h: u32,
+    max_v: u32,
+    restart_interval: u32,
+    adobe_transform: u8,
+    has_adobe: bool,
+    has_jfif: bool,
+    rgb_component_ids: bool,
+    scanned: u32,
+    progressive: bool,
+}
+
+/// Single- or two-symbol 11-bit baseline AC lookup tables (`fast_ac_n` and `fast_ac`).
+/// `fast_ac_n[w]` holds total consumed bits (1..11), or 0 for unpacked/long entries.
+/// `fast_ac[w]`: bits 0..15 = val1 (i16), 16..31 = val2 (i16), 32..39 = off1 (run1 or 128),
+/// 40..47 = off2 (run1 + 1 + run2 or 128), 48..55 = dk (k advance; 128 + run1 + 1 for sym+EOB,
+/// 192 for bare EOB).
+/// NATURAL_PAD2 maps 0..64 -> ZIGZAG, 64..128 -> 63 (clamped overrun), 128..256 -> 64 (dummy).
+pub const NATURAL_PAD2: [u8; 256] = {
+    let out = [64; 256]
+    for i in 0..128 { out[i] = NATURAL_PAD[i] }
+    out
+}
+
+pub struct Huffman {
+    present: bool,
+    counts: [u8; 17],
+    symbols: Vec<u8>,
+    prefix: [u32; 1024] = [0; 1024],
+    secondary: [u32; 512] = [0; 512],
+    fast_ac_n: [u8; 2048] = [0; 2048],
+    fast_ac: [u64; 2048] = [0; 2048],
+    safe_k: u32 = 48,
+    maxcode: [i32; 17] = [-1; 17],
+    valoffset: [i32; 17] = [0; 17],
+    built: bool = false,
+}
+
+pub fn Huffman.empty() -> Huffman {
+    Huffman { present: false, counts: [0; 17], symbols: [] }
+}
+
+pub struct Component {
+    id: u8,
+    h: u32,
+    v: u32,
+    tq: u32,
+    quant: [u16; 64],
+    quant_latched: bool,
+    actual_x: u32,
+    actual_y: u32,
+    alloc_x: u32,
+    alloc_y: u32,
+    coeffs: Vec<i16>,
+    plane: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct ScanComponent {
+    index: u32,
+    dc: u32,
+    ac: u32,
+}
+
+@derive(Copy)
+pub struct Segment {
+    start: u64,
+    end: u64,
+}
+
+pub struct Scan {
+    components: Vec<ScanComponent>,
+    ss: u32,
+    se: u32,
+    ah: u32,
+    al: u32,
+}
+
+@derive(Copy)
+pub struct Bits {
+    at: u64,
+    buffer: u64,
+    count: u64,
+}
+
+pub fn ceil_div(value: u32, divisor: u32) -> u32 {
+    if value == 0 { 0 } else { 1 + (value - 1) / divisor }
+}
+
+pub fn scaled_dimension(value: u32, scale: u32) -> u32 {
+    if value == 0 || scale == 0 { return 0 }
+    let out: u64 = (value.to_u64() * scale.to_u64() + 7u64) / 8u64
+    assert out <= std.u32.MAX.to_u64()
+    out.to_u32()
+}

@@ -1,0 +1,475 @@
+namespace image
+
+/// Q14 Lanczos keeps premultiplied channels in full precision through both
+/// passes. Integer weights and partial sums are exactly representable in f64;
+/// opaque and bounded-norm translucent rasters run end-to-end in 256-bit
+/// `i16x16.madd` (`VPMADDWD`) with exact split `(lo16, hi)` accumulation, and
+/// exact-2x downscales interleave adjacent source rows into pair slots so every
+/// horizontal and vertical multiply-add lowers to a single `VPMADDWD`.
+/// Exception: opaque exact-2x downscales (`out_w >= 8`, `out_h >= 8`,
+/// `out_w <= 131_072`) quantize the horizontal pass to centered Q7 (within 1 of
+/// exact Q28).
+pub struct Kernel {
+    windows: Vec<Window>,
+    weights: Vec<f64>,
+    weights_i16: Vec<i16>,
+    quad_weights: Vec<i16>,
+    quad_offset: Vec<u32>,
+    max_count: u32,
+    max_norm: u64,
+    i16_ok: bool,
+    has_quads: bool,
+}
+
+@inline
+pub fn push_quad16(mut dst: Vec<i16>, w0: i16, w1: i16, w2: i16, w3: i16) {
+    for _ in 0..4u32 {
+        dst.push(w0)
+        dst.push(w1)
+    }
+    for _ in 0..4u32 {
+        dst.push(w2)
+        dst.push(w3)
+    }
+}
+
+priv fn lanczos(value: f64) -> f64 {
+    let x = if value < 0.0 { -value } else { value }
+    if x < 0.00000001 { return 1.0 }
+    if x >= 3.0 { return 0.0 }
+    let pix = std.f64.PI * x
+    (std.f64.sin(pix) / pix) * (std.f64.sin(pix / 3.0) / (pix / 3.0))
+}
+
+@derive(Copy, Eq)
+pub enum KernelPack { None, Quads16 }
+
+/// An axis plan is bounded independently of the raster: a very long
+/// one-pixel strip can otherwise allocate more for weights than for pixels.
+/// Account for `weights` (8B), `weights_i16` (2B), and `windows` (12B) up front.
+@overflow(wrap)
+pub fn kernel(src: u32, dst: u32, w: u32, h: u32, pack: KernelPack) -> Kernel fails { Error } {
+    let scale = src.to_f64() / dst.to_f64()
+    let stretch = std.f64.max(1.0, scale)
+    let support = stretch * 3.0
+    let max_taps = std.num.min<u64>(src.to_u64(), 2 * support.ceil().to_u64() + 1)
+    let capacity = if src == dst { 1 } else { dst.to_u64() * max_taps }
+    let base_bytes = capacity * 10 + dst.to_u64() * 12
+    if base_bytes > PLAN_BYTES { fail Error.PixelLimit { w, h } }
+    let windows: Vec<Window> = Vec.with_capacity(dst.to_u64())
+    if src == dst {
+        for i in 0..dst { windows.push(Window { start: i, offset: 0, count: 1 }) }
+        return Kernel {
+            windows, weights: [16384.0], weights_i16: [16384i16],
+            quad_weights: [], quad_offset: [],
+            max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+        }
+    }
+    // Rational ratios with small reduced period P = dst / gcd(src, dst) <= 32 share interior phases;
+    // reuse is guarded by exact `delta == c_delta[slot]` and refreshes on ULP-boundary drift.
+    let period: u32 = 0
+    if src > 0 && dst > 0 {
+        let ga = src; let gb = dst
+        while gb != 0 { let t = ga % gb; ga = gb; gb = t }
+        let p = dst / ga
+        if p <= 32 { period = p }
+    }
+    let p_u64 = period.to_u64()
+    let p_pow2 = period != 0 && (period & (period - 1)) == 0
+    let p_mask = if p_pow2 { p_u64 - 1 } else { 0u64 }
+    let c_has = [false; 32]
+    let c_off = [0u32; 32]
+    let c_cnt = [0u32; 32]
+    let c_delta = [0.0f64; 32]
+    let alloc_cap = if period != 0 && dst > 16 { std.num.min<u64>(capacity, (p_u64 * 4 + 16) * max_taps) } else { capacity }
+    let weights: Vec<f64> = Vec.with_capacity(alloc_cap)
+    let weights_i16: Vec<i16> = Vec.with_capacity(alloc_cap)
+    let max_count: u32 = 0
+    let max_norm: u64 = 0
+    let i16_ok = true
+    for out in 0..dst {
+        let center = (out.to_f64() + 0.5) * scale - 0.5
+        let center = std.f64.max(0.0, std.f64.min(center, (src - 1).to_f64()))
+        let first = std.f64.max(0.0, center - support).ceil().to_u32()
+        let last = std.f64.min((src - 1).to_f64(), center + support).floor().to_u32()
+        let count = last + 1 - first
+        let delta = first.to_f64() - center
+        let is_int = first > 0 && last + 1 < src
+        if period != 0 && is_int {
+            let slot = if p_pow2 { out.to_u64() & p_mask } else { out.to_u64() % p_u64 }
+            if c_has[slot] && count == c_cnt[slot] && delta == c_delta[slot] {
+                windows.push(Window { start: first, offset: c_off[slot], count })
+                continue
+            }
+        }
+        let start = weights.len()
+        windows.push(Window { start: first, offset: start.to_u32(), count })
+        let total: f64 = 0.0
+        for i in first..last + 1 {
+            let tap = lanczos((i.to_f64() - center) / stretch)
+            total += tap
+            weights.push(tap)
+        }
+        let sum: i32 = 0
+        let residual: f64 = 0.0
+        let norm: u64 = 0
+        for i in start..weights.len() {
+            let ideal = weights[i] / total * 16384.0 + residual
+            let weight = if i + 1 == weights.len() { 16384 - sum } else { ideal.round().to_i32() }
+            weights[i] = weight.to_f64()
+            if weight < -32768 || weight > 32767 { i16_ok = false }
+            weights_i16.push(weight.to_i16())
+            norm += (if weight < 0 { -weight } else { weight }).to_u64()
+            sum += weight
+            residual = ideal - weight.to_f64()
+        }
+        if count > max_count { max_count = count }
+        if norm > max_norm { max_norm = norm }
+        if period != 0 && is_int {
+            let slot = if p_pow2 { out.to_u64() & p_mask } else { out.to_u64() % p_u64 }
+            c_has[slot] = true; c_off[slot] = start.to_u32(); c_cnt[slot] = count; c_delta[slot] = delta
+        }
+    }
+    let quad_cap = ((max_count.to_u64() + 3) / 4) * dst.to_u64() * 16
+    let quad_bytes = quad_cap * 2 + dst.to_u64() * 4
+    let do_quads = pack == .Quads16 && i16_ok && max_norm <= 500_000 && max_count >= 1
+        && quad_bytes <= 16_777_216 && base_bytes + quad_bytes <= PLAN_BYTES
+    let q_alloc = if !do_quads { 0u64 } else if period != 0 && dst > 16 { std.num.min<u64>(quad_cap, ((max_count.to_u64() + 3) / 4) * (p_u64 * 4 + 16) * 16) } else { quad_cap }
+    let quad_weights: Vec<i16> = Vec.with_capacity(q_alloc)
+    let quad_offset: Vec<u32> = Vec.with_capacity(if do_quads { dst.to_u64() } else { 0 })
+    if do_quads {
+        let cq_has = [false; 32]
+        let cq_wo = [0u32; 32]
+        let cq_wc = [0u32; 32]
+        let cq_off = [0u32; 32]
+        for out in 0..dst {
+            let win = windows[out.to_u64()]
+            if period != 0 {
+                let slot = if p_pow2 { out.to_u64() & p_mask } else { out.to_u64() % p_u64 }
+                if cq_has[slot] && win.offset == cq_wo[slot] && win.count == cq_wc[slot] {
+                    quad_offset.push(cq_off[slot]); continue
+                }
+            }
+            let w_off = win.offset.to_u64()
+            let cnt = win.count.to_u64()
+            let qo = quad_weights.len().to_u32()
+            quad_offset.push(qo)
+            let t: u64 = 0
+            while t + 4 <= cnt {
+                push_quad16(
+                    mut quad_weights,
+                    weights_i16[w_off + t], weights_i16[w_off + t + 1],
+                    weights_i16[w_off + t + 2], weights_i16[w_off + t + 3],
+                )
+                t += 4
+            }
+            let rem = cnt - t
+            if rem == 1 {
+                push_quad16(mut quad_weights, weights_i16[w_off + t], 0, 0, 0)
+            } else if rem == 2 {
+                push_quad16(mut quad_weights, weights_i16[w_off + t], weights_i16[w_off + t + 1], 0, 0)
+            } else if rem == 3 {
+                push_quad16(mut quad_weights, weights_i16[w_off + t], weights_i16[w_off + t + 1], weights_i16[w_off + t + 2], 0)
+            }
+            if period != 0 {
+                let slot = if p_pow2 { out.to_u64() & p_mask } else { out.to_u64() % p_u64 }
+                cq_has[slot] = true; cq_wo[slot] = win.offset; cq_wc[slot] = win.count; cq_off[slot] = qo
+            }
+        }
+    }
+    Kernel {
+        windows, weights, weights_i16, quad_weights, quad_offset,
+        max_count, max_norm, i16_ok, has_quads: do_quads,
+    }
+}
+
+priv fn round_div(value: i64, divisor: i64) -> i64 {
+    if value < 0 { return -((-value + divisor / 2) / divisor) }
+    (value + divisor / 2) / divisor
+}
+
+priv fn clamp(value: i64) -> u8 {
+    if value < 0 { 0 } else if value > 255 { 255 } else { value.to_u8() }
+}
+
+/// 16 MiB of row scratch (cached rows plus the accumulator row), so an extreme aspect
+/// (say 100000x1) cannot allocate work proportional to the output width.
+priv const WORK_BUDGET: u64 = 16_777_216
+
+/// One source row as float channel values: `[r, g, b, a]` per pixel, colour
+/// premultiplied by alpha (opaque rows keep the raw colour and a zero alpha lane,
+/// matching the factor-255 emission).
+@overflow(wrap)
+priv fn premultiply_row(pixels: [u8], row_at: u64, x_start: u32, x_count: u32, opaque: bool, mut pm: [f64]) {
+    let p: u64 = x_start.to_u64() * 4
+    let end = p + x_count.to_u64() * 4
+    let safe = end <= pm.len && row_at <= pixels.len && end <= pixels.len - row_at
+    if safe {
+        if opaque {
+            while p < end {
+                let at = row_at + p
+                pm[p] = pixels[at].to_f64()
+                pm[p + 1] = pixels[at + 1].to_f64()
+                pm[p + 2] = pixels[at + 2].to_f64()
+                pm[p + 3] = 0.0
+                p += 4
+            }
+        } else {
+            while p < end {
+                let at = row_at + p
+                let alpha = pixels[at + 3].to_f64()
+                pm[p] = pixels[at].to_f64() * alpha
+                pm[p + 1] = pixels[at + 1].to_f64() * alpha
+                pm[p + 2] = pixels[at + 2].to_f64() * alpha
+                pm[p + 3] = alpha
+                p += 4
+            }
+        }
+        return
+    }
+    while p < end {
+        let at = row_at + p
+        if opaque {
+            pm[p] = pixels[at].to_f64()
+            pm[p + 1] = pixels[at + 1].to_f64()
+            pm[p + 2] = pixels[at + 2].to_f64()
+            pm[p + 3] = 0.0
+        } else {
+            let alpha = pixels[at + 3].to_f64()
+            pm[p] = pixels[at].to_f64() * alpha
+            pm[p + 1] = pixels[at + 1].to_f64() * alpha
+            pm[p + 2] = pixels[at + 2].to_f64() * alpha
+            pm[p + 3] = alpha
+        }
+        p += 4
+    }
+}
+
+/// The horizontal pass for output columns `first_out .. first_out + bw`: a 4-lane
+/// dot product per pixel held in one vector register, walked by contiguous tap.
+@overflow(wrap)
+priv fn horizontal_row(pm: [f64], horizontal: view Kernel, first_out: u32, bw: u32, mut cache_row: [f64]) {
+    let weights = horizontal.weights.view_of()
+    let windows = horizontal.windows.view_of()
+    for ox in 0..bw {
+        let window = windows[first_out + ox]
+        let tap_at = window.offset.to_u64()
+        let count = window.count.to_u64()
+        let p = window.start.to_u64() * 4
+        let i: u64 = 0
+        let acc = std.simd.f64x4.splat(0.0)
+        while i < count {
+            let sample = std.simd.f64x4.load_slice(pm, p + i * 4)
+            let weight = std.simd.f64x4.splat(weights[tap_at + i])
+            acc = std.simd.f64x4.fma(sample, weight, acc)
+            i += 1
+        }
+        std.simd.f64x4.store_slice(acc, mut cache_row, ox.to_u64() * 4)
+    }
+}
+
+/// Only positive results survive clipping, so negative half-ties need
+/// no correction. An opaque pixel can round directly: 255 is odd, hence
+/// round(round(x * 255) / 255) crosses the same half-integers as round(x).
+@inline
+@overflow(wrap)
+priv fn rounded_channel(value: f64) -> i64 {
+    (value.to_i64() + (1 << 27)) >> 28
+}
+
+@overflow(wrap)
+priv fn emit_row(accum: [f64], mut out_row: [u8], bw: u32, opaque: bool) {
+    if opaque {
+        for ox in 0..bw {
+            let base = ox.to_u64() * 4
+            let r = clamp(rounded_channel(accum[base]))
+            let g = clamp(rounded_channel(accum[base + 1]))
+            let b = clamp(rounded_channel(accum[base + 2]))
+            std.bytes.store_u32_le_slice(mut out_row, base, rgba_word(r, g, b, 255))
+        }
+        return
+    }
+    for ox in 0..bw {
+        let base = ox.to_u64() * 4
+        let a = clamp(rounded_channel(accum[base + 3])).to_i32()
+        let r = rounded_channel(accum[base]).to_i32()
+        let g = rounded_channel(accum[base + 1]).to_i32()
+        let b = rounded_channel(accum[base + 2]).to_i32()
+        std.bytes.store_u32_le_slice(mut out_row, base, unpremul_rgba_word(r, g, b, a))
+    }
+}
+
+priv fn resize_f64_path(source: view Image, out_w: u32, out_h: u32, out_bytes: u64, opaque: bool, horizontal: view Kernel, vertical: view Kernel) -> Image fails { Error } {
+    let rows = vertical.max_count
+    // Every vertical tap needs a distinct cached row until the dot product
+    // finishes. Block in x so the cache + accumulator never exceed 16 MiB.
+    let fit = WORK_BUDGET / ((rows.to_u64() + 1) * 32)
+    if fit == 0 { fail Error.PixelLimit { w: out_w, h: out_h } }
+    let block_w = std.num.min<u32>(out_w, fit.to_u32())
+    let pixels: Vec<u8> = Vec.filled(out_bytes, 0)
+    let pm: Vec<f64> = Vec.filled(source.w.to_u64() * 4, 0.0)
+    let cache: Vec<f64> = Vec.filled(rows.to_u64() * block_w.to_u64() * 4, 0.0)
+    let cache_rows: Vec<u32> = Vec.filled(rows.to_u64(), 0xffffffff)
+    let tap_at: Vec<u64> = Vec.filled(rows.to_u64(), 0)
+    let accum: Vec<f64> = Vec.filled(block_w.to_u64() * 4, 0.0)
+    let weights = vertical.weights.view_of()
+    let blocks = (out_w + block_w - 1) / block_w
+    for block in 0..blocks {
+        let first_out = block * block_w
+        let bw = if first_out + block_w > out_w { out_w - first_out } else { block_w }
+        let row_len = bw.to_u64() * 4
+        for i in 0..rows.to_u64() { cache_rows[i] = 0xffffffff }
+        let pm_view = pm.slice_mut(0, pm.len())
+        // Only the source span this column block can touch is premultiplied, so an extreme
+        // aspect ratio does not redo the whole source row once per block.
+        let span_start = horizontal.windows[first_out].start
+        let last = horizontal.windows[first_out + bw - 1]
+        let span_count = last.start + last.count - span_start
+        for oy in 0..out_h {
+            let window = vertical.windows[oy]
+            let tap_count = window.count
+            for iy in 0..tap_count {
+                let sy = window.start + iy
+                let slot = sy % rows
+                let cache_at = slot.to_u64() * row_len
+                if cache_rows[slot] != sy {
+                    let row_at = sy.to_u64() * source.w.to_u64() * 4
+                    let cache_row = cache.slice_mut(cache_at, cache_at + row_len)
+                    premultiply_row(source.pixels, row_at, span_start, span_count, opaque, mut pm_view)
+                    horizontal_row(pm_view, horizontal, first_out, bw, mut cache_row)
+                    cache_rows[slot] = sy
+                }
+                tap_at[iy.to_u64()] = cache_at
+            }
+            {
+                let cache_view = cache.view_of()
+                let accum_row = accum.slice_mut(0, row_len)
+                let first_weight = window.offset.to_u64()
+                let taps = tap_count.to_u64()
+                let ox: u32 = 0
+                while ox + 4 <= bw {
+                    let s0 = ox.to_u64() * 4
+                    let a0 = std.simd.f64x4.splat(0.0)
+                    let a1 = a0
+                    let a2 = a0
+                    let a3 = a0
+                    for iy in 0..taps {
+                        let weight = std.simd.f64x4.splat(weights[first_weight + iy])
+                        let at = tap_at[iy] + s0
+                        a0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(cache_view, at), weight, a0)
+                        a1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(cache_view, at + 4), weight, a1)
+                        a2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(cache_view, at + 8), weight, a2)
+                        a3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(cache_view, at + 12), weight, a3)
+                    }
+                    std.simd.f64x4.store_slice(a0, mut accum_row, s0)
+                    std.simd.f64x4.store_slice(a1, mut accum_row, s0 + 4)
+                    std.simd.f64x4.store_slice(a2, mut accum_row, s0 + 8)
+                    std.simd.f64x4.store_slice(a3, mut accum_row, s0 + 12)
+                    ox += 4
+                }
+                while ox < bw {
+                    let s0 = ox.to_u64() * 4
+                    let a0 = std.simd.f64x4.splat(0.0)
+                    for iy in 0..taps {
+                        let weight = std.simd.f64x4.splat(weights[first_weight + iy])
+                        a0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(cache_view, tap_at[iy] + s0), weight, a0)
+                    }
+                    std.simd.f64x4.store_slice(a0, mut accum_row, s0)
+                    ox += 1
+                }
+            }
+            let out_at = (oy.to_u64() * out_w.to_u64() + first_out.to_u64()) * 4
+            let out_row = pixels.slice_mut(out_at, out_at + row_len)
+            emit_row(accum.view_of()[0..row_len], mut out_row, bw, opaque)
+        }
+    }
+    Image { w: out_w, h: out_h, pixels: move pixels }
+}
+
+pub fn resize(source: view Image, out_w: u32, out_h: u32) -> Image fails { Error } {
+    resize_with_cap(source, out_w, out_h, DEFAULT_MAX_PIXELS)?
+}
+
+pub fn resize_with_cap(source: view Image, out_w: u32, out_h: u32, max_pixels: u64) -> Image fails { Error } {
+    if out_w == 0 || out_h == 0 { fail Error.Unsupported }
+    let out_bytes = pixel_bytes(out_w, out_h, max_pixels)?
+    let _ = source_bytes(source, MAX_RASTER_PIXELS)?
+    if source.w == out_w && source.h == out_h { return Image { w: out_w, h: out_h, pixels: source.pixels.clone() } }
+    if source.w.to_u64() * 32 > PLAN_BYTES { fail Error.PixelLimit { w: out_w, h: out_h } }
+    let is_2x = source.w.to_u64() == out_w.to_u64() * 2 && source.h.to_u64() == out_h.to_u64() * 2 && out_w >= 8 && out_h >= 8
+        && RING_2X * out_w.to_u64() * 16 <= WORK_BUDGET
+    if is_2x {
+        let horizontal = kernel(source.w, out_w, out_w, out_h, .None)?
+        let vertical = kernel(source.h, out_h, out_w, out_h, .None)?
+        if !resize_f64_safe(horizontal.max_norm, vertical.max_norm) { fail Error.PixelLimit { w: out_w, h: out_h } }
+        let ok_2x = horizontal.i16_ok && vertical.i16_ok
+            && horizontal.windows[3].start == 1 && vertical.windows[3].start == 1
+            && horizontal.windows[3].count == 12 && vertical.windows[3].count == 12
+            && horizontal.max_norm <= 30_000 && vertical.max_norm <= 30_000
+        if ok_2x {
+            let opaque_res = try_resize_opaque_2x_q7(source, out_w, out_h, out_bytes, horizontal, vertical, true)
+            if opaque_res is .Some { value } { return value }
+            if RING_2X * ((out_w + 1) / 2).to_u64() * 64 <= WORK_BUDGET {
+                return resize_alpha_2x_i16(source, out_w, out_h, out_bytes, horizontal, vertical)
+            }
+            return resize_split16(source, out_w, out_h, out_bytes, false, horizontal, vertical)?
+        }
+        let opaque = opaque_fast(source.pixels)
+        if resize_split16_safe(horizontal, vertical, opaque) {
+            return resize_split16(source, out_w, out_h, out_bytes, opaque, horizontal, vertical)?
+        }
+        return resize_f64_path(source, out_w, out_h, out_bytes, opaque, horizontal, vertical)?
+    }
+    let horizontal = kernel(source.w, out_w, out_w, out_h, .Quads16)?
+    let vertical = kernel(source.h, out_h, out_w, out_h, .None)?
+    // 255^2 times both L1 norms bounds every partial sum. Keep it below
+    // 2^52, and below 2^24 after dividing by 2^28 in the alpha pass.
+    if !resize_f64_safe(horizontal.max_norm, vertical.max_norm) { fail Error.PixelLimit { w: out_w, h: out_h } }
+    if resize_split16_safe(horizontal, vertical, true) {
+        let src_stride = source.w.to_u64() * 4
+        if opaque_fast(source.pixels.view_of()[0..src_stride]) {
+            if try_resize_split16(source, out_w, out_h, out_bytes, .SpeculativeOpaque, horizontal, vertical)? is .Some(img) {
+                return img
+            }
+        }
+        if resize_split16_safe(horizontal, vertical, false) {
+            return resize_split16(source, out_w, out_h, out_bytes, false, horizontal, vertical)?
+        }
+        return resize_f64_path(source, out_w, out_h, out_bytes, false, horizontal, vertical)?
+    }
+    let opaque = opaque_fast(source.pixels)
+    resize_f64_path(source, out_w, out_h, out_bytes, opaque, horizontal, vertical)?
+}
+
+priv fn resize_f64_safe(horizontal: u64, vertical: u64) -> bool {
+    horizontal != 0 && vertical != 0 && horizontal <= 4_000_000_000_000_000 / 65_025 / vertical
+}
+
+/// Deliberately scalar 2-D oracle: no row cache, SIMD or separable passes.
+pub fn resize_test_i64(source: view Image, w: u32, h: u32) -> Image fails { Error } {
+    let horizontal = kernel(source.w, w, w, h, .None)?
+    let vertical = kernel(source.h, h, w, h, .None)?
+    let pixels: Vec<u8> = []
+    for row in vertical.windows {
+        for col in horizontal.windows {
+            let sums = [0i64; 4]
+            for y in 0..row.count {
+                let wy = vertical.weights[row.offset + y].to_i64()
+                for x in 0..col.count {
+                    let weight = horizontal.weights[col.offset + x].to_i64() * wy
+                    let at = ((row.start + y).to_u64() * source.w.to_u64() + (col.start + x).to_u64()) * 4
+                    let alpha = source.pixels[at + 3].to_i64()
+                    for c in 0..3u64 { sums[c] += source.pixels[at + c].to_i64() * alpha * weight }
+                    sums[3] += alpha * weight
+                }
+            }
+            let alpha = clamp(round_div(sums[3], 268435456))
+            for c in 0..3u64 {
+                let premul = round_div(sums[c], 268435456)
+                pixels.push(if alpha == 0 { 0 } else { clamp(round_div(premul, alpha.to_i64())) })
+            }
+            pixels.push(alpha)
+        }
+    }
+    Image { w, h, pixels }
+}

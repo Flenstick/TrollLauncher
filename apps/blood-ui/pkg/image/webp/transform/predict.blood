@@ -1,0 +1,415 @@
+/// Row- and segment-level VP8L predictor, color-transform, and subtract-green kernels.
+namespace image
+
+@inline @overflow(wrap)
+priv fn webp_predict_horiz(mut cur: [u32], start: u64, end: u64) {
+    if start >= end || start == 0 || end > cur.len { return }
+    let left = cur[start - 1]
+    let i = start
+    if end >= 4 && start <= end - 4 && end <= cur.len {
+        let zero = std.simd.u8x16.splat(0)
+        let bcast3 = std.simd.u8x16.from_array([12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15])
+        let lv = webp_u32x4_to_u8x16(std.simd.u32x4.splat(left))
+        let lim4 = end - 4
+        while i <= lim4 {
+            let v = webp_u32x4_to_u8x16(webp_ld4(cur, i))
+            let v1 = v + std.simd.u8x16.alignr(zero, v, 12)
+            let v2 = v1 + std.simd.u8x16.alignr(zero, v1, 8)
+            let out = v2 + lv
+            webp_st4(webp_u8x16_to_u32x4(out), mut cur, i)
+            lv = std.simd.u8x16.swizzle(out, bcast3)
+            i += 4
+        }
+        left = webp_u8x16_get_u32(lv)
+    }
+    while i < end { left = add_bytes(cur[i], left); cur[i] = left; i += 1 }
+}
+
+/// Add packed ARGB predictor pixels `p` into residuals `c` modulo 256 per byte lane.
+@inline @overflow(wrap)
+priv fn webp_predict_add_seg(p: [u32], mut c: [u32]) {
+    let n = c.len()
+    if n == 0 || p.len() < n { return }
+    let i: u64 = 0
+    while n - i >= 16 {
+        webp_st4(webp_add_word4(webp_ld4(c, i), webp_ld4(p, i)), mut c, i)
+        webp_st4(webp_add_word4(webp_ld4(c, i + 4), webp_ld4(p, i + 4)), mut c, i + 4)
+        webp_st4(webp_add_word4(webp_ld4(c, i + 8), webp_ld4(p, i + 8)), mut c, i + 8)
+        webp_st4(webp_add_word4(webp_ld4(c, i + 12), webp_ld4(p, i + 12)), mut c, i + 12)
+        i += 16
+    }
+    while n - i >= 4 {
+        webp_st4(webp_add_word4(webp_ld4(c, i), webp_ld4(p, i)), mut c, i)
+        i += 4
+    }
+    while i < n { c[i] = add_bytes(c[i], p[i]); i += 1 }
+}
+
+@inline @overflow(wrap)
+priv fn webp_predict_avg_seg(pa: [u32], pb: [u32], mut c: [u32]) {
+    let n = c.len()
+    if n == 0 || pa.len() < n || pb.len() < n { return }
+    let i: u64 = 0
+    while n - i >= 8 {
+        webp_st4(webp_add_word4(webp_ld4(c, i), webp_avg_word4(webp_ld4(pa, i), webp_ld4(pb, i))), mut c, i)
+        webp_st4(webp_add_word4(webp_ld4(c, i + 4), webp_avg_word4(webp_ld4(pa, i + 4), webp_ld4(pb, i + 4))), mut c, i + 4)
+        i += 8
+    }
+    while n - i >= 4 {
+        webp_st4(webp_add_word4(webp_ld4(c, i), webp_avg_word4(webp_ld4(pa, i), webp_ld4(pb, i))), mut c, i)
+        i += 4
+    }
+    while i < n { c[i] = add_bytes(c[i], webp_average(pa[i], pb[i])); i += 1 }
+}
+
+@inline @overflow(wrap)
+priv fn webp_predict_select_seg(ptl: [u32], pt: [u32], mut c: [u32], left0: u32) {
+    let n = c.len
+    let left_w = left0
+    let left = webp_expand4_u32(left_w)
+    let i: u64 = 0
+    if n >= 4 && ptl.len >= n && pt.len >= n {
+        let z4 = std.simd.u32x4.splat(0)
+        let lim4 = n - 4
+        while i <= lim4 {
+            let rv = webp_ld4(c, i)
+            let tv = webp_ld4(pt, i)
+            let tlv = webp_ld4(ptl, i)
+            if ((rv | (tv ^ tlv)) == z4).bitmask() == 15 {
+                webp_st4(std.simd.u32x4.splat(left_w), mut c, i)
+            } else {
+                let ra = rv.to_array(); let ta = tv.to_array(); let tla = tlv.to_array()
+                let t1 = webp_expand4_u32(ta[0])
+                let l0 = webp_select_step(left, t1, webp_expand4_u32(tla[0]), webp_expand4_u32(ra[0]))
+                let t2 = webp_expand4_u32(ta[1])
+                let t3 = webp_expand4_u32(ta[2])
+                let t4 = webp_expand4_u32(ta[3])
+                let l1 = webp_select_step(l0, t2, t1, webp_expand4_u32(ra[1]))
+                let l2 = webp_select_step(l1, t3, t2, webp_expand4_u32(ra[2]))
+                let l3 = webp_select_step(l2, t4, t3, webp_expand4_u32(ra[3]))
+                let w3 = webp_pack4(l3)
+                webp_st4(std.simd.u32x4.from_array([webp_pack4(l0), webp_pack4(l1), webp_pack4(l2), w3]), mut c, i)
+                left = l3
+                left_w = w3
+            }
+            i += 4
+        }
+    }
+    if i < n && ptl.len >= n && pt.len >= n {
+        let top_left = webp_expand4_u32(ptl[i])
+        while i < n {
+            let top = webp_expand4_u32(pt[i])
+            left = webp_select_step(left, top, top_left, webp_expand4_u32(c[i]))
+            c[i] = webp_pack4(left)
+            top_left = top
+            i += 1
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn webp_predict_clamp_full_seg(ptl: [u32], pt: [u32], mut c: [u32], left0: u32) {
+    let n = c.len
+    let left_w = left0
+    let lv = webp_u32x4_to_u8x16(std.simd.u32x4.splat(left_w))
+    let i: u64 = 0
+    if n >= 4 && ptl.len >= n && pt.len >= n {
+        let z4 = std.simd.u32x4.splat(0)
+        let z8 = std.simd.u8x16.splat(0)
+        let lim4 = n - 4
+        while i <= lim4 {
+            let rv = webp_ld4(c, i)
+            let tv = webp_ld4(pt, i)
+            let tlv = webp_ld4(ptl, i)
+            if ((rv | (tv ^ tlv)) == z4).bitmask() == 15 {
+                webp_st4(std.simd.u32x4.splat(left_w), mut c, i)
+            } else {
+                let tb = webp_u32x4_to_u8x16(tv)
+                let tlb = webp_u32x4_to_u8x16(tlv)
+                let rb = webp_u32x4_to_u8x16(rv)
+                let pos = std.simd.u8x16.sat_sub(tb, tlb)
+                let neg = std.simd.u8x16.sat_sub(tlb, tb)
+                let l0 = webp_clamp_full_step_u8(lv, pos, neg, rb)
+                let l1 = webp_clamp_full_step_u8(l0, std.simd.u8x16.alignr(pos, z8, 4), std.simd.u8x16.alignr(neg, z8, 4), std.simd.u8x16.alignr(rb, z8, 4))
+                let l2 = webp_clamp_full_step_u8(l1, std.simd.u8x16.alignr(pos, z8, 8), std.simd.u8x16.alignr(neg, z8, 8), std.simd.u8x16.alignr(rb, z8, 8))
+                let l3 = webp_clamp_full_step_u8(l2, std.simd.u8x16.alignr(pos, z8, 12), std.simd.u8x16.alignr(neg, z8, 12), std.simd.u8x16.alignr(rb, z8, 12))
+                let w3 = webp_u8x16_get_u32(l3)
+                webp_st4(std.simd.u32x4.from_array([webp_u8x16_get_u32(l0), webp_u8x16_get_u32(l1), webp_u8x16_get_u32(l2), w3]), mut c, i)
+                lv = l3
+                left_w = w3
+            }
+            i += 4
+        }
+    }
+    if i < n && ptl.len >= n && pt.len >= n {
+        let zero = std.simd.i32x4.splat(0); let ff = std.simd.i32x4.splat(255)
+        let left = webp_expand4_u32(left_w)
+        let top_left = webp_expand4_u32(ptl[i])
+        while i < n {
+            let top = webp_expand4_u32(pt[i])
+            let pred = std.simd.i32x4.min(std.simd.i32x4.max(left + (top - top_left), zero), ff)
+            left = (webp_expand4_u32(c[i]) + pred) & ff
+            c[i] = webp_pack4(left)
+            top_left = top
+            i += 1
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_widen16(w: simd<u32, 4>) -> simd<i16, 16> {
+    std.simd.i16x16.widen_u8(webp_u32x4_to_u8x16(w))
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_u32_to_u16x4(w: u32) -> u64 {
+    let u = w.to_u64()
+    (u & 255u64) | ((u & 0xff00u64) << 8) | ((u & 0xff_0000u64) << 16) | ((u & 0xff00_0000u64) << 24)
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_u16x4_to_u32(v: u64) -> u32 {
+    ((v & 255u64) | ((v >> 8) & 0xff00u64) | ((v >> 16) & 0xff_0000u64) | ((v >> 24) & 0xff00_0000u64)).to_u32()
+}
+
+@inline(always) @overflow(wrap)
+priv fn webp_swar_step4_i16(base: simd<i16, 16>, l: u64, shift: u32, mut c: [u32], at: u64) -> u64
+    requires c.len() >= 4 && at <= c.len() - 4 {
+    let t = [0u8; 32]
+    std.simd.i16x16.store(base, mut t, 0)
+    let mask: u64 = 0x00ff_00ff_00ff_00ffu64
+    let l0 = ((l + std.bytes.load_u64_le(t, 0)) >> shift) & mask
+    let l1 = ((l0 + std.bytes.load_u64_le(t, 8)) >> shift) & mask
+    let l2 = ((l1 + std.bytes.load_u64_le(t, 16)) >> shift) & mask
+    let l3 = ((l2 + std.bytes.load_u64_le(t, 24)) >> shift) & mask
+    std.bytes.store_u64_le_slice(mut t, 0, l0)
+    std.bytes.store_u64_le_slice(mut t, 8, l1)
+    std.bytes.store_u64_le_slice(mut t, 16, l2)
+    std.bytes.store_u64_le_slice(mut t, 24, l3)
+    let v = std.simd.u8x32.load(t, 0)
+    let pk = std.simd.u8x32.swizzle(v, std.simd.u8x32.from_array([
+        0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128,
+        0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128,
+    ]))
+    std.simd.u8x32.store(pk, mut t, 0)
+    let hi = std.bytes.load_u64_le(t, 16)
+    std.bytes.store_u64_le_slice(mut t, 8, hi)
+    webp_st4(std.simd.u32x4.load(t, 0), mut c, at)
+    l3
+}
+
+/// Hybrid 256-bit `i16x16` + 64-bit SWAR predictor loop for modes 5, 6, 7, and 10.
+/// Computes per-pixel predictor bases 4 pixels wide via `vpmovzxbw`, runs the
+/// carried dependency in a single `u64` lane-packed register, and packs back.
+@inline @overflow(wrap)
+priv fn webp_predict_swar_seg(ptl: [u32], pt: [u32], ptr: [u32], mut c: [u32], m: u32, left0: u32) {
+    let n = c.len()
+    if n == 0 || ptl.len() < n || pt.len() < n || ptr.len() < n { return }
+    let l = webp_u32_to_u16x4(left0)
+    let i: u64 = 0
+    if n >= 4 {
+        let lim4 = n - 4
+        let s1 = std.simd.i16x16.splat(1i16)
+        let s2 = std.simd.i16x16.splat(2i16)
+        if m == 6 || m == 7 {
+            let p = if m == 6 { ptl } else { pt }
+            while i <= lim4 {
+                let base = webp_widen16(webp_ld4(p, i)) + (webp_widen16(webp_ld4(c, i)) << s1)
+                l = webp_swar_step4_i16(base, l, 1u32, mut c, i)
+                i += 4
+            }
+        } else if m == 5 {
+            while i <= lim4 {
+                let base = webp_widen16(webp_ld4(ptr, i)) + (webp_widen16(webp_ld4(pt, i)) << s1) + (webp_widen16(webp_ld4(c, i)) << s2)
+                l = webp_swar_step4_i16(base, l, 2u32, mut c, i)
+                i += 4
+            }
+        } else if m == 10 {
+            while i <= lim4 {
+                let avg = webp_avg_word4(webp_ld4(pt, i), webp_ld4(ptr, i))
+                let base = webp_widen16(webp_ld4(ptl, i)) + (webp_widen16(avg) << s1) + (webp_widen16(webp_ld4(c, i)) << s2)
+                l = webp_swar_step4_i16(base, l, 2u32, mut c, i)
+                i += 4
+            }
+        }
+    }
+    if i < n {
+        let left = webp_u16x4_to_u32(l)
+        while i < n {
+            left = add_bytes(c[i], webp_predict(m, left, pt[i], ptl[i], ptr[i]))
+            c[i] = left
+            i += 1
+        }
+    }
+}
+
+/// Apply one VP8L predictor span on row `cur[start..end]` against disjoint `prev`
+/// where `prev[x - 1]`, `prev[x]`, and `prev[x + 1]` hold TL, T, and TR (caller sets `prev[w] = cur[0]`).
+@overflow(wrap)
+priv fn webp_predict_span_rows(prev: [u32], mut cur: [u32], start: u64, end: u64, mode: u32) {
+    if start >= end || start == 0 || end > cur.len || end >= prev.len { return }
+    let m = mode & 15
+    if m == 1 { webp_predict_horiz(mut cur, start, end); return }
+    let n = end - start
+    if m == 0 || m > 13 {
+        let add = std.simd.u32x4.splat(0xff000000)
+        let i = start
+        if n >= 4 && end <= cur.len {
+            if n >= 8 {
+                let lim8 = end - 8
+                while i <= lim8 {
+                    webp_st4(webp_add_word4(webp_ld4(cur, i), add), mut cur, i)
+                    webp_st4(webp_add_word4(webp_ld4(cur, i + 4), add), mut cur, i + 4)
+                    i += 8
+                }
+            }
+            let lim4 = end - 4
+            while i <= lim4 {
+                webp_st4(webp_add_word4(webp_ld4(cur, i), add), mut cur, i)
+                i += 4
+            }
+        }
+        while i < end { cur[i] = add_bytes(cur[i], 0xff000000); i += 1 }
+        return
+    }
+    if m == 2 || m == 3 || m == 4 {
+        let p = if m == 2 { prev[start..end] } else if m == 3 { prev[start + 1..end + 1] } else { prev[start - 1..end - 1] }
+        webp_predict_add_seg(p, mut cur[start..end])
+        return
+    }
+    if m == 8 || m == 9 {
+        let pa = if m == 8 { prev[start - 1..end - 1] } else { prev[start..end] }
+        let pb = if m == 8 { prev[start..end] } else { prev[start + 1..end + 1] }
+        webp_predict_avg_seg(pa, pb, mut cur[start..end])
+        return
+    }
+    let left0 = cur[start - 1]
+    if m == 11 {
+        webp_predict_select_seg(prev[start - 1..end - 1], prev[start..end], mut cur[start..end], left0)
+        return
+    }
+    if m == 12 {
+        webp_predict_clamp_full_seg(prev[start - 1..end - 1], prev[start..end], mut cur[start..end], left0)
+        return
+    }
+    if m == 13 {
+        let zero = std.simd.i32x4.splat(0); let one = std.simd.i32x4.splat(1); let s31 = std.simd.i32x4.splat(31); let ff = std.simd.i32x4.splat(255)
+        let left = webp_expand4_u32(left0)
+        let top_left = webp_expand4_u32(prev[start - 1])
+        for at in start..end {
+            let top = webp_expand4_u32(prev[at])
+            let avg = (left + top) >> one
+            let delta = avg - top_left
+            let pred = std.simd.i32x4.min(std.simd.i32x4.max(avg + ((delta - (delta >> s31)) >> one), zero), ff)
+            left = (webp_expand4_u32(cur[at]) + pred) & ff
+            cur[at] = webp_pack4(left)
+            top_left = top
+        }
+        return
+    }
+    webp_predict_swar_seg(prev[start - 1..end - 1], prev[start..end], prev[start + 1..end + 1], mut cur[start..end], m, left0)
+}
+
+@overflow(wrap)
+priv fn webp_predict_row(mut prev: [u32], mut cur: [u32], w: u32, bits: u32, block_w: u32, table: [u32], y: u32) {
+    let wu = w.to_u64()
+    if wu == 0 { return }
+    if y == 0 {
+        cur[0] = add_bytes(cur[0], 0xff000000)
+        webp_predict_horiz(mut cur, 1, wu)
+        return
+    }
+    cur[0] = add_bytes(cur[0], prev[0])
+    prev[wu] = cur[0]
+    let modes = (y >> bits).to_u64() * block_w.to_u64()
+    let tile: u32 = 0
+    while tile < block_w {
+        let mode = (table[modes + tile.to_u64()] >> 8) & 15
+        let first = tile
+        tile += 1
+        while tile < block_w && ((table[modes + tile.to_u64()] >> 8) & 15) == mode { tile += 1 }
+        let start = (if first == 0 { 1 } else { first << bits }).to_u64()
+        let end = std.num.min<u32>(w, tile << bits).to_u64()
+        webp_predict_span_rows(prev, mut cur, start, end, mode)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn webp_color_xform_seg(mut seg: [u32], gr: i32, gb: i32, rb: i32) {
+    let n = seg.len
+    let grv = std.simd.i32x4.splat(gr); let gbv = std.simd.i32x4.splat(gb); let rbv = std.simd.i32x4.splat(rb)
+    let i: u64 = 0
+    if n >= 4 {
+        if n >= 8 {
+            let lim8 = n - 8
+            while i <= lim8 {
+                webp_color_xform4(mut seg, i, grv, gbv, rbv)
+                webp_color_xform4(mut seg, i + 4, grv, gbv, rbv)
+                i += 8
+            }
+        }
+        let lim4 = n - 4
+        while i <= lim4 {
+            webp_color_xform4(mut seg, i, grv, gbv, rbv)
+            i += 4
+        }
+    }
+    while i < n {
+        let pixel = seg[i]
+        let green = (pixel >> 8).to_i8().to_i32()
+        let red = ((pixel >> 16).to_i32() + ((gr * green) >> 5)) & 255
+        let blue = ((pixel & 255).to_i32() + ((gb * green) >> 5) + ((rb * red.to_i8().to_i32()) >> 5)) & 255
+        seg[i] = (pixel & 0xff00ff00) | (red.to_u32() << 16) | blue.to_u32()
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn webp_color_xform_row(mut row: [u32], w: u32, bits: u32, block_w: u32, table: [u32], y: u32) {
+    let codes = (y >> bits).to_u64() * block_w.to_u64()
+    let tile: u32 = 0
+    while tile < block_w {
+        let code = table[codes + tile.to_u64()]
+        let first = tile
+        tile += 1
+        while tile < block_w && (table[codes + tile.to_u64()] & 0x00ff_ffff) == (code & 0x00ff_ffff) { tile += 1 }
+        if (code & 0x00ff_ffff) == 0 { continue }
+        let start = (first << bits).to_u64()
+        let end = std.num.min<u32>(w, tile << bits).to_u64()
+        if end <= row.len {
+            webp_color_xform_seg(mut row[start..end], code.to_i8().to_i32(), (code >> 8).to_i8().to_i32(), (code >> 16).to_i8().to_i32())
+        }
+    }
+}
+@overflow(wrap)
+priv fn webp_subtract_green_row(mut pixels: [u32]) {
+    let n = pixels.len
+    let i: u64 = 0
+    if n >= 4 {
+        let gmask = std.simd.u8x16.from_array([1, 128, 1, 128, 5, 128, 5, 128, 9, 128, 9, 128, 13, 128, 13, 128])
+        if n >= 8 {
+            let lim8 = n - 8
+            while i <= lim8 {
+                let b0 = webp_u32x4_to_u8x16(webp_ld4(pixels, i))
+                webp_st4(webp_u8x16_to_u32x4(b0 + std.simd.u8x16.swizzle(b0, gmask)), mut pixels, i)
+                let b1 = webp_u32x4_to_u8x16(webp_ld4(pixels, i + 4))
+                webp_st4(webp_u8x16_to_u32x4(b1 + std.simd.u8x16.swizzle(b1, gmask)), mut pixels, i + 4)
+                i += 8
+            }
+        }
+        let lim4 = n - 4
+        while i <= lim4 {
+            let b = webp_u32x4_to_u8x16(webp_ld4(pixels, i))
+            webp_st4(webp_u8x16_to_u32x4(b + std.simd.u8x16.swizzle(b, gmask)), mut pixels, i)
+            i += 4
+        }
+    }
+    while i < n {
+        let pixel = pixels[i]
+        let green = (pixel >> 8) & 255
+        let red = (((pixel >> 16) & 255) + green) & 255
+        let blue = ((pixel & 255) + green) & 255
+        pixels[i] = (pixel & 0xff00ff00) | (red << 16) | blue
+        i += 1
+    }
+}

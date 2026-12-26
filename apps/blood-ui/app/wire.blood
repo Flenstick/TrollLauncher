@@ -1,0 +1,209 @@
+/// Сообщения движка: строка JSON — раздел состояния целиком (мост: bridge/mod.rs в TrollLauncher).
+namespace trolllauncher_blood.view
+
+priv fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(l) = v.get_view(key) else { return out }
+    let i: u64 = 0
+    while l.at_view(i) is .Some(x) { out.push(x.to_owned()); i += 1 }
+    out
+}
+/// Дата движка «2026-12-26T…» → «26.12.2026».
+priv fn day(s: str) -> str { if s.len() >= 10 { "${s[8..10]}.${s[5..7]}.${s[0..4]}" } else { "" } }
+
+pub fn take(mut s: State, line: str) {
+    let v = std.json.decode<std.json.Value>(line) ?? std.json.Value.Null
+    // ползунок отпустили: дальше его ведёт движок
+    if s.slide_end && js(v, "e") != "pic" { s.slide_id = ""; s.slide_end = false }
+    match js(v, "e") {
+        "hello" => s.ver = js(v, "v")
+        "state" => { s.badge = ju(v, "badge"); s.update = js(v, "up"); s.ready = jb(v, "ready"); s.error = js(v, "err"); s.calm = jb(v, "calm") }
+        "prefs" => prefs(mut s, v)
+        "inst" => {
+            s.list = []
+            for i in list_of(v, "l") {
+                s.list.push(trolllauncher_blood.core.Instance {
+                    id: js(i, "id"), name: js(i, "name"), game: js(i, "ver"), loader: js(i, "loader"), icon: js(i, "icon"), gid: js(i, "gid"), group: js(i, "group")
+                    ago: js(i, "ago"), played: js(i, "played"), day: js(i, "day"), seconds: ju(i, "secs"), busy: jb(i, "busy"), horizon: jb(i, "hz")
+                })
+            }
+            s.side = []
+            for id in strs(v, "side") { let i = at_id(s, id); if i < s.list.len() { s.side.push(i) } }
+            s.want_at = s.ticks
+        }
+        "run" => { s.runs = []; for r in list_of(v, "l") { s.runs.push(Run { id: js(r, "id"), up: jb(r, "up"), since: ju(r, "since") }) } }
+        "hits" => {
+            s.hits = []
+            for h in list_of(v, "l") {
+                s.hits.push(trolllauncher_blood.host.Hit { id: js(h, "id"), title: js(h, "t"), about: js(h, "d"), author: js(h, "by"), icon: js(h, "icon"), down: ju(h, "dl"), follow: ju(h, "fl"), updated: day(js(h, "date")), tags: strs(h, "tags"), st: ju(h, "st") })
+            }
+            if s.b_src != ju(v, "src") { s.b_find = js(v, "q") }
+            s.total = ju(v, "total")
+            s.b_wait = jb(v, "wait")
+            s.find_error = js(v, "err")
+            s.b_src = ju(v, "src")
+            s.b_kind = ju(v, "kind")
+            s.b_sort = ju(v, "sort")
+            s.b_match = jb(v, "match")
+            s.b_on = strs(v, "on")
+            s.target = js(v, "target")
+            s.want_at = s.ticks
+        }
+        "cats" => { s.cats = []; for c in list_of(v, "l") { s.cats.push((str_at(c, 0), str_at(c, 1), str_at(c, 2))) } }
+        "cf" => s.cf = part(v, "c")
+        "content" => {
+            s.mods = []
+            s.mods_of = if jb(v, "ready") { js(v, "id") } else { "" }
+            for m in list_of(v, "l") {
+                s.mods.push(trolllauncher_blood.host.Mod { file: js(m, "f"), name: js(m, "t"), author: js(m, "by"), version: js(m, "v"), icon: js(m, "icon"), enabled: jb(m, "on"), fresh: jb(m, "up"), kind: ju(m, "kind") })
+            }
+            s.want_at = s.ticks
+        }
+        "shots" => { s.shots_of = js(v, "id"); s.shots = strs(v, "l"); s.want_at = s.ticks }
+        "log" => {
+            s.log_of = js(v, "id")
+            let all = strs(v, "l")
+            // тысячи строк никто не читает, а рисовать их дорого: в окне хвост журнала
+            s.log = []
+            for i in (if all.len() > 400 { all.len() - 400 } else { 0 })..all.len() { s.log.push(all[i].clone()) }
+        }
+        "acc" => { s.nick = js(v, "nick"); s.nick_kind = js(v, "kind"); s.worn = js(v, "worn"); s.want_at = s.ticks }
+        "skins" => {
+            let old = if s.skin < s.skins.len() { s.skins[s.skin].id.clone() } else { "" }
+            s.skins = []
+            for k in list_of(v, "l") { s.skins.push(trolllauncher_blood.host.Skin { id: js(k, "id"), name: js(k, "t"), slim: jb(k, "slim"), fav: jb(k, "fav"), file: js(k, "f") }) }
+            // пока ничего не выбрано — надетый
+            let want = js(v, "sel")
+            if want == "" { want = if old != "" { old } else { s.worn.clone() } }
+            s.skin = 0
+            for i in 0..s.skins.len() { if s.skins[i].id == want { s.skin = i } }
+            s.turns = []
+            for _ in 0..s.skins.len() { s.turns.push(0.0) }
+            s.over = 9999
+            s.want_at = s.ticks
+        }
+        "dlg" => {
+            if js(v, "k") != js(s.dlg, "k") {
+                s.dlg_was = std.mem.replace(mut s.dlg, .Null)
+                s.typed = std.Map.new<str, str>()
+                s.last_id = ""
+                s.drop = Drop {}
+            }
+            s.dlg = move v
+            s.want_at = s.ticks
+        }
+        "menu" => { if ju(v, "n") == 0 { s.mnu_was = std.mem.replace(mut s.mnu, .Null) }; s.mnu = move v }
+        "set" => { s.set_of = ju(v, "s"); s.set = part(v, "c"); s.want_at = s.ticks }
+        "dl" => { s.dl = move v; s.want_at = s.ticks }
+        "ed" => {
+            let on = jb(v, "on")
+            if on && !s.ed_on { s.ed_yaw = 0.45; s.ed_pitch = -0.12; s.ed_zoom = 1.0; s.ed_px = []; s.typed = std.Map.new<str, str>() }
+            s.ed_on = on
+            if on {
+                let q = part(v, "s")
+                s.ed_slim = jb(q, "slim")
+                s.ed_layer = ju(q, "layer")
+                s.ed_over = jb(q, "over")
+                s.ed = move v
+            } else { s.ed_paint = false; s.ed_turn = false; s.ed_cell = .None }
+            s.ed_n += 1
+            s.want_at = s.ticks
+        }
+        "edpx" => {
+            let f = js(v, "f")
+            if f != "" { s.ed_file = move f }
+            else {
+                let d = strs(v, "d")
+                for k in 0..d.len() / 2 {
+                    let i = (std.num.parse_u64(d[k * 2]) ?? 0) * 4
+                    let c = std.num.parse_u64(d[k * 2 + 1]) ?? 0
+                    if i + 3 < s.ed_px.len() { for n in 0..4u64 { s.ed_px[i + n] = (c >> ((3 - n) * 8) & 255).to_u8() } }
+                }
+                s.ed_n += 1
+            }
+        }
+        "toast" => { s.toast = js(v, "t"); s.toast_bad = jb(v, "bad"); s.toast_ticks = 15; s.toast_n += 1 }
+        "nav" => { if ju(v, "p") == 4 { s.section = ju(v, "s") }; go(mut s, ju(v, "p"), js(v, "id"), false) }
+        "copy" => s.copy = js(v, "t")
+        "win" => if jb(v, "min") { s.win = 3 }
+        "pic" => s.got.push((js(v, "n"), js(v, "f")))
+        _ => {}
+    }
+}
+
+priv fn prefs(mut s: State, v: std.json.Value) {
+    let c: Vec<u32> = []
+    for x in strs(v, "pal") { c.push((std.num.parse_u64(x) ?? 0).to_u32()) }
+    if c.len() == 15 {
+        let p = trolllauncher_blood.themes.Pal { bg: c[0], content: c[1], panel: c[2], raised: c[3], hover: c[4], border: c[5], input: c[6], text: c[7], dim: c[8], faint: c[9], green: c[10], yellow: c[11], blue: c[12], danger: c[13], accent: c[14] }
+        let same = p.bg == s.t.bg && p.content == s.t.content && p.panel == s.t.panel && p.raised == s.t.raised && p.text == s.t.text && p.accent == s.t.accent && p.dim == s.t.dim && p.border == s.t.border && p.input == s.t.input && p.hover == s.t.hover && p.faint == s.t.faint && p.green == s.t.green && p.yellow == s.t.yellow && p.blue == s.t.blue && p.danger == s.t.danger
+        if !same { s.t_old = if s.theme == "" { p } else { s.t }; s.t = p; if s.theme != "" { s.theme_n += 1 } }
+    }
+    let nav = NAV_FROM[std.num.min(ju(v, "nav"), 4u64)]
+    if nav != s.nav { if s.theme != "" { s.shell_n += 1 }; s.nav = nav }
+    s.theme = js(v, "theme")
+    s.accent = ju(v, "accent")
+    s.preset = js(v, "preset")
+    let round = std.num.clamp<f32>(jf(v, "round"), 0.0, 2.0)
+    s.round = round
+    s.dense = std.num.clamp<f32>(jf(v, "dense"), 0.7, 1.3)
+    let icons = js(v, "icons")
+    s.icons = 0
+    for i in 0..ICON_IDS.len() { if icons == ICON_IDS[i] { s.icons = i } }
+    s.icon_pack = []
+    if icons.starts_with("pack:") {
+        s.icons = 6
+        let pack = part(v, "pack")
+        for n in PACK { s.icon_pack.push(js(pack, n)) }
+    }
+    s.icon_tint = jb(v, "tint")
+    s.font = js(v, "font")
+    s.font_files = strs(v, "files")
+    s.motion = jb(v, "motion")
+    s.scale = jf(v, "scale")
+    s.scroll = jf(v, "scroll")
+    s.cat = jb(v, "cat_on") && js(v, "cat") != ""
+    s.cat_file = js(v, "cat")
+    s.cat_op = std.num.clamp<f32>(jf(v, "cat_op") / 100.0, 0.0, 1.0)
+    s.cat_fit = ju(v, "cat_fit")
+    s.p_tile = std.num.clamp<f32>(jf(v, "tile"), 32.0, 96.0)
+    s.p_icons = jb(v, "picons")
+    s.p_news = jb(v, "news")
+    s.p_status = jb(v, "status")
+    s.p_cat = jb(v, "catbtn")
+    s.folded = strs(v, "folded")
+    s.sel = js(v, "sel")
+    // картинки с новым скруглением и подложкой: чуть погодя, пока ползунок ещё ведут
+    s.want_at = s.ticks + 2
+}
+
+// ───────── переходы между страницами ─────────
+
+/// Открывает страницу. `ask` — сказать движку (если перешёл он сам, не надо).
+pub fn go(mut s: State, page: u64, id: str, ask: bool) {
+    if page != s.page || (page == 5 && s.cur != id) {
+        s.back.push((s.page, s.cur.clone()))
+        if s.back.len() > 50 { let _ = s.back.remove(0) ?? (0, "") }
+        s.fwd = []
+        show(mut s, page, id, ask)
+    } else if ask && page == 4 { s.out.push(page_cmd(s)) }
+}
+priv fn page_cmd(s: State) -> str {
+    let a: Vec<(str, str)> = [("p", "${s.page}")]
+    if s.page == 4 { a.push(("s", "${s.section}")) }
+    cmd_with("page", [("id", if s.page == 5 { s.cur.clone() } else { "" })], a)
+}
+pub fn show(mut s: State, page: u64, id: str, ask: bool) {
+    s.page = page
+    s.page_n += 1
+    s.drop = Drop {}
+    if page > 1 { s.win_page = page }
+    if page == 5 {
+        if s.cur != id { s.mods = []; s.mods_of = ""; s.shots = []; s.shots_of = ""; s.log = []; s.log_of = ""; s.kind = 0; s.mod_find = "" }
+        s.cur = id.clone()
+        s.tab = 0
+    }
+    if page == 3 { s.held = false; s.spin = 0.0; s.yaw_to = s.yaw }
+    s.want_at = s.ticks
+    if ask { s.out.push(page_cmd(s)) }
+}

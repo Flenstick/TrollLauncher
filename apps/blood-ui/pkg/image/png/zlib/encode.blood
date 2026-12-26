@@ -1,0 +1,733 @@
+/// Streaming and fast photo-residual zlib encoder for `zlib.blood`.
+namespace image.png
+
+// -------------------- Streaming / fast zlib encoder --------------------
+
+/// A photo's filtered bytes are small, but long equal strings are rare.
+/// Sample three-byte repeats (DEFLATE's minimum match length) before paying
+/// for a full sliding-window search. Flat art, text and small images still
+/// use the standard compressor.
+pub fn photo_residuals(raw: [u8]) -> bool {
+    if raw.len() < 256 { return false }
+    let seen = [0xffff_ffffu32; 1024]
+    let matches: u32 = 0
+    let step = std.num.max<u64>(1, (raw.len() - 4) / 2048)
+    let samples = std.num.min<u64>(2048, (raw.len() - 4) / step + 1)
+    for i in 0..samples {
+        let word = std.bytes.load_u32_le(raw, i * step) & 0x00ff_ffffu32
+        let slot = word.wrapping_mul(0x9e3779b1) >> 22
+        if seen[slot] == word { matches += 1 }
+        seen[slot] = word
+    }
+    matches * 3 < samples
+}
+
+@derive(Copy)
+pub struct FastWriter { pos: u64, acc: u64, used: u64 }
+
+@inline
+@overflow(wrap)
+priv fn fast_append(mut w: FastWriter, mut out: [u8], value: u64, width: u64) {
+    let live = w.used
+    let acc = w.acc | (value << live)
+    let total = live + width
+    std.bytes.store_u64_le_slice(mut out, w.pos, acc)
+    let flush = total & 56
+    w.pos += total >> 3
+    w.acc = acc >> flush
+    w.used = total & 7
+}
+
+@inline
+@overflow(wrap)
+priv fn fast_put(mut w: FastWriter, mut out: [u8], value: u32, width: u32) {
+    fast_append(mut w, mut out, value.to_u64(), width.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn fast_quad(mut w: FastWriter, mut out: [u8], a: u32, b: u32, c: u32, d: u32) {
+    let lo = (a >> 6) | ((b >> 6) << (a & 31u32))
+    let hi = (c >> 6) | ((d >> 6) << (c & 31u32))
+    let n = (a & 15u32) + (b & 15u32)
+    let width = n + (c & 15u32) + (d & 15u32)
+    fast_append(mut w, mut out, lo.to_u64() | (hi.to_u64() << n.to_u64()), width.to_u64())
+}
+
+/// Flush the at-most-seven pending bits with zero padding so a stored
+/// block or the final stream ends on a byte boundary.
+@overflow(wrap)
+pub fn fast_align(mut w: FastWriter, mut out: [u8]) {
+    if w.used > 0 {
+        out[w.pos] = w.acc.to_u8()
+        w.pos += 1
+        w.acc = 0
+        w.used = 0
+    }
+}
+
+/// Incremental RFC 1950 Adler-32; delegates to [[std.compress.deflate.adler32_from]].
+@inline
+@overflow(wrap)
+pub fn adler32_update(a0: u32, b0: u32, bytes: [u8]) -> (u32, u32) {
+    let s: u32 = std.compress.deflate.adler32_from(((b0 % 65521u32) << 16) | (a0 % 65521u32), bytes)
+    (s & 0xffffu32, s >> 16)
+}
+
+/// Reusable scratch state for per-block 10-bit canonical Huffman construction,
+/// avoiding per-block heap allocation and stack `memset` calls.
+pub struct HuffScratch {
+    priv weight: Vec<u16>,
+    priv parent: Vec<u16>,
+    priv length: Vec<u8>,
+    priv order: Vec<u16>,
+    priv scratch: Vec<u16>,
+    priv queue: Vec<u16>,
+    priv counts: Vec<u16>,
+    priv words: Vec<u32>,
+    priv pair: Vec<u32>,
+    priv pair_mode: u8,
+}
+
+pub fn HuffScratch.new() -> HuffScratch {
+    HuffScratch {
+        weight: Vec.filled(515, 0),
+        parent: Vec.filled(515, 0),
+        length: Vec.filled(515, 0),
+        order: Vec.filled(257, 0),
+        scratch: Vec.filled(257, 0),
+        queue: Vec.filled(257, 0),
+        counts: Vec.filled(256, 0),
+        words: Vec.filled(257, 0),
+        pair: Vec.filled(4096, 0),
+        pair_mode: 0,
+    }
+}
+
+/// Build 10-bit length-limited canonical LSB-first codes matching
+/// `image.entropy.canonical(freq, 10)` using 2-pass 8-bit LSD radix sort
+/// (smoothed weights are <= 2048 < 65536) and a two-queue O(n) merge.
+@overflow(wrap)
+priv fn canonical_10_into(mut s: HuffScratch) {
+    let weight = s.weight.view_of_mut()
+    let parent = s.parent.view_of_mut()
+    let length = s.length.view_of_mut()
+    let order = s.order.view_of_mut()
+    let scratch = s.scratch.view_of_mut()
+    let queue = s.queue.view_of_mut()
+    let counts = s.counts.view_of_mut()
+    let words = s.words.view_of_mut()
+    if weight.len() < 515 || parent.len() < 515 || length.len() < 515
+        || order.len() < 257 || scratch.len() < 257 || queue.len() < 257
+        || counts.len() < 256 || words.len() < 257 { return }
+    while true {
+        let count: u64 = 0
+        let max_w: u16 = 0
+        for i in 0..257u64 {
+            let w = weight[i]
+            if w != 0 {
+                order[count] = i.to_u16()
+                count += 1
+                if w > max_w { max_w = w }
+            }
+        }
+        if count < 2 { return }
+        for b in 0..256u64 { counts[b] = 0 }
+        for k in 0..count {
+            let bucket = (weight[order[k].to_u64()] & 255u16).to_u64()
+            counts[bucket] = counts[bucket] + 1
+        }
+        let total: u16 = 0
+        for b in 0..256u64 {
+            let c = counts[b]
+            counts[b] = total
+            total += c
+        }
+        for k in 0..count {
+            let node = order[k]
+            let bucket = (weight[node.to_u64()] & 255u16).to_u64()
+            let dst = counts[bucket].to_u64()
+            scratch[dst] = node
+            counts[bucket] = counts[bucket] + 1
+        }
+        if max_w >= 256u16 {
+            let hi_max = (max_w >> 8).to_u64() + 1
+            for b in 0..hi_max { counts[b] = 0 }
+            for k in 0..count {
+                let bucket = (weight[scratch[k].to_u64()] >> 8).to_u64()
+                counts[bucket] = counts[bucket] + 1
+            }
+            let total2: u16 = 0
+            for b in 0..hi_max {
+                let c = counts[b]
+                counts[b] = total2
+                total2 += c
+            }
+            for k in 0..count {
+                let node = scratch[k]
+                let bucket = (weight[node.to_u64()] >> 8).to_u64()
+                let dst = counts[bucket].to_u64()
+                order[dst] = node
+                counts[bucket] = counts[bucket] + 1
+            }
+        } else {
+            for k in 0..count { order[k] = scratch[k] }
+        }
+        let leaf: u64 = 0
+        let head: u64 = 0
+        let tail: u64 = 0
+        let next: u64 = 257
+        let remaining = count
+        while remaining > 1 {
+            let a: u64 = if leaf < count && (head == tail || weight[order[leaf].to_u64()] <= weight[queue[head].to_u64()]) {
+                let node = order[leaf].to_u64()
+                leaf += 1
+                node
+            } else {
+                let node = queue[head].to_u64()
+                head += 1
+                node
+            }
+            let b: u64 = if leaf < count && (head == tail || weight[order[leaf].to_u64()] <= weight[queue[head].to_u64()]) {
+                let node = order[leaf].to_u64()
+                leaf += 1
+                node
+            } else {
+                let node = queue[head].to_u64()
+                head += 1
+                node
+            }
+            parent[a] = next.to_u16()
+            parent[b] = next.to_u16()
+            weight[next] = weight[a] + weight[b]
+            parent[next] = 0
+            queue[tail] = next.to_u16()
+            tail += 1
+            next += 1
+            remaining -= 1
+        }
+        let longest: u8 = 0
+        let cursor = next
+        while cursor > 257u64 {
+            cursor -= 1
+            let p = parent[cursor].to_u64()
+            length[cursor] = if p == 0 { 0 } else { length[p] + 1 }
+        }
+        for k in 0..count {
+            let node = order[k].to_u64()
+            let d = length[parent[node].to_u64()] + 1
+            length[node] = d
+            if d > longest { longest = d }
+        }
+        if longest <= 10u8 { break }
+        for k in 0..count {
+            let node = order[k].to_u64()
+            weight[node] = (weight[node] + 1u16) >> 1
+        }
+    }
+    let starts = [0u32; 16]
+    for i in 0..257u64 {
+        if weight[i] != 0 {
+            let bits = length[i].to_u64()
+            if bits != 0 { starts[bits] = starts[bits] + 1 }
+        }
+    }
+    let first: u32 = 0
+    for i in 1..11u64 {
+        let c = starts[i]
+        starts[i] = first
+        first = (first + c) << 1
+    }
+    for i in 0..257u64 {
+        if weight[i] != 0 {
+            let bits = length[i].to_u32()
+            if bits != 0 {
+                let code = starts[bits.to_u64()]
+                starts[bits.to_u64()] = code + 1
+                words[i] = (rev_bits16(code, bits) << 6) | bits
+            } else {
+                words[i] = 0
+            }
+        } else {
+            words[i] = 0
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn build_literal_table_fast(block: [u8], mut s: HuffScratch) -> (u64, u8) {
+    let n = block.len()
+    if n > 65535u64 { return (0u64, 0u8) }
+    let hb = [0u16; 4096]
+    let at: u64 = 0u64
+    if n >= 16u64 {
+        let lim = n - 16u64
+        while at <= lim {
+            let w0 = std.bytes.load_u32_le(block, at)
+            let w1 = std.bytes.load_u32_le(block, at + 4u64)
+            let w2 = std.bytes.load_u32_le(block, at + 8u64)
+            let w3 = std.bytes.load_u32_le(block, at + 12u64)
+            let k0 = (w0 & 255u32).to_u64(); hb[k0] = hb[k0].wrapping_add(1u16)
+            let k1 = 256u64 | ((w0 >> 8u32) & 255u32).to_u64(); hb[k1] = hb[k1].wrapping_add(1u16)
+            let k2 = 512u64 | ((w0 >> 16u32) & 255u32).to_u64(); hb[k2] = hb[k2].wrapping_add(1u16)
+            let k3 = 768u64 | (w0 >> 24u32).to_u64(); hb[k3] = hb[k3].wrapping_add(1u16)
+            let k4 = 1024u64 | (w1 & 255u32).to_u64(); hb[k4] = hb[k4].wrapping_add(1u16)
+            let k5 = 1280u64 | ((w1 >> 8u32) & 255u32).to_u64(); hb[k5] = hb[k5].wrapping_add(1u16)
+            let k6 = 1536u64 | ((w1 >> 16u32) & 255u32).to_u64(); hb[k6] = hb[k6].wrapping_add(1u16)
+            let k7 = 1792u64 | (w1 >> 24u32).to_u64(); hb[k7] = hb[k7].wrapping_add(1u16)
+            let k8 = 2048u64 | (w2 & 255u32).to_u64(); hb[k8] = hb[k8].wrapping_add(1u16)
+            let k9 = 2304u64 | ((w2 >> 8u32) & 255u32).to_u64(); hb[k9] = hb[k9].wrapping_add(1u16)
+            let k10 = 2560u64 | ((w2 >> 16u32) & 255u32).to_u64(); hb[k10] = hb[k10].wrapping_add(1u16)
+            let k11 = 2816u64 | (w2 >> 24u32).to_u64(); hb[k11] = hb[k11].wrapping_add(1u16)
+            let k12 = 3072u64 | (w3 & 255u32).to_u64(); hb[k12] = hb[k12].wrapping_add(1u16)
+            let k13 = 3328u64 | ((w3 >> 8u32) & 255u32).to_u64(); hb[k13] = hb[k13].wrapping_add(1u16)
+            let k14 = 3584u64 | ((w3 >> 16u32) & 255u32).to_u64(); hb[k14] = hb[k14].wrapping_add(1u16)
+            let k15 = 3840u64 | (w3 >> 24u32).to_u64(); hb[k15] = hb[k15].wrapping_add(1u16)
+            at += 16u64
+        }
+    }
+    while at < n {
+        let kb = block[at].to_u64(); hb[kb] = hb[kb].wrapping_add(1u16)
+        at += 1u64
+    }
+    let in16: u64 = 0u64
+    let in32: u64 = 0u64
+    let gi: u64 = 0u64
+    while gi < 256u64 {
+        let a0 = std.simd.u16x16.load_slice(hb, gi) + std.simd.u16x16.load_slice(hb, gi + 256u64)
+        let a1 = std.simd.u16x16.load_slice(hb, gi + 512u64) + std.simd.u16x16.load_slice(hb, gi + 768u64)
+        let a2 = std.simd.u16x16.load_slice(hb, gi + 1024u64) + std.simd.u16x16.load_slice(hb, gi + 1280u64)
+        let a3 = std.simd.u16x16.load_slice(hb, gi + 1536u64) + std.simd.u16x16.load_slice(hb, gi + 1792u64)
+        let a4 = std.simd.u16x16.load_slice(hb, gi + 2048u64) + std.simd.u16x16.load_slice(hb, gi + 2304u64)
+        let a5 = std.simd.u16x16.load_slice(hb, gi + 2560u64) + std.simd.u16x16.load_slice(hb, gi + 2816u64)
+        let a6 = std.simd.u16x16.load_slice(hb, gi + 3072u64) + std.simd.u16x16.load_slice(hb, gi + 3328u64)
+        let a7 = std.simd.u16x16.load_slice(hb, gi + 3584u64) + std.simd.u16x16.load_slice(hb, gi + 3840u64)
+        let sum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))
+        std.simd.u16x16.store_slice(sum, mut hb, gi)
+        gi += 16u64
+    }
+    {
+        let weight = s.weight.view_of_mut()
+        if weight.len() < 257u64 { return (0u64, 0u8) }
+        for i in 0..256u64 {
+            let count = hb[i].to_u32()
+            if count != 0u32 {
+                weight[i] = (1u32 + (count >> 5u32)).to_u16()
+                if i < 16u64 || i >= 240u64 { in16 += count.to_u64(); in32 += count.to_u64() }
+                else if i < 32u64 || i >= 224u64 { in32 += count.to_u64() }
+            } else {
+                weight[i] = 0u16
+            }
+        }
+        weight[256] = 1u16
+    }
+    canonical_10_into(mut s)
+    let ws = s.words.view_of()
+    if ws.len() < 257 { return (0, 0) }
+    let data_bits: u64 = 0
+    let min_len: u8 = 15u8
+    for i in 0..256u64 {
+        let count = hb[i].to_u64()
+        if count != 0 {
+            let len = (ws[i] & 15u32).to_u8()
+            data_bits += count * len.to_u64()
+            if len < min_len { min_len = len }
+        }
+    }
+    s.pair_mode = if n < 1024u64 { 0u8 } else if in16 * 1000u64 >= n * 995u64 { 1u8 } else if in32 * 100u64 >= n * 98u64 && n >= 2048u64 { 2u8 } else { 0u8 }
+    (1106u64 + data_bits + (ws[256] & 15u32).to_u64(), min_len)
+}
+
+/// Build a 32x32 pair table indexed by the bijection `b & 31` for `b in [-16, 15]`.
+priv fn build_pair_table16(words: [u32], mut pair: [u32]) {
+    if words.len() < 257 || pair.len() < 1024 { return }
+    for j in 0..32u64 {
+        let wj = words[if j < 16 { j } else { j + 224 }]
+        let cj = wj >> 6
+        let lj = wj & 15u32
+        let row_off = j << 5
+        for i in 0..32u64 {
+            let wi = words[if i < 16 { i } else { i + 224 }]
+            let ci = wi >> 6
+            let li = wi & 15u32
+            let idx = row_off + i
+            if idx < 1024 { pair[idx] = ((ci | (cj << (li & 31u32))) << 6) | (li + lj) }
+        }
+    }
+}
+
+/// Build a 64x64 pair table indexed by the bijection `b & 63` for `b in [-32, 31]`.
+priv fn build_pair_table32(words: [u32], mut pair: [u32]) {
+    if words.len() < 257 || pair.len() < 4096 { return }
+    for j in 0..64u64 {
+        let wj = words[if j < 32 { j } else { j + 192 }]
+        let cj = wj >> 6
+        let lj = wj & 15u32
+        let row_off = j << 6
+        for i in 0..64u64 {
+            let wi = words[if i < 32 { i } else { i + 192 }]
+            let ci = wi >> 6
+            let li = wi & 15u32
+            let idx = row_off + i
+            if idx < 4096 { pair[idx] = ((ci | (cj << (li & 31u32))) << 6) | (li + lj) }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn emit_tail_literals(block: [u8], words: [u32], from: u64, mut out: [u8], mut w: FastWriter) {
+    let i = from
+    let n = block.len()
+    while i + 4 <= n {
+        let word = std.bytes.load_u32_le(block, i)
+        fast_quad(mut w, mut out, words[(word & 255u32).to_u64()], words[((word >> 8) & 255u32).to_u64()],
+            words[((word >> 16) & 255u32).to_u64()], words[(word >> 24).to_u64()])
+        i += 4
+    }
+    while i < n {
+        let packed = words[block[i].to_u64()]
+        fast_put(mut w, mut out, packed >> 6, packed & 15u32)
+        i += 1
+    }
+    fast_put(mut w, mut out, words[256] >> 6, words[256] & 15u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_quad_u64(a0: u32, a1: u32, a2: u32, a3: u32) -> (u64, u64) {
+    let lo = (a0 >> 6) | ((a1 >> 6) << (a0 & 31u32))
+    let hi = (a2 >> 6) | ((a3 >> 6) << (a2 & 31u32))
+    let n = (a0 + a1) & 31u32
+    let w = ((a0 + a1 + a2 + a3) & 63u32).to_u64()
+    (lo.to_u64() | (hi.to_u64() << (n & 31u32).to_u64()), w)
+}
+
+@cold
+@overflow(wrap)
+priv fn emit_word_slow_min2(word: u64, words: [u32], mut out: [u8], pos: u64, acc: u64, used: u64) -> FastWriter {
+    let w = FastWriter { pos, acc, used }
+    fast_quad(mut w, mut out, words[word & 255], words[(word >> 8) & 255],
+        words[(word >> 16) & 255], words[(word >> 24) & 255])
+    fast_quad(mut w, mut out, words[(word >> 32) & 255], words[(word >> 40) & 255],
+        words[(word >> 48) & 255], words[word >> 56])
+    w
+}
+
+/// Shared 8-symbol `min_len >= 2` emitter with carry-chain break and constant-offset 128-bit
+/// split stores (`mode`: `0` = quad lookup, `1` = pair16, `2` = pair32).
+@inline(always)
+priv fn emit_min2(block: [u8], words: [u32], pair: [u32], mut out: [u8], mut w: FastWriter, mode: u8) {
+    let min_pair: u64 = if mode == 1u8 { 1024 } else if mode == 2u8 { 4096 } else { 0 }
+    if words.len() < 257 || pair.len() < min_pair || out.len() < 16 || block.len() < 8 {
+        emit_tail_literals(block, words, 0, mut out, mut w)
+        return
+    }
+    let pos = w.pos
+    let acc = w.acc
+    let used = w.used & 7
+    let in_lim = block.len() - 8
+    let n_out = out.len()
+    let i: u64 = 0
+    while i <= in_lim && pos <= n_out - 16 && pos <= n_out - 8 && pos + 8 <= n_out - 8 {
+        let word = std.bytes.load_u64_le(block, i)
+        let fast = true
+        let v0: u64 = 0
+        let v1: u64 = 0
+        let w0: u64 = 0
+        let w1: u64 = 0
+        if mode == 0u8 {
+            let lo_w = word.to_u32()
+            let (qv0, qw0) = pack_quad_u64(words[(lo_w & 255u32).to_u64()], words[((lo_w >> 8u32) & 255u32).to_u64()], words[((lo_w >> 16u32) & 255u32).to_u64()], words[(lo_w >> 24u32).to_u64()])
+            let hi_w = (word >> 32).to_u32()
+            let (qv1, qw1) = pack_quad_u64(words[(hi_w & 255u32).to_u64()], words[((hi_w >> 8u32) & 255u32).to_u64()], words[((hi_w >> 16u32) & 255u32).to_u64()], words[(hi_w >> 24u32).to_u64()])
+            v0 = qv0; w0 = qw0; v1 = qv1; w1 = qw1
+        } else {
+            let pmask = if mode == 1u8 { 0x7070_7070_7070_7070u64 } else { 0x6060_6060_6060_6060u64 }
+            if ((word ^ (word >> 1)) & pmask) == 0u64 {
+                let idx = if mode == 1u8 {
+                    (word & 0x001f_001f_001f_001fu64) | ((word >> 3) & 0x03e0_03e0_03e0_03e0u64)
+                } else {
+                    (word & 0x003f_003f_003f_003fu64) | ((word >> 2) & 0x0fc0_0fc0_0fc0_0fc0u64)
+                }
+                let em = if mode == 1u8 { 0x3ffu64 } else { 0xfffu64 }
+                let p0 = pair[idx & em]
+                let p1 = pair[(idx >> 16) & em]
+                let p2 = pair[(idx >> 32) & em]
+                let p3 = pair[(idx >> 48) & em]
+                v0 = (p0 >> 6).to_u64() | ((p1 >> 6).to_u64() << (p0.to_u64() & 63))
+                v1 = (p2 >> 6).to_u64() | ((p3 >> 6).to_u64() << (p2.to_u64() & 63))
+                w0 = (p0.wrapping_add(p1) & 63u32).to_u64()
+                w1 = (p2.wrapping_add(p3) & 63u32).to_u64()
+            } else {
+                fast = false
+            }
+        }
+        if fast {
+            let w01 = w0.wrapping_add(w1)
+            let tot0 = used.wrapping_add(w0)
+            let tot1 = used.wrapping_add(w01)
+            let u2 = tot1 & 7
+            std.bytes.store_u64_le_slice(mut out, pos, acc | (v0 << used) | (v1 << (tot0 & 63)))
+            std.bytes.store_u64_le_slice(mut out, pos + 8, v1 >> (64u64.wrapping_sub(tot0) & 63))
+            pos += (tot1 >> 3) & 15
+            acc = v1 >> (w1.wrapping_sub(u2) & 63)
+            used = u2
+        } else {
+            let nw = emit_word_slow_min2(word, words, mut out, pos, acc, used)
+            pos = nw.pos; acc = nw.acc; used = nw.used & 7
+        }
+        i += 8
+    }
+    w = FastWriter { pos, acc, used }
+    emit_tail_literals(block, words, i, mut out, mut w)
+}
+
+/// Branchless 8-symbol emitter when every occurring symbol has code length in
+/// `2..=10`. Each 4-symbol quad emits 8..=40 bits (`tot0 = used + w0 in 8..=47`,
+/// `64 - tot0 in 17..=56`), so the two quads pack into two constant-offset 64-bit
+/// stores at `pos` and `pos + 8` (zero variable-offset bounds checks), and the
+/// next `acc` is derived solely from `v1 >> (w1 - u2)` (breaking the carry chain).
+@cold
+priv fn emit_dynamic_min2(block: [u8], words: [u32], mut out: [u8], mut w: FastWriter) {
+    emit_min2(block, words, words, mut out, mut w, 0u8)
+}
+
+/// Checked 8-symbol pair16 emitter with `min_len >= 2` carry-chain break,
+/// constant-offset 128-bit split stores, and `@cold` slow fallback.
+@cold
+priv fn emit_pair16_min2(block: [u8], words: [u32], pair: [u32], mut out: [u8], mut w: FastWriter) {
+    emit_min2(block, words, pair, mut out, mut w, 1u8)
+}
+
+/// Checked 8-symbol pair32 emitter with `min_len >= 2` carry-chain break,
+/// constant-offset 128-bit split stores, and `@cold` slow fallback.
+@cold
+priv fn emit_pair32_min2(block: [u8], words: [u32], pair: [u32], mut out: [u8], mut w: FastWriter) {
+    emit_min2(block, words, pair, mut out, mut w, 2u8)
+}
+
+@overflow(wrap)
+priv fn emit_dynamic_body(block: [u8], words: [u32], mut out: [u8], mut w: FastWriter) {
+    if words.len() < 257 || out.len() < 16 { return }
+    let pos = w.pos
+    let acc = w.acc
+    let used = w.used
+    let n = block.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let word = std.bytes.load_u64_le(block, i)
+        let (v0, w0) = pack_quad_u64(words[word & 255], words[(word >> 8) & 255], words[(word >> 16) & 255], words[(word >> 24) & 255])
+        let (v1, w1) = pack_quad_u64(words[(word >> 32) & 255], words[(word >> 40) & 255], words[(word >> 48) & 255], words[word >> 56])
+        let t0 = acc | (v0 << (used & 63))
+        let tot0 = used + w0
+        std.bytes.store_u64_le_slice(mut out, pos, t0)
+        pos += tot0 >> 3
+        let t1 = (t0 >> (tot0 & 56)) | (v1 << (tot0 & 7))
+        let tot1 = (tot0 & 7) + w1
+        std.bytes.store_u64_le_slice(mut out, pos, t1)
+        pos += tot1 >> 3
+        acc = t1 >> (tot1 & 56)
+        used = tot1 & 7
+        i += 8
+    }
+    w = FastWriter { pos, acc, used }
+    emit_tail_literals(block, words, i, mut out, mut w)
+}
+
+/// Emit one <= 65535-byte block (stored or literal-only dynamic) directly into
+/// `out` while `block` is hot in cache. Caller must keep at least
+/// `block.len() + 14` bytes available past `w.pos`.
+@overflow(wrap)
+pub fn emit_photo_block(block: [u8], last: bool, mut s: HuffScratch, mut w: FastWriter, mut out: [u8]) {
+    if block.len() > 65535 { return }
+    let scratch_ok = s.words.len() >= 257 && s.weight.len() >= 515
+        && s.parent.len() >= 515 && s.length.len() >= 515
+        && s.order.len() >= 257 && s.scratch.len() >= 257
+        && s.queue.len() >= 257 && s.counts.len() >= 256
+    let (nbits, min_len) = if scratch_ok { build_literal_table_fast(block, mut s) } else { (0u64, 0u8) }
+    if nbits == 0 || nbits >= block.len() * 8 + 40 {
+        if w.pos > out.len() || out.len() - w.pos < block.len() + 8 { return }
+        fast_put(mut w, mut out, if last { 1u32 } else { 0u32 }, 3u32)
+        fast_align(mut w, mut out)
+        let len = block.len().to_u32()
+        let header = len | ((~len & 0xffffu32) << 16)
+        std.bytes.store_u32_le_slice(mut out, w.pos, header)
+        w.pos += 4
+        copy_bytes_slice(mut out, w.pos, block, 0, block.len())
+        w.pos += block.len()
+        return
+    }
+    let mode = s.pair_mode
+    if min_len >= 2u8 {
+        if mode == 1u8 {
+            let ws = s.words.view_of()
+            let ps = s.pair.view_of_mut()
+            build_pair_table16(ws, mut ps)
+        } else if mode == 2u8 {
+            let ws = s.words.view_of()
+            let ps = s.pair.view_of_mut()
+            build_pair_table32(ws, mut ps)
+        }
+    }
+    let words = s.words.view_of()
+    // 3-bit BFINAL/BTYPE(2) + 14-bit HLIT(0)/HDIST(0)/HCLEN(15) + 9-bit zeros for CL_ORDER[0..3] (16,17,18).
+    fast_put(mut w, mut out, (if last { 5u32 } else { 4u32 }) | (15u32 << 13), 26u32)
+    // 16 x 3-bit length-4 entries (0b100) for symbols 0..15 in CL_ORDER[3..19].
+    fast_append(mut w, mut out, 0x0000_9249_2492_4924u64, 48u64)
+    let ri: u64 = 0
+    while ri < 256u64 {
+        let p = REV4[(words[ri] & 15u32).to_u64()]
+            | (REV4[(words[ri + 1] & 15u32).to_u64()] << 4)
+            | (REV4[(words[ri + 2] & 15u32).to_u64()] << 8)
+            | (REV4[(words[ri + 3] & 15u32).to_u64()] << 12)
+            | (REV4[(words[ri + 4] & 15u32).to_u64()] << 16)
+            | (REV4[(words[ri + 5] & 15u32).to_u64()] << 20)
+            | (REV4[(words[ri + 6] & 15u32).to_u64()] << 24)
+            | (REV4[(words[ri + 7] & 15u32).to_u64()] << 28)
+        fast_put(mut w, mut out, p, 32u32)
+        ri += 8
+    }
+    fast_put(mut w, mut out, REV4[(words[256] & 15u32).to_u64()] | (8u32 << 4), 8u32)
+    if min_len >= 2u8 {
+        if mode == 1u8 {
+            emit_pair16_min2(block, words, s.pair.view_of(), mut out, mut w)
+        } else if mode == 2u8 {
+            emit_pair32_min2(block, words, s.pair.view_of(), mut out, mut w)
+        } else {
+            emit_dynamic_min2(block, words, mut out, mut w)
+        }
+    } else {
+        emit_dynamic_body(block, words, mut out, mut w)
+    }
+}
+
+/// Incremental 3-byte repeat detector for sampling filtered rows without
+/// materializing the full raw filtered raster.
+pub struct ResidualSampler {
+    priv seen: Vec<u32>,
+    priv matches: u32,
+    priv samples: u32,
+}
+
+pub fn ResidualSampler.new() -> ResidualSampler {
+    ResidualSampler { seen: Vec.filled(1024, 0xffff_ffffu32), matches: 0, samples: 0 }
+}
+
+@overflow(wrap)
+pub fn ResidualSampler.feed(mut r: ResidualSampler, data: [u8], max_samples: u64) {
+    if data.len() < 4 || max_samples == 0 || r.seen.len() < 1024 { return }
+    let span = data.len() - 4
+    let step = std.num.max<u64>(1, span / max_samples)
+    let count = std.num.min<u64>(max_samples, span / step + 1)
+    let seen = r.seen.view_of_mut()
+    for i in 0..count {
+        let word = std.bytes.load_u32_le(data, i * step) & 0x00ff_ffffu32
+        let slot = (word.wrapping_mul(0x9e3779b1u32) >> 22).to_u64()
+        if seen[slot] == word { r.matches += 1 }
+        seen[slot] = word
+    }
+    r.samples += count.to_u32()
+}
+
+pub fn ResidualSampler.is_photo(r: ResidualSampler) -> bool {
+    r.samples > 0 && r.matches.to_u64() * 3u64 < r.samples.to_u64()
+}
+
+/// Return true when every byte of `raw` equals `target`.
+@overflow(wrap)
+pub fn is_all_byte(raw: [u8], target: u8) -> bool {
+    let n = raw.len()
+    let splat = std.simd.u8x32.splat(target)
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let lim = n - 32u64
+        while i <= lim {
+            if (std.simd.u8x32.load(raw, i) == splat).bitmask() != 0xffff_ffffu32 { return false }
+            i += 32u64
+        }
+    }
+    while i < n {
+        if raw[i] != target { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Sample up to 2048 positions for short-period repeats (periods 1, 2, 3, 4, 6, 8 bytes)
+/// that dominate flat UI, gradient, striped, and checkerboard PNG scanlines.
+/// `std.compress.deflate` level 6's backward-DP `plan_cover` can latch onto far row-stride
+/// matches (e.g. across repeated filter-byte + zero-run scanlines) instead of short-distance
+/// runs; level 5's dual-link lazy matcher avoids that penalty and shrinks these streams by
+/// ~29–60% at comparable speed. All-uniform buffers (>= 16 KiB) return false so level 6's
+/// uniform-run fast path (`plan_rle_skip`) stays active.
+@overflow(wrap)
+pub fn short_period_dominant(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n <= 1_024u64 { return false }
+    let span = n - 12u64
+    let step = std.num.max<u64>(1u64, span / 2048u64)
+    let samples = std.num.min<u64>(2048u64, span / step + 1u64)
+    let first_b = raw[0]
+    let first8 = first_b.to_u64() * 0x0101_0101_0101_0101u64
+    let hits: u32 = 0u32
+    let same_first: u32 = 0u32
+    for i in 0..samples {
+        let at = i * step
+        let lo = std.bytes.load_u64_le(raw, at)
+        let hi = std.bytes.load_u32_le(raw, at + 8u64).to_u64()
+        let w = lo & 0xffff_ffffu64
+        if w == ((lo >> 8u64) & 0xffff_ffffu64)
+            || w == ((lo >> 16u64) & 0xffff_ffffu64)
+            || w == ((lo >> 24u64) & 0xffff_ffffu64)
+            || w == (lo >> 32u64)
+            || w == (((lo >> 48u64) | (hi << 16u64)) & 0xffff_ffffu64)
+            || w == hi
+        {
+            hits += 1u32
+        }
+        if lo == first8 { same_first += 1u32 }
+    }
+    if hits.to_u64() * 25u64 < samples * 23u64 { return false }
+    if same_first.to_u64() == samples && n >= 16_384u64 && is_all_byte(raw, first_b) { return false }
+    true
+}
+
+pub fn compress_rows(move raw: Vec<u8>) -> Vec<u8> {
+    if !photo_residuals(raw) {
+        if short_period_dominant(raw) {
+            return std.compress.deflate.deflate_zlib_level(raw, 5u8)
+        }
+        return std.compress.deflate.deflate_zlib(raw)
+    }
+    let n = raw.len()
+    let blocks = (n + 65534) / 65535
+    let cap = 2 + n + blocks * 6 + 24
+    let out: Vec<u8> = Vec.filled(cap, 0)
+    out[0] = 0x78
+    out[1] = 0x01
+    let scratch = HuffScratch.new()
+    let w = FastWriter { pos: 2, acc: 0, used: 0 }
+    let adler_a: u32 = 1
+    let adler_b: u32 = 0
+    {
+        let out_slice = out.view_of_mut()
+        let raw_slice = raw.view_of()
+        let at: u64 = 0
+        while at < n {
+            let end = std.num.min<u64>(at + 65535, n)
+            let block = raw_slice[at..end]
+            let (na, nb) = adler32_update(adler_a, adler_b, block)
+            adler_a = na
+            adler_b = nb
+            emit_photo_block(block, end == n, mut scratch, mut w, mut out_slice)
+            at = end
+        }
+        fast_align(mut w, mut out_slice)
+        let adler = (adler_b << 16) | adler_a
+        std.bytes.store_u32_le_slice(mut out_slice, w.pos, adler.swap_bytes())
+        w.pos += 4
+    }
+    out.truncate(w.pos)
+    out
+}

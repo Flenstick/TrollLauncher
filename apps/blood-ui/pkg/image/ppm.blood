@@ -1,0 +1,162 @@
+namespace image
+
+@derive(Copy)
+pub struct PpmCursor {
+    at: u64,
+    comments: u64,
+}
+
+@inline
+priv fn ppm_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn ppm_skip_comment(data: [u8], mut cursor: PpmCursor) fails { Error } {
+    if cursor.comments == 0 { fail Error.Malformed }
+    cursor.comments -= 1
+    while cursor.at < data.len() && data[cursor.at] != '\n' && data[cursor.at] != '\r' {
+        cursor.at += 1
+    }
+}
+
+priv fn ppm_number(data: [u8], mut cursor: PpmCursor) -> u32 fails { Error } {
+    while cursor.at < data.len() {
+        let c = data[cursor.at]
+        if c == '#' {
+            ppm_skip_comment(data, mut cursor)?
+        } else if ppm_space(c) {
+            cursor.at += 1
+        } else { break }
+    }
+    let start = cursor.at
+    let n: u64 = 0
+    while cursor.at < data.len() {
+        let c = data[cursor.at]
+        if ppm_space(c) || c == '#' { break }
+        if !std.text.is_ascii_digit(c) || cursor.at - start >= 10 { fail Error.Malformed }
+        n = n * 10 + (c - '0').to_u64()
+        cursor.at += 1
+    }
+    if cursor.at == start || n > 0xffffffff { fail Error.Malformed }
+    n.to_u32()
+}
+
+priv fn ppm_layout(data: [u8], caps: Caps) -> (Header, u32, PpmCursor) fails { Error } {
+    if data.len() < 3 || (!ppm_space(data[2]) && data[2] != '#') { fail Error.Malformed }
+    let cursor = PpmCursor { at: 2, comments: caps.max_chunks }
+    let w = ppm_number(data, mut cursor)?
+    let h = ppm_number(data, mut cursor)?
+    let maxval = ppm_number(data, mut cursor)?
+    if maxval == 0 || maxval > 65535 { fail Error.Malformed }
+    let header = new_header(.Ppm, w, h, 3, false, caps)?
+    // A comment directly attached to maxval ends before the single raster delimiter;
+    // any '#' after that delimiter is the first binary sample.
+    if cursor.at < data.len() && data[cursor.at] == '#' {
+        ppm_skip_comment(data, mut cursor)?
+    }
+    if cursor.at == data.len() || !ppm_space(data[cursor.at]) { fail Error.Malformed }
+    cursor.at += 1
+    (header, maxval, cursor)
+}
+
+@inline
+priv fn ppm_byte(sample: u32, maxval: u32) -> u8 fails { Error } {
+    if sample > maxval { fail Error.Malformed }
+    let scaled = sample * 255
+    let q = scaled / maxval
+    let twice = (scaled % maxval) * 2
+    if twice > maxval || (twice == maxval && q & 1 != 0) { (q + 1).to_u8() } else { q.to_u8() }
+}
+
+priv fn ppm_decode(data: [u8], header: Header, maxval: u32, start: PpmCursor) -> Image fails { Error } {
+    let cursor = start
+    let count = pixel_bytes(header.w, header.h, MAX_RASTER_PIXELS)? / 4
+    let plain = data[1] == '3'
+    let size: u64 = if !plain && maxval > 255 { 2 } else { 1 }
+    require(data, cursor.at, count * 3 * size)?
+    let pixels: Vec<u8> = Vec.filled(count * 4, 255)
+    if !plain && maxval == 255 {
+        let dst = pixels.slice_mut(0, count * 4)
+        expand_rgb(data[cursor.at..cursor.at + count * 3], mut dst, 0, false)
+    } else if !plain && maxval > 255 && count * 3 > maxval.to_u64() {
+        let lut_len: u64 = maxval.to_u64() + 1u64
+        let lut: Vec<u8> = Vec.with_capacity_u8(lut_len)
+        for v in 0u64..lut_len {
+            lut.push(ppm_byte(v.to_u32(), maxval)?)
+        }
+        let at: u64 = cursor.at
+        for i in 0..count {
+            let base: u64 = i * 4
+            for c in 0..3u64 {
+                let sample: u32 = be16(data, at)
+                at += 2u64
+                if sample > maxval { fail Error.Malformed }
+                pixels[base + c] = lut[sample.to_u64()]
+            }
+        }
+        cursor.at = at
+    } else if maxval == 255 {
+        for i in 0..count {
+            for c in 0..3u64 {
+                let value = ppm_number(data, mut cursor)?
+                if value > 255 { fail Error.Malformed }
+                pixels[i * 4 + c] = value.to_u8()
+            }
+        }
+    } else if !plain && maxval <= 255 && count * 3 > maxval.to_u64() {
+        let lut: [u8; 256] = [0u8; 256]
+        for v in 0u64..maxval.to_u64() + 1u64 {
+            lut[v] = ppm_byte(v.to_u32(), maxval)?
+        }
+        let at: u64 = cursor.at
+        for i in 0..count {
+            let base: u64 = i * 4
+            for c in 0..3u64 {
+                let sample: u32 = data[at].to_u32()
+                at += 1u64
+                if sample > maxval { fail Error.Malformed }
+                pixels[base + c] = lut[sample.to_u64()]
+            }
+        }
+        cursor.at = at
+    } else {
+        for i in 0..count {
+            for c in 0..3u64 {
+                let value = if plain {
+                    ppm_number(data, mut cursor)?
+                } else {
+                    let sample = if size == 1 { data[cursor.at].to_u32() } else { be16(data, cursor.at) }
+                    cursor.at += size
+                    sample
+                }
+                pixels[i * 4 + c] = ppm_byte(value, maxval)?
+            }
+        }
+    }
+    Image { w: header.w, h: header.h, pixels: move pixels }
+}
+
+/// Binary Netpbm P6, 8 bits per sample. PPM has no alpha channel; like JPEG
+/// this preserves the straight RGB values. Flatten first for a matte.
+pub fn ppm_encode(source: view Image) -> Vec<u8> fails { Error } {
+    let bytes = source_bytes(source, MAX_RASTER_PIXELS)?
+    let header = "P6\n${source.w} ${source.h}\n255\n"
+    let length = header.len() + (bytes / 4) * 3
+    let encoded: Vec<u8> = Vec.filled(length, 0)
+    let dst = encoded.slice_mut(0, length)
+    for i in 0..header.len() { dst[i] = header.byte(i) }
+    let src: u64 = 0
+    let at = header.len()
+    while at + 16 <= length {
+        let v = std.simd.u8x16.load(source.pixels, src)
+        std.simd.u8x16.store(pack_rgb4(v), mut dst, at)
+        src += 16
+        at += 12
+    }
+    while src < bytes {
+        dst[at] = source.pixels[src]
+        dst[at + 1] = source.pixels[src + 1]
+        dst[at + 2] = source.pixels[src + 2]
+        src += 4
+        at += 3
+    }
+    encoded
+}

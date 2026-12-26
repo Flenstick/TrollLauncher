@@ -1,0 +1,379 @@
+/// 13-bit pair-fused SoA zlib inflate, literal-run, and tail kernels.
+namespace image.png
+
+/// Outlined slow handler for a non-literal/subtable/EOB hit during `decode_gen_soa13`.
+/// Returns `0` = continue, `1` = EOB, `2` = malformed, `3` = finish in tail.
+@cold
+@overflow(wrap)
+pub fn decode_gen_soa13_event(
+    body: [u8],
+    bits_tbl: [u8],
+    vals_tbl: [u16],
+    sub_tbl: [u32],
+    ev_tbl: [u32],
+    lengths: [u8; 320],
+    hlit: u64,
+    hdist: u64,
+    mut dist_ready: bool,
+    mut dist: [u32],
+    window: u64,
+    expected: u64,
+    mut b: FastBits,
+    mut pos_io: u64,
+    mut out: [u8],
+) -> u8 {
+    if bits_tbl.len() < SOA13_LIT_SIZE || vals_tbl.len() < SOA13_LIT_SIZE || sub_tbl.len() < SOA_SUB_CAP || ev_tbl.len() < SOA13_EV_CAP || dist.len() < GEN_DIST_CAP {
+        return 3u8
+    }
+    if body.len() < 8u64 || expected > out.len() || out.len() < 16u64 || window == 0u64 || b.cnt > 63u64 {
+        return 3u8
+    }
+    let at = b.at
+    let word = b.buf
+    let cnow = b.cnt
+    let pos = pos_io
+    if pos > expected || expected - pos < 258u64 { return 3u8 }
+    for _ in 0..3u64 {
+        let idx = word & SOA13_LIT_MASK
+        let raw_b = bits_tbl[idx].to_u64()
+        if (raw_b & 0xb0u64) != 0u64 { break }
+        let bw = raw_b & 15u64
+        if bw == 0u64 || bw > 13u64 || bw > cnow { break }
+        if pos + 2u64 > out.len() { b = FastBits { at, buf: word, cnt: cnow }; pos_io = pos; return 3u8 }
+        std.bytes.store_u16_le_slice(mut out, pos, vals_tbl[idx])
+        pos += 1u64 + (raw_b >> 6u64)
+        word >>= bw
+        cnow -= bw
+    }
+    let ridx = word & SOA13_LIT_MASK
+    if cnow < SOA13_LIT_BITS || bits_tbl[ridx] != FAST_EOB_TAG {
+        b = FastBits { at, buf: word, cnt: cnow }
+        pos_io = pos
+        return 3u8
+    }
+    if cnow < 48u64 {
+        if at > body.len() - 8u64 {
+            b = FastBits { at, buf: word, cnt: cnow }
+            pos_io = pos
+            return 3u8
+        }
+        let cc = cnow & 63u64
+        word |= std.bytes.load_u64_le(body, at) << cc
+        at += (63u64 ^ cc) >> 3u64
+        cnow = cc | 56u64
+    }
+    let ei = vals_tbl[word & SOA13_LIT_MASK].to_u64()
+    if ei >= SOA13_EV_CAP { return 2u8 }
+    let e = ev_tbl[ei]
+    let is_sub = (e & GNL_KIND_MASK) == GNL_SUB
+    if is_sub {
+        word >>= SOA13_LIT_BITS; cnow -= SOA13_LIT_BITS
+        let sidx = (e >> 14u32).to_u64() + (word & 3u64)
+        if sidx >= sub_tbl.len() { return 2u8 }
+        e = sub_tbl[sidx]
+        if (e & GNL_CNT_MASK) != 0u32 {
+            let sw = (e & 15u32).to_u64()
+            if sw == 0u64 || sw > 2u64 || pos >= expected { return 2u8 }
+            out[pos] = (e >> 8u32).to_u8()
+            word >>= sw; cnow -= sw
+            b = FastBits { at, buf: word, cnt: cnow }
+            pos_io = pos + 1u64
+            return 0u8
+        }
+    }
+    let kind = e & GNL_KIND_MASK
+    let rw = (e & 15u32).to_u64()
+    let max_rw: u64 = if is_sub { 2u64 } else { 13u64 }
+    if kind == GNL_BAD || rw == 0u64 || rw > max_rw || rw > cnow { return 2u8 }
+    word >>= rw; cnow -= rw
+    if kind == GNL_EOB {
+        b = FastBits { at, buf: word, cnt: cnow }
+        pos_io = pos
+        return 1u8
+    }
+    if !decode_gen_soa_match_fast(e, lengths, hlit, hdist, mut dist_ready, mut dist, window, expected, mut word, mut cnow, mut pos, mut out) {
+        return 2u8
+    }
+    b = FastBits { at, buf: word, cnt: cnow }
+    pos_io = pos
+    0u8
+}
+
+/// 4-lookup branch-free-refill 13-bit SoA pair-fused literal-run inner loop.
+/// `shrx` ignores bit 6 (`0x40` = 2-symbol pair flag), while checking
+/// `((w0 | w1 | w2 | w3) & 0xb0) != 0 || ((w0 + w1 + w2 + w3) & 63) - 1 > 51`
+/// guarantees `1 <= wsum <= 52 <= 56 <= cnow` even for arbitrary direct calls.
+/// Precondition: `bits_tbl` and `vals_tbl` were built by `build_gen_soa13_pair` (forged
+/// mixed widths such as `[14, 5, 5, 5]` can pass the aggregate check while staying safe).
+@cold
+pub fn decode_gen_soa13_run(
+    body: [u8],
+    bits_tbl: [u8],
+    vals_tbl: [u16],
+    in_safe: u64,
+    out_safe: u64,
+    mut b: FastBits,
+    mut pos_io: u64,
+    mut out: [u8],
+) -> bool {
+    if bits_tbl.len() < SOA13_LIT_SIZE || vals_tbl.len() < SOA13_LIT_SIZE { return false }
+    if body.len() < 8u64 || in_safe > body.len() - 8u64 { return false }
+    if out.len() < 16u64 || out_safe > out.len() - 16u64 || b.cnt > 63u64 { return false }
+    let at = b.at
+    let buf = b.buf
+    let cnt = b.cnt
+    let pos = pos_io
+    while at <= in_safe && pos <= out_safe {
+        let c63 = cnt & 63u64
+        let word = buf | (std.bytes.load_u64_le(body, at) << c63)
+        at = at.wrapping_add((63u64 ^ c63) >> 3u64)
+        let cnow = c63 | 56u64
+        let i0 = word & SOA13_LIT_MASK
+        let w0 = bits_tbl[i0].to_u64()
+        let b1 = word >> (w0 & 63u64)
+        let i1 = b1 & SOA13_LIT_MASK
+        let w1 = bits_tbl[i1].to_u64()
+        let b2 = b1 >> (w1 & 63u64)
+        let i2 = b2 & SOA13_LIT_MASK
+        let w2 = bits_tbl[i2].to_u64()
+        let b3 = b2 >> (w2 & 63u64)
+        let i3 = b3 & SOA13_LIT_MASK
+        let w3 = bits_tbl[i3].to_u64()
+        let wor = (w0 | w1) | (w2 | w3)
+        let wsum = ((w0 + w1) + (w2 + w3)) & 63u64
+        if (wor & 0xb0u64) != 0u64 || wsum.wrapping_sub(1u64) > 51u64 {
+            b = FastBits { at, buf: word, cnt: cnow }
+            pos_io = pos
+            return true
+        }
+        buf = b3 >> (w3 & 63u64)
+        cnt = cnow.wrapping_sub(wsum)
+        let p0 = pos
+        std.bytes.store_u16_le_slice(mut out, p0, vals_tbl[i0])
+        let p1 = p0 + 1u64 + (w0 >> 6u64)
+        std.bytes.store_u16_le_slice(mut out, p1, vals_tbl[i1])
+        let p2 = p1 + 1u64 + (w1 >> 6u64)
+        std.bytes.store_u16_le_slice(mut out, p2, vals_tbl[i2])
+        let p3 = p2 + 1u64 + (w2 >> 6u64)
+        std.bytes.store_u16_le_slice(mut out, p3, vals_tbl[i3])
+        pos = p3 + 1u64 + (w3 >> 6u64)
+    }
+    b = FastBits { at, buf, cnt }
+    pos_io = pos
+    false
+}
+
+/// Single-symbol 13-bit SoA literal-run loop for high-entropy blocks with `fuse_pairs == false`,
+/// where no pair fits in 13 bits (`7 + 7 > 13`). Pipelines `i0`/`w0` across the 64-bit refill,
+/// checks all four widths with one `wsum.wrapping_sub(1) > 51` branch (catching `0x80` events,
+/// `0x40` pairs, and zero widths), and emits four bytes in one aligned-free `u32` store.
+/// Precondition: `bits_tbl` and `vals_tbl` were built by `build_gen_soa13_mode(..., false, ...)` (no `0x40` pairs).
+@cold
+pub fn decode_gen_soa13_lit_run(
+    body: [u8],
+    bits_tbl: [u8],
+    vals_tbl: [u16],
+    in_safe: u64,
+    out_safe: u64,
+    mut b: FastBits,
+    mut pos_io: u64,
+    mut out: [u8],
+) -> bool {
+    if bits_tbl.len() < SOA13_LIT_SIZE || vals_tbl.len() < SOA13_LIT_SIZE { return false }
+    if body.len() < 8u64 || in_safe > body.len() - 8u64 { return false }
+    if out.len() < 16u64 || out_safe > out.len() - 16u64 || b.cnt > 63u64 { return false }
+    let at = b.at
+    let buf = b.buf
+    let cnt = b.cnt
+    let pos = pos_io
+    if at > in_safe || pos > out_safe { return false }
+    if cnt < 13u64 {
+        let c0 = cnt & 63u64
+        buf |= std.bytes.load_u64_le(body, at) << c0
+        at = at.wrapping_add((63u64 ^ c0) >> 3u64)
+        cnt = c0 | 56u64
+    }
+    let i0 = buf & SOA13_LIT_MASK
+    let w0 = bits_tbl[i0].to_u64()
+    while at <= in_safe && pos <= out_safe {
+        let c63 = cnt & 63u64
+        let word = buf | (std.bytes.load_u64_le(body, at) << c63)
+        at = at.wrapping_add((63u64 ^ c63) >> 3u64)
+        let cnow = c63 | 56u64
+        if c63 < 13u64 {
+            i0 = word & SOA13_LIT_MASK
+            w0 = bits_tbl[i0].to_u64()
+        }
+        let b1 = word >> (w0 & 63u64)
+        let i1 = b1 & SOA13_LIT_MASK
+        let w1 = bits_tbl[i1].to_u64()
+        let b2 = b1 >> (w1 & 63u64)
+        let i2 = b2 & SOA13_LIT_MASK
+        let w2 = bits_tbl[i2].to_u64()
+        let b3 = b2 >> (w2 & 63u64)
+        let i3 = b3 & SOA13_LIT_MASK
+        let w3 = bits_tbl[i3].to_u64()
+        let wsum: u64 = (w0 + w1) + (w2 + w3)
+        if wsum.wrapping_sub(1u64) > 51u64 {
+            b = FastBits { at, buf: word, cnt: cnow }
+            pos_io = pos
+            return true
+        }
+        buf = b3 >> (w3 & 63u64)
+        let ni0 = buf & SOA13_LIT_MASK
+        let nw0 = bits_tbl[ni0].to_u64()
+        cnt = cnow.wrapping_sub(wsum)
+        let v0 = vals_tbl[i0].to_u32() & 0xffu32
+        let v1 = vals_tbl[i1].to_u32() & 0xffu32
+        let v2 = vals_tbl[i2].to_u32() & 0xffu32
+        let v3 = vals_tbl[i3].to_u32() & 0xffu32
+        std.bytes.store_u32_le_slice(mut out, pos, v0 | (v1 << 8u32) | (v2 << 16u32) | (v3 << 24u32))
+        pos += 4u64
+        i0 = ni0
+        w0 = nw0
+    }
+    b = FastBits { at, buf, cnt }
+    pos_io = pos
+    false
+}
+
+/// 13-bit SoA single-symbol general DEFLATE block driver (`fuse_pairs == false`). Returns `0` = tail, `1` = EOB, `2` = malformed.
+pub fn decode_gen_soa13_lit(
+    body: [u8],
+    bits_tbl: [u8],
+    vals_tbl: [u16],
+    sub_tbl: [u32],
+    ev_tbl: [u32],
+    lengths: [u8; 320],
+    hlit: u64,
+    hdist: u64,
+    mut dist_ready: bool,
+    mut dist: [u32],
+    window: u64,
+    expected: u64,
+    mut b: FastBits,
+    mut pos_io: u64,
+    mut out: [u8],
+) -> u8 {
+    if body.len() < 16u64 || expected < 288u64 || expected > std.u64.MAX - 16u64 || out.len() < expected + 16u64 || window == 0u64 {
+        return 0u8
+    }
+    let in_safe = body.len() - 16u64
+    let out_safe = expected - 288u64
+    while b.at <= in_safe && pos_io <= out_safe {
+        if !decode_gen_soa13_lit_run(body, bits_tbl, vals_tbl, in_safe, out_safe, mut b, mut pos_io, mut out) { break }
+        let ev = decode_gen_soa13_event(body, bits_tbl, vals_tbl, sub_tbl, ev_tbl, lengths, hlit, hdist, mut dist_ready, mut dist, window, expected, mut b, mut pos_io, mut out)
+        if ev == 1u8 || ev == 2u8 { return ev }
+        if ev == 3u8 { return 0u8 }
+    }
+    0u8
+}
+
+/// 13-bit SoA pair-fused general DEFLATE block driver. Returns `0` = tail, `1` = EOB, `2` = malformed.
+pub fn decode_gen_soa13(
+    body: [u8],
+    bits_tbl: [u8],
+    vals_tbl: [u16],
+    sub_tbl: [u32],
+    ev_tbl: [u32],
+    lengths: [u8; 320],
+    hlit: u64,
+    hdist: u64,
+    mut dist_ready: bool,
+    mut dist: [u32],
+    window: u64,
+    expected: u64,
+    mut b: FastBits,
+    mut pos_io: u64,
+    mut out: [u8],
+) -> u8 {
+    if body.len() < 16u64 || expected < 288u64 || expected > std.u64.MAX - 16u64 || out.len() < expected + 16u64 || window == 0u64 {
+        return 0u8
+    }
+    let in_safe = body.len() - 16u64
+    let out_safe = expected - 288u64
+    while b.at <= in_safe && pos_io <= out_safe {
+        if !decode_gen_soa13_run(body, bits_tbl, vals_tbl, in_safe, out_safe, mut b, mut pos_io, mut out) { break }
+        let ev = decode_gen_soa13_event(body, bits_tbl, vals_tbl, sub_tbl, ev_tbl, lengths, hlit, hdist, mut dist_ready, mut dist, window, expected, mut b, mut pos_io, mut out)
+        if ev == 1u8 || ev == 2u8 { return ev }
+        if ev == 3u8 { return 0u8 }
+    }
+    0u8
+}
+
+/// Tail decoder for 13-bit SoA pair tables. Emits only the first symbol of each
+/// entry using `lengths[sym0]` for its exact bit width.
+@overflow(wrap)
+pub fn decode_gen_soa13_tail(
+    body: [u8],
+    bits_tbl: [u8],
+    vals_tbl: [u16],
+    sub_tbl: [u32],
+    ev_tbl: [u32],
+    lengths: [u8; 320],
+    hlit: u64,
+    hdist: u64,
+    mut dist_ready: bool,
+    mut dist: [u32],
+    window: u64,
+    expected: u64,
+    mut b: FastBits,
+    mut pos_io: u64,
+    mut out: [u8],
+) -> bool {
+    if bits_tbl.len() < SOA13_LIT_SIZE || vals_tbl.len() < SOA13_LIT_SIZE || sub_tbl.len() < SOA_SUB_CAP || ev_tbl.len() < SOA13_EV_CAP || dist.len() < GEN_DIST_CAP || expected > out.len() || window == 0u64 || b.cnt > 63u64 {
+        return false
+    }
+    let pos = pos_io
+    while true {
+        if b.cnt < 15u64 { fast_refill(body, mut b) }
+        let idx = b.buf & SOA13_LIT_MASK
+        let raw_b = bits_tbl[idx]
+        if raw_b != FAST_EOB_TAG {
+            if (raw_b & 0xb0u8) != 0u8 { return false }
+            let bw = raw_b & 15u8
+            if bw == 0u8 || bw > 13u8 { return false }
+            let sym = (vals_tbl[idx] & 255u16).to_u64()
+            let w0 = lengths[sym].to_u64()
+            if w0 == 0u64 || w0 > 13u64 || w0 > b.cnt || pos >= expected { return false }
+            out[pos] = sym.to_u8()
+            pos += 1u64
+            b.buf >>= w0; b.cnt -= w0
+            continue
+        }
+        let ei = vals_tbl[idx].to_u64()
+        if ei >= SOA13_EV_CAP { return false }
+        let e = ev_tbl[ei]
+        if (e & GNL_KIND_MASK) == GNL_SUB {
+            if b.cnt < SOA13_LIT_BITS { return false }
+            let sidx = (e >> 14u32).to_u64() + ((b.buf >> SOA13_LIT_BITS) & 3u64)
+            if sidx >= sub_tbl.len() { return false }
+            let sub = sub_tbl[sidx]
+            if (sub & GNL_TAG_MASK) == GNL_BAD { return false }
+            let sw = (sub & 15u32).to_u64()
+            let tw = SOA13_LIT_BITS + sw
+            if sw == 0u64 || sw > 2u64 || tw > b.cnt { return false }
+            b.buf >>= tw; b.cnt -= tw
+            if (sub & GNL_CNT_MASK) != 0u32 {
+                if pos >= expected { return false }
+                out[pos] = (sub >> 8u32).to_u8()
+                pos += 1u64
+                continue
+            }
+            e = sub
+        } else {
+            if (e & GNL_KIND_MASK) == GNL_BAD { return false }
+            let rw = (e & 15u32).to_u64()
+            if rw == 0u64 || rw > 13u64 || rw > b.cnt { return false }
+            b.buf >>= rw; b.cnt -= rw
+        }
+        if (e & GNL_KIND_MASK) == GNL_EOB {
+            pos_io = pos
+            return true
+        }
+        if !decode_gen_soa_match_tail(body, e, lengths, hlit, hdist, mut dist_ready, mut dist, window, expected, mut b, mut pos, mut out) {
+            return false
+        }
+    }
+    false
+}

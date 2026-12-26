@@ -1,0 +1,116 @@
+namespace image
+
+/// A pixel rectangle, half-open on its right and bottom edges.
+@derive(Eq, Show, Copy)
+pub struct Rect { x: u32, y: u32, w: u32, h: u32 }
+
+/// A pixel's delta is its largest absolute channel difference. `DiffOptions.within(1)`
+/// absorbs the ±1 LSB rounding that GPU and Metal blends commonly introduce; the
+/// comparison itself runs on the CPU.
+@derive(Eq, Show, Copy)
+pub struct DiffOptions { tolerance: u8 = 0 }
+
+pub fn DiffOptions.exact() -> DiffOptions { DiffOptions {} }
+
+/// Allow pixels whose largest absolute channel difference is at most `tolerance`.
+pub fn DiffOptions.within(tolerance: u8) -> DiffOptions { DiffOptions { tolerance } }
+
+/// Frame-parity verdict. Each pixel counts once in `exact`, `within_tolerance` or
+/// `mismatched`; `histogram[d]` counts the pixels whose delta is `d`. `dirty` bounds
+/// the mismatched pixels.
+@derive(Copy)
+pub struct DiffReport {
+    w: u32,
+    h: u32,
+    tolerance: u8,
+    exact: u64 = 0,
+    within_tolerance: u64 = 0,
+    mismatched: u64 = 0,
+    max_delta: u8 = 0,
+    histogram: [u64; 256] = [0; 256],
+    dirty: Option<Rect> = .None,
+}
+
+pub fn DiffReport.total_pixels(r: DiffReport) -> u64 { r.w.to_u64() * r.h.to_u64() }
+
+pub fn DiffReport.passed(r: DiffReport) -> bool { r.mismatched == 0 }
+
+/// Compare two RGBA8 frames of the same size. Invalid buffers fail `Malformed` or
+/// `Unsupported` as in `resize`; frames of different sizes fail `Unsupported`.
+pub fn diff(expected: view Image, actual: view Image, options: DiffOptions) -> DiffReport fails { Error } {
+    let _ = source_bytes(expected, MAX_RASTER_PIXELS)?
+    let _ = source_bytes(actual, MAX_RASTER_PIXELS)?
+    if expected.w != actual.w || expected.h != actual.h { fail Error.Unsupported }
+    let report = DiffReport { w: expected.w, h: expected.h, tolerance: options.tolerance }
+    let row_bytes = expected.w.to_u64() * 4
+    for y in 0..expected.h {
+        diff_row(expected.pixels, actual.pixels, y, row_bytes, mut report)
+    }
+    report
+}
+
+/// Eight pixels per vector; an identical block costs one compare. The scalar tail
+/// finishes rows whose width is not a multiple of eight.
+priv fn diff_row(a: [u8], b: [u8], y: u32, row_bytes: u64, mut r: DiffReport) {
+    let base = y.to_u64() * row_bytes
+    let end = base + row_bytes
+    let at = base
+    while at + 32 <= end {
+        let va = std.simd.u8x32.load(a, at)
+        let vb = std.simd.u8x32.load(b, at)
+        let delta = va.sat_sub(vb) | vb.sat_sub(va)
+        if (delta == 0u8).bitmask() == 0xffff_ffff {
+            r.exact += 8
+            r.histogram[0] = r.histogram[0] + 8
+        } else {
+            let lanes = delta.to_array()
+            let x = ((at - base) / 4).to_u32()
+            for p in 0..8u64 {
+                let d = max4(lanes[p * 4], lanes[p * 4 + 1], lanes[p * 4 + 2], lanes[p * 4 + 3])
+                diff_tally(mut r, d, x + p.to_u32(), y)
+            }
+        }
+        at += 32
+    }
+    while at < end {
+        let d = max4(abs_delta(a[at], b[at]), abs_delta(a[at + 1], b[at + 1]),
+            abs_delta(a[at + 2], b[at + 2]), abs_delta(a[at + 3], b[at + 3]))
+        diff_tally(mut r, d, ((at - base) / 4).to_u32(), y)
+        at += 4
+    }
+}
+
+priv fn diff_tally(mut r: DiffReport, d: u8, x: u32, y: u32) {
+    let bin = d.to_u64()
+    r.histogram[bin] = r.histogram[bin] + 1
+    if d > r.max_delta { r.max_delta = d }
+    if d == 0 {
+        r.exact += 1
+    } else if d <= r.tolerance {
+        r.within_tolerance += 1
+    } else {
+        r.mismatched += 1
+        r.dirty = .Some(grow_rect(r.dirty, x, y))
+    }
+}
+
+priv fn grow_rect(dirty: Option<Rect>, x: u32, y: u32) -> Rect {
+    match dirty {
+        .None => Rect { x, y, w: 1, h: 1 },
+        .Some(r) => {
+            let x0 = std.num.min<u32>(r.x, x)
+            let y0 = std.num.min<u32>(r.y, y)
+            let x1 = std.num.max<u32>(r.x + r.w, x + 1)
+            let y1 = std.num.max<u32>(r.y + r.h, y + 1)
+            Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        },
+    }
+}
+
+@inline
+priv fn abs_delta(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+@inline
+priv fn max4(a: u8, b: u8, c: u8, d: u8) -> u8 {
+    std.num.max<u8>(std.num.max<u8>(a, b), std.num.max<u8>(c, d))
+}

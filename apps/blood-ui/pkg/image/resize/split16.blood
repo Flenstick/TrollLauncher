@@ -1,0 +1,768 @@
+/// General-ratio exact split-16 `i16x16.madd` horizontal and vertical resize path for `resize.blood`.
+/// Cached intermediate rows pack 4 output pixels per 64-byte line as `[lo (32B), hi (32B)]`
+/// (16 `i16` low halves followed by 16 centered `i16` high halves), halving vertical pointer
+/// pressure and keeping both halves co-located in L1d.
+namespace image
+
+@inline
+@overflow(wrap)
+priv fn horizontal_one_opaque_raw(src_row: [u8], window: Window, weights: [i16]) -> simd<i32, 4> {
+    let base = window.offset.to_u64()
+    let count = window.count.to_u64()
+    let pos = window.start.to_u64() * 4
+    let sum4 = std.simd.i32x4.splat(0)
+    for t in 0..count {
+        sum4 += expand4(src_row, pos + t * 4) * std.simd.i32x4.splat(weights[base + t].to_i32())
+    }
+    sum4
+}
+
+@inline
+@overflow(wrap)
+priv fn horizontal_one_alpha_raw(src_row: [u8], window: Window, weights: [i16]) -> simd<i32, 4> {
+    let base = window.offset.to_u64()
+    let count = window.count.to_u64()
+    let pos = window.start.to_u64() * 4
+    let sum4 = std.simd.i32x4.splat(0)
+    for t in 0..count {
+        let a = src_row[pos + 3].to_i32()
+        let v = std.simd.i32x4.from_array([
+            src_row[pos].to_i32() * a - 32768,
+            src_row[pos + 1].to_i32() * a - 32768,
+            src_row[pos + 2].to_i32() * a - 32768,
+            a,
+        ])
+        sum4 += v * std.simd.i32x4.splat(weights[base + t].to_i32())
+        pos += 4
+    }
+    sum4
+}
+
+@inline
+@overflow(wrap)
+priv fn pack_i32x8_lo16(v: simd<i32, 8>) -> simd<i16, 8> {
+    let a = v.to_array()
+    std.simd.i16x8.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+    ])
+}
+
+/// Packs one 2-row `simd<i32, 8>` horizontal pixel pair into split-16 low/high words and writes
+/// them into `dst` at `at0` and `at1`. Caller must ensure `at0, at1 <= dst.len() - 40`.
+@inline(always)
+@overflow(wrap)
+priv fn store_split16_pair_raw(h01: simd<i32, 8>, round16: simd<i32, 8>, mut pb: [u8; 32], mut dst: [u8], at0: u64, at1: u64) {
+    pack_i32x8_lo16(h01).store(mut pb, 0)
+    pack_i32x8_lo16(vsar8(vadd8(h01, round16), 16)).store(mut pb, 16)
+    std.bytes.store_u64_le_slice(mut dst, at0, std.bytes.load_u64_le(pb, 0))
+    std.bytes.store_u64_le_slice(mut dst, at1, std.bytes.load_u64_le(pb, 8))
+    std.bytes.store_u64_le_slice(mut dst, at0 + 32, std.bytes.load_u64_le(pb, 16))
+    std.bytes.store_u64_le_slice(mut dst, at1 + 32, std.bytes.load_u64_le(pb, 24))
+}
+
+@inline
+@overflow(wrap)
+pub fn store_split16_pair(h01: simd<i32, 8>, mut cache: [u8], at0: u64, at1: u64) {
+    if cache.len() < 40 { return }
+    let lim = cache.len() - 40
+    if at0 > lim || at1 > lim { return }
+    let pb = [0u8; 32]
+    store_split16_pair_raw(h01, std.simd.i32x8.splat(32768), mut pb, mut cache, at0, at1)
+}
+
+@inline
+@overflow(wrap)
+pub fn store_split16_one(h4: simd<i32, 4>, mut cache: [u8], at: u64) {
+    if cache.len() < 40 || at > cache.len() - 40 { return }
+    let h = h4.to_array()
+    for c in 0..4u64 {
+        std.bytes.store_u16_le_slice(mut cache, at + c * 2, h[c].to_u16())
+        std.bytes.store_u16_le_slice(mut cache, at + 32 + c * 2, ((h[c] + 32768) >> 16).to_u16())
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_one8(acc: simd<i32, 8>) -> simd<i32, 4> {
+    let a = acc.to_array()
+    std.simd.i32x4.from_array([a[0] + a[4], a[1] + a[5], a[2] + a[6], a[3] + a[7]])
+}
+
+@inline
+@overflow(wrap)
+pub fn split16_px_off(x: u64) -> u64 {
+    (x >> 2) * 64 + (x & 3) * 8
+}
+
+@inline
+pub fn split16_slot(sy: u32, slots: u64, mask: u64) -> u64 {
+    if mask != 0 { sy.to_u64() & mask } else if slots == 0 { 0 } else { sy.to_u64() % slots }
+}
+
+/// Premultiply `count` RGBA8 pixels into linear centered `i16` (`pm_lin`, 8B/px) plus 32 zero pad bytes.
+pub fn stage_row_alpha_lin(src: [u8], count: u64, mut pm_lin: [u8]) {
+    if pm_lin.len() < 32 || count > (pm_lin.len() - 32) / 8 || count > src.len() / 4 { return }
+    let g8 = count / 8
+    let need_s = g8 * 32
+    let need_d = g8 * 64
+    if g8 > 0 && src.len() >= need_s && pm_lin.len() >= need_d {
+        let s_sub = src[0..need_s]
+        for g in 0..g8 {
+            let s = g * 32
+            let d = g * 64
+            premul4_i16(std.simd.u8x16.load(s_sub, s)).store(mut pm_lin, d)
+            premul4_i16(std.simd.u8x16.load(s_sub, s + 16)).store(mut pm_lin, d + 32)
+        }
+    }
+    let px = g8 * 8
+    while px < count {
+        let si = px * 4
+        let di = px * 8
+        let a = src[si + 3].to_i32()
+        std.bytes.store_u16_le_slice(mut pm_lin, di, (src[si].to_i32() * a - 32768).to_u16())
+        std.bytes.store_u16_le_slice(mut pm_lin, di + 2, (src[si + 1].to_i32() * a - 32768).to_u16())
+        std.bytes.store_u16_le_slice(mut pm_lin, di + 4, (src[si + 2].to_i32() * a - 32768).to_u16())
+        std.bytes.store_u16_le_slice(mut pm_lin, di + 6, a.to_u16())
+        px += 1
+    }
+    std.simd.u8x32.splat(0).store(mut pm_lin, count * 8)
+}
+
+@inline
+pub fn load_alpha_pairs16(pm: [u8], off: u64) -> simd<i16, 16> {
+    if off > pm.len() || pm.len() - off < 32 { return std.simd.i16x16.splat(0) }
+    let sh = std.simd.u8x32.from_array([
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+        0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+    ])
+    u8x32_to_i16x16(std.simd.u8x32.swizzle(std.simd.u8x32.load(pm, off), sh))
+}
+
+/// Store a pair of row accumulators `[row_a (4 ch), row_b (4 ch)]` as split-16 `[lo, hi]` 64-bit words.
+/// Caller ensures `cache` has room at `at0..at0+40` and `at1..at1+40`; guarded redundantly for direct callers.
+@inline
+@overflow(wrap)
+pub fn store_split16_pair_fast(s01: simd<i32, 8>, mut cache: [u8], at0: u64, at1: u64) {
+    store_split16_pair(s01, mut cache, at0, at1)
+}
+
+/// Unstaged 8-row opaque horizontal pass packing 2 rows per `u8x32` lane pair and using in-lane
+/// `vpshufb` with zero-fill bytes (`128`) so each quad needs no `fold_pair8` and only 4 accumulators.
+/// Checks each source/weight window per `x` inside the loop; specializes `nq == 2` and falls back to scalar otherwise when quad buffers are insufficient.
+/// Store 8 rows of one split-16 horizontal output pixel (`c0..c7` + `at`) with one upfront bounds check.
+@inline(always)
+@overflow(wrap)
+pub fn store_split16_8(
+    s01: simd<i32, 8>, s23: simd<i32, 8>, s45: simd<i32, 8>, s67: simd<i32, 8>,
+    mut cache: [u8], c0: u64, c1: u64, c2: u64, c3: u64, c4: u64, c5: u64, c6: u64, c7: u64, at: u64,
+) {
+    let clen = cache.len()
+    if clen < 40 || at > clen - 40 { return }
+    let lim = clen - 40 - at
+    if c0 > lim || c1 > lim || c2 > lim || c3 > lim || c4 > lim || c5 > lim || c6 > lim || c7 > lim { return }
+    let round16 = std.simd.i32x8.splat(32768)
+    let pb = [0u8; 32]
+    store_split16_pair_raw(s01, round16, mut pb, mut cache, c0 + at, c1 + at)
+    store_split16_pair_raw(s23, round16, mut pb, mut cache, c2 + at, c3 + at)
+    store_split16_pair_raw(s45, round16, mut pb, mut cache, c4 + at, c5 + at)
+    store_split16_pair_raw(s67, round16, mut pb, mut cache, c6 + at, c7 + at)
+}
+
+priv fn resize_split16_safe(horizontal: view Kernel, vertical: view Kernel, opaque: bool) -> bool {
+    if !horizontal.i16_ok || !vertical.i16_ok { return false }
+    if opaque {
+        horizontal.max_norm <= 500_000 && vertical.max_norm <= 60_000
+    } else {
+        horizontal.max_norm <= 30_000 && vertical.max_norm <= 30_000
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SplitAlpha { Alpha, Opaque, SpeculativeOpaque }
+
+/// Compact scalar fallback when `vertical.max_count` exceeds `WORK_BUDGET / 64` (262,144 rows),
+/// packing `cache_lo` and `cache_hi` tightly at 16 bytes per pixel so cache stays within `WORK_BUDGET`.
+@cold
+@overflow(wrap)
+pub fn try_resize_split16_narrow(
+    source: view Image,
+    out_w: u32,
+    out_h: u32,
+    out_bytes: u64,
+    mode: SplitAlpha,
+    horizontal: view Kernel,
+    vertical: view Kernel,
+) -> Option<Image> fails { Error } {
+    let opaque = !(mode is .Alpha)
+    let verify_opaque = mode is .SpeculativeOpaque
+    let rows = vertical.max_count
+    if rows == 0 || out_w == 0 || out_h == 0 || source.w == 0 || source.h == 0 { return .None }
+    let v_weights = vertical.weights_i16.view_of()
+    let v_windows = vertical.windows.view_of()
+    let h_windows = horizontal.windows.view_of()
+    let h_weights = horizontal.weights_i16.view_of()
+    let h_quads = horizontal.quad_weights.view_of()
+    let h_qoff = horizontal.quad_offset.view_of()
+    let src_px = source.pixels.view_of()
+    let src_stride = source.w.to_u64() * 4
+    let out_stride = out_w.to_u64() * 4
+    let sh_u = source.h.to_u64()
+    let ow_u = out_w.to_u64()
+    let oh_u = out_h.to_u64()
+    if sh_u > src_px.len() / src_stride
+        || oh_u > 0xffff_ffff_ffff_ffffu64 / out_stride
+        || out_bytes != oh_u * out_stride
+        || h_windows.len() < ow_u
+        || v_windows.len() < oh_u
+    {
+        return .None
+    }
+    let rows_u = rows.to_u64()
+    let fit = WORK_BUDGET / (rows_u * 16)
+    if fit == 0 { fail Error.PixelLimit { w: out_w, h: out_h } }
+    let hw_len = h_weights.len()
+    let hq_len = h_quads.len()
+    let use_quads = horizontal.has_quads && h_qoff.len() >= ow_u
+    for x in 0..ow_u {
+        let hw = h_windows[x]
+        let hwo = hw.offset.to_u64()
+        let hwc = hw.count.to_u64()
+        if hw.count > source.w || hw.start > source.w - hw.count
+            || hwo > hw_len || hwc > hw_len - hwo
+        {
+            return .None
+        }
+        if use_quads {
+            let wl = ((hwc + 3) >> 2) * 16
+            let qo = h_qoff[x].to_u64()
+            if qo > hq_len || wl > hq_len - qo { return .None }
+        }
+    }
+    let vw_len = v_weights.len()
+    for oy in 0..oh_u {
+        let vw = v_windows[oy]
+        let tc = vw.count.to_u64()
+        let fw = vw.offset.to_u64()
+        if vw.count == 0 || vw.count > rows || fw > vw_len || tc > vw_len - fw
+            || vw.count > source.h || vw.start > source.h - vw.count
+        {
+            return .None
+        }
+    }
+    let block_w = std.num.min<u32>(out_w, fit.to_u32())
+    let pixels: Vec<u8> = Vec.filled(out_bytes, 0)
+    let cache_cap = rows_u * block_w.to_u64() * 4
+    let cache_lo: Vec<i16> = Vec.filled(cache_cap, 0)
+    let cache_hi: Vec<i16> = Vec.filled(cache_cap, 0)
+    let cache_rows: Vec<u32> = Vec.filled(rows_u, 0xffff_ffff)
+    let staged_rows: Vec<u8> = Vec.filled(if verify_opaque { sh_u } else { 0 }, 0)
+    let blocks = (out_w - 1) / block_w + 1
+    for block in 0..blocks {
+        let first_out = block * block_w
+        let bw = if out_w - first_out < block_w { out_w - first_out } else { block_w }
+        let bwu = bw.to_u64()
+        let fo = first_out.to_u64()
+        let row_len = bwu * 4
+        for i in 0..rows_u { cache_rows[i] = 0xffff_ffff }
+        for oy in 0..out_h {
+            let window = v_windows[oy.to_u64()]
+            let tap_count = window.count
+            let first_w = window.offset.to_u64()
+            let live_lo = window.start
+            for iy in 0..tap_count {
+                let sy = live_lo + iy
+                let slot = (sy % rows).to_u64()
+                if cache_rows[slot] != sy {
+                    let s_at = sy.to_u64() * src_stride
+                    let src_row = src_px[s_at..s_at + src_stride]
+                    if verify_opaque && staged_rows[sy.to_u64()] == 0 {
+                        if !opaque_fast(src_row) { return .None }
+                        staged_rows[sy.to_u64()] = 1
+                    }
+                    let cache_at = slot * row_len
+                    for x in 0..bwu {
+                        let hw = h_windows[fo + x]
+                        let h4 = if opaque {
+                            horizontal_one_opaque_raw(src_row, hw, h_weights)
+                        } else {
+                            horizontal_one_alpha_raw(src_row, hw, h_weights)
+                        }
+                        let h = h4.to_array()
+                        let px_at = cache_at + x * 4
+                        for c in 0..4u64 {
+                            cache_lo[px_at + c] = h[c].to_i16()
+                            cache_hi[px_at + c] = ((h[c] + 32768) >> 16).to_i16()
+                        }
+                    }
+                    cache_rows[slot] = sy
+                }
+            }
+            let out_at = (oy.to_u64() * ow_u + fo) * 4
+            let out_row = pixels.slice_mut(out_at, out_at + row_len)
+            for ox in 0..bwu {
+                let vlo0: i32 = 0; let vhi0: i32 = 0
+                let vlo1: i32 = 0; let vhi1: i32 = 0
+                let vlo2: i32 = 0; let vhi2: i32 = 0
+                let vlo3: i32 = 0; let vhi3: i32 = 0
+                for iy in 0..tap_count {
+                    let at = ((live_lo + iy) % rows).to_u64() * row_len + ox * 4
+                    let wy = v_weights[first_w + iy.to_u64()].to_i32()
+                    vlo0 += cache_lo[at].to_i32() * wy
+                    vhi0 += cache_hi[at].to_i32() * wy
+                    vlo1 += cache_lo[at + 1].to_i32() * wy
+                    vhi1 += cache_hi[at + 1].to_i32() * wy
+                    vlo2 += cache_lo[at + 2].to_i32() * wy
+                    vhi2 += cache_hi[at + 2].to_i32() * wy
+                    if !opaque {
+                        vlo3 += cache_lo[at + 3].to_i32() * wy
+                        vhi3 += cache_hi[at + 3].to_i32() * wy
+                    }
+                }
+                let word = if opaque {
+                    let r = clamp_u8_i32((vhi0 + (vlo0 >> 16) + 2048) >> 12)
+                    let g = clamp_u8_i32((vhi1 + (vlo1 >> 16) + 2048) >> 12)
+                    let b = clamp_u8_i32((vhi2 + (vlo2 >> 16) + 2048) >> 12)
+                    rgba_word(r, g, b, 255)
+                } else {
+                    let r = (vhi0 + (vlo0 >> 16) + 134_219_776) >> 12
+                    let g = (vhi1 + (vlo1 >> 16) + 134_219_776) >> 12
+                    let b = (vhi2 + (vlo2 >> 16) + 134_219_776) >> 12
+                    let a = (vhi3 + (vlo3 >> 16) + 2048) >> 12
+                    unpremul_rgba_word(r, g, b, a)
+                }
+                std.bytes.store_u32_le_slice(mut out_row, ox * 4, word)
+            }
+        }
+    }
+    if verify_opaque {
+        for sy in 0..sh_u {
+            if staged_rows[sy] == 0 {
+                if !opaque_fast(src_px[sy * src_stride..(sy + 1) * src_stride]) { return .None }
+            }
+        }
+    }
+    .Some(Image { w: out_w, h: out_h, pixels: move pixels })
+}
+
+pub fn try_resize_split16(
+    source: view Image,
+    out_w: u32,
+    out_h: u32,
+    out_bytes: u64,
+    mode: SplitAlpha,
+    horizontal: view Kernel,
+    vertical: view Kernel,
+) -> Option<Image> fails { Error } {
+    let opaque = !(mode is .Alpha)
+    let verify_opaque = mode is .SpeculativeOpaque
+    let rows = vertical.max_count
+    if rows == 0 || out_w == 0 || out_h == 0 || source.w == 0 || source.h == 0 { return .None }
+    let v_weights = vertical.weights_i16.view_of()
+    let v_windows = vertical.windows.view_of()
+    let h_windows = horizontal.windows.view_of()
+    let h_weights = horizontal.weights_i16.view_of()
+    let h_quads = horizontal.quad_weights.view_of()
+    let h_qoff = horizontal.quad_offset.view_of()
+    let src_px = source.pixels.view_of()
+    let src_stride = source.w.to_u64() * 4
+    let out_stride = out_w.to_u64() * 4
+    if source.h.to_u64() > src_px.len() / src_stride
+        || out_h.to_u64() > 0xffff_ffff_ffff_ffffu64 / out_stride
+        || out_bytes != out_h.to_u64() * out_stride
+        || h_windows.len() < out_w.to_u64()
+        || v_windows.len() < out_h.to_u64() {
+        return .None
+    }
+    let sh_u = source.h.to_u64()
+    let rows_u = rows.to_u64()
+    let vf_px = source.w.to_u64() * out_h.to_u64()
+    let hf_px = out_w.to_u64() * sh_u
+    if out_w <= source.w && out_h < source.h && horizontal.has_quads && vf_px <= hf_px * 2 {
+        if try_resize_split16_vfirst(source, out_w, out_h, out_bytes, mode, horizontal, vertical) is .Some(img) {
+            return .Some(img)
+        }
+    }
+    if rows_u > WORK_BUDGET / 16 { fail Error.PixelLimit { w: out_w, h: out_h } }
+    let want_slots = rows_u + 7
+    let p2: u64 = 8
+    while p2 < want_slots && p2 < sh_u { p2 = p2 << 1 }
+    let slots: u64 = if p2 >= sh_u { sh_u } else { p2 }
+    let mask: u64 = if p2 >= sh_u { 0 } else { p2 - 1 }
+    let fit_quads = WORK_BUDGET / (slots * 64)
+    if fit_quads == 0 {
+        let want4 = rows_u + 3
+        let p4: u64 = 4
+        while p4 < want4 && p4 < sh_u { p4 = p4 << 1 }
+        slots = if p4 >= sh_u { sh_u } else { p4 }
+        mask = if p4 >= sh_u { 0 } else { p4 - 1 }
+        fit_quads = WORK_BUDGET / (slots * 64)
+    }
+    if fit_quads == 0 && slots > rows_u {
+        slots = rows_u
+        mask = 0
+        fit_quads = WORK_BUDGET / (slots * 64)
+    }
+    if fit_quads == 0 {
+        return try_resize_split16_narrow(source, out_w, out_h, out_bytes, mode, horizontal, vertical)?
+    }
+    let vw_len = v_weights.len()
+    for oy in 0..out_h.to_u64() {
+        let vw = v_windows[oy]
+        let tc = vw.count.to_u64()
+        let fw = vw.offset.to_u64()
+        if vw.count == 0 || vw.count > rows || fw > vw_len || tc > vw_len - fw
+            || vw.count > source.h || vw.start > source.h - vw.count
+        {
+            return .None
+        }
+    }
+    let fit = fit_quads * 4
+    let block_w = std.num.min<u32>(out_w, fit.to_u32())
+    let max_row_bytes = ((block_w.to_u64() + 3) >> 2) * 64
+    let pixels: Vec<u8> = Vec.filled(out_bytes, 0)
+    let cache: Vec<u8> = Vec.filled(slots * max_row_bytes, 0)
+    let cache_rows: Vec<u32> = Vec.filled(slots, 0xffff_ffff)
+    let tap_at: Vec<u64> = Vec.filled(rows.to_u64(), 0)
+    let nz_at: Vec<u64> = Vec.filled(rows.to_u64(), 0)
+    let nz_w: Vec<i16> = Vec.filled(rows.to_u64(), 0)
+    let use_quads = horizontal.has_quads && h_qoff.len() >= out_w.to_u64()
+    let pm_stride = source.w.to_u64() * 8 + 64
+    if !opaque && use_quads && pm_stride > WORK_BUDGET {
+        use_quads = false
+    }
+    let allow_batch8 = opaque || !use_quads || pm_stride <= WORK_BUDGET / 8
+    let allow_batch4 = opaque || !use_quads || pm_stride <= WORK_BUDGET / 4
+    let pm_rows: u64 = if opaque || !use_quads { 0 } else if allow_batch8 { 8 } else if allow_batch4 { 4 } else { 1 }
+    let pm_lin: Vec<u8> = Vec.filled(pm_stride * pm_rows, 0)
+    let acc_lo = [0i32; 512]
+    let acc_hi = [0i32; 512]
+    let blocks = (out_w - 1) / block_w + 1
+    let staged_rows: Vec<u8> = Vec.filled(if verify_opaque { sh_u } else { 0 }, 0)
+    let hw_len = h_weights.len()
+    let hq_len = h_quads.len()
+    for block in 0..blocks {
+        let first_out = block * block_w
+        let bw = if out_w - first_out < block_w { out_w - first_out } else { block_w }
+        let bwu = bw.to_u64()
+        let fo = first_out.to_u64()
+        let out_row_len = bwu * 4
+        let row_bytes = ((bwu + 3) >> 2) * 64
+        let span_lo = h_windows[fo].start
+        let span_hi: u32 = span_lo
+        for x in 0..bwu {
+            let hw = h_windows[fo + x]
+            let hwo = hw.offset.to_u64()
+            let hwc = hw.count.to_u64()
+            if hw.count > source.w || hw.start > source.w - hw.count || hw.start < span_lo
+                || hwo > hw_len || hwc > hw_len - hwo
+            {
+                return .None
+            }
+            if use_quads {
+                let wl = ((hwc + 3) >> 2) * 16
+                let qo = h_qoff[fo + x].to_u64()
+                if qo > hq_len || wl > hq_len - qo { return .None }
+            }
+            let end_x = hw.start + hw.count
+            if end_x > span_hi { span_hi = end_x }
+        }
+        let span_cnt = (span_hi - span_lo).to_u64()
+        let span_b0 = span_lo.to_u64() * 4
+        let span_b1 = span_hi.to_u64() * 4
+        let hw_sub = h_windows[fo..fo + bwu]
+        let hqo_sub: [u32] = if use_quads { h_qoff[fo..fo + bwu] } else { h_qoff[0..0] }
+        for i in 0..slots { cache_rows[i] = 0xffff_ffff }
+        let vec_px = bw & 0xffff_fffcu32
+        let pm_row_need = span_cnt * 8 + 32
+        for oy in 0..out_h {
+            let window = v_windows[oy.to_u64()]
+            let tap_count = window.count
+            let taps = tap_count.to_u64()
+            let first_w = window.offset.to_u64()
+            if tap_count == 0 || tap_count > rows || first_w > v_weights.len() || taps > v_weights.len() - first_w {
+                return .None
+            }
+            if tap_count > source.h || window.start > source.h - tap_count { return .None }
+            let live_lo = window.start
+            let live_hi = live_lo + tap_count
+            let iy: u32 = 0
+            while iy < tap_count {
+                let sy = live_lo + iy
+                let slot = split16_slot(sy, slots, mask)
+                if cache_rows[slot] != sy {
+                    let can_batch = use_quads && slots >= 4 && (mask != 0 || slots >= sh_u)
+                    let batch: u32 = 1
+                    if can_batch && allow_batch8 && slots >= 8 && source.h - sy >= 8 && (sy + 7 - live_lo).to_u64() < slots {
+                        let safe8 = true
+                        for b in 1u32..8u32 {
+                            let sb = split16_slot(sy + b, slots, mask)
+                            let cur = cache_rows[sb]
+                            if cur == sy + b || (cur >= live_lo && cur < live_hi) { safe8 = false }
+                        }
+                        if safe8 { batch = 8 }
+                    }
+                    if batch == 1 && can_batch && allow_batch4 && source.h - sy >= 4 && (sy + 3 - live_lo).to_u64() < slots {
+                        if cache_rows[split16_slot(sy + 1, slots, mask)] != sy + 1
+                            && cache_rows[split16_slot(sy + 2, slots, mask)] != sy + 2
+                            && cache_rows[split16_slot(sy + 3, slots, mask)] != sy + 3
+                        {
+                            let safe4 = true
+                            for b in 1u32..4u32 {
+                                let sb = split16_slot(sy + b, slots, mask)
+                                let cur = cache_rows[sb]
+                                if cur >= live_lo && cur < live_hi { safe4 = false }
+                            }
+                            if safe4 { batch = 4 }
+                        }
+                    }
+                    if batch == 8 {
+                        let a0 = sy.to_u64() * src_stride
+                        let c_offs: [u64; 8] = [
+                            split16_slot(sy, slots, mask) * row_bytes,
+                            split16_slot(sy + 1, slots, mask) * row_bytes,
+                            split16_slot(sy + 2, slots, mask) * row_bytes,
+                            split16_slot(sy + 3, slots, mask) * row_bytes,
+                            split16_slot(sy + 4, slots, mask) * row_bytes,
+                            split16_slot(sy + 5, slots, mask) * row_bytes,
+                            split16_slot(sy + 6, slots, mask) * row_bytes,
+                            split16_slot(sy + 7, slots, mask) * row_bytes,
+                        ]
+                        let c_mut = cache.slice_mut(0, slots * row_bytes)
+                        if opaque {
+                            horiz_8rows_split16_opaque(
+                                src_px, a0 + span_b0, src_stride, span_b1 - span_b0,
+                                span_lo, hw_sub, h_weights, h_quads, hqo_sub, bw,
+                                mut c_mut, c_offs,
+                            )
+                            if verify_opaque {
+                                let syu = sy.to_u64()
+                                let need_chk = false
+                                for b in 0u64..8u64 {
+                                    if staged_rows[syu + b] == 0 { need_chk = true }
+                                }
+                                if need_chk {
+                                    if !opaque_fast(src_px[a0..a0 + src_stride * 8]) { return .None }
+                                    for b in 0u64..8u64 { staged_rows[syu + b] = 1 }
+                                }
+                            }
+                        } else {
+                            for b in 0u64..8u64 {
+                                let ab = a0 + b * src_stride
+                                let pb_m = pm_lin.slice_mut(b * pm_stride, b * pm_stride + pm_row_need)
+                                stage_row_alpha_lin(src_px[ab + span_b0..ab + span_b1], span_cnt, mut pb_m)
+                            }
+                            horiz_8rows_split16_alpha(
+                                pm_lin.view_of(), pm_stride, pm_row_need,
+                                span_lo, hw_sub, h_quads, hqo_sub, bw,
+                                mut c_mut, c_offs,
+                            )
+                        }
+                        for b in 0u32..8u32 {
+                            cache_rows[split16_slot(sy + b, slots, mask)] = sy + b
+                        }
+                        let adv = std.num.min<u32>(8, tap_count - iy)
+                        for b in 0u32..adv {
+                            tap_at[(iy + b).to_u64()] = c_offs[b.to_u64()]
+                        }
+                        iy += adv
+                        continue
+                    }
+                    if batch == 4 {
+                        let a0 = sy.to_u64() * src_stride
+                        let a1 = a0 + src_stride; let a2 = a1 + src_stride; let a3 = a2 + src_stride
+                        let c0 = split16_slot(sy, slots, mask) * row_bytes
+                        let c1 = split16_slot(sy + 1, slots, mask) * row_bytes
+                        let c2 = split16_slot(sy + 2, slots, mask) * row_bytes
+                        let c3 = split16_slot(sy + 3, slots, mask) * row_bytes
+                        let c_mut = cache.slice_mut(0, slots * row_bytes)
+                        if opaque {
+                            horiz_4rows_split16_opaque(
+                                src_px[a0 + span_b0..a0 + span_b1], src_px[a1 + span_b0..a1 + span_b1],
+                                src_px[a2 + span_b0..a2 + span_b1], src_px[a3 + span_b0..a3 + span_b1],
+                                span_lo, hw_sub, h_weights, h_quads, hqo_sub, bw,
+                                mut c_mut, c0, c1, c2, c3,
+                            )
+                            if verify_opaque {
+                                let syu = sy.to_u64()
+                                if staged_rows[syu] == 0 || staged_rows[syu + 1] == 0
+                                    || staged_rows[syu + 2] == 0 || staged_rows[syu + 3] == 0
+                                {
+                                    if !opaque_fast(src_px[a0..a0 + src_stride * 4]) { return .None }
+                                    staged_rows[syu] = 1; staged_rows[syu + 1] = 1
+                                    staged_rows[syu + 2] = 1; staged_rows[syu + 3] = 1
+                                }
+                            }
+                        } else {
+                            let p0m = pm_lin.slice_mut(0, pm_row_need)
+                            stage_row_alpha_lin(src_px[a0 + span_b0..a0 + span_b1], span_cnt, mut p0m)
+                            let p1m = pm_lin.slice_mut(pm_stride, pm_stride + pm_row_need)
+                            stage_row_alpha_lin(src_px[a1 + span_b0..a1 + span_b1], span_cnt, mut p1m)
+                            let p2m = pm_lin.slice_mut(pm_stride * 2, pm_stride * 2 + pm_row_need)
+                            stage_row_alpha_lin(src_px[a2 + span_b0..a2 + span_b1], span_cnt, mut p2m)
+                            let p3m = pm_lin.slice_mut(pm_stride * 3, pm_stride * 3 + pm_row_need)
+                            stage_row_alpha_lin(src_px[a3 + span_b0..a3 + span_b1], span_cnt, mut p3m)
+                            let pv = pm_lin.view_of()
+                            horiz_4rows_split16_alpha(
+                                pv[0..pm_row_need], pv[pm_stride..pm_stride + pm_row_need],
+                                pv[pm_stride * 2..pm_stride * 2 + pm_row_need], pv[pm_stride * 3..pm_stride * 3 + pm_row_need],
+                                span_lo, hw_sub, h_quads, hqo_sub, bw,
+                                mut c_mut, c0, c1, c2, c3,
+                            )
+                        }
+                        cache_rows[split16_slot(sy, slots, mask)] = sy
+                        cache_rows[split16_slot(sy + 1, slots, mask)] = sy + 1
+                        cache_rows[split16_slot(sy + 2, slots, mask)] = sy + 2
+                        cache_rows[split16_slot(sy + 3, slots, mask)] = sy + 3
+                        let adv = std.num.min<u32>(4, tap_count - iy)
+                        for b in 0u32..adv {
+                            tap_at[(iy + b).to_u64()] = split16_slot(sy + b, slots, mask) * row_bytes
+                        }
+                        iy += adv
+                        continue
+                    }
+                    let s_at = sy.to_u64() * src_stride
+                    let c_at = slot * row_bytes
+                    let span_src = src_px[s_at + span_b0..s_at + span_b1]
+                    let c_mut = cache.slice_mut(0, slots * row_bytes)
+                    if opaque {
+                        horiz_1row_split16_opaque(
+                            span_src, span_lo, hw_sub, h_weights, h_quads, hqo_sub,
+                            use_quads, bw, mut c_mut, c_at,
+                        )
+                        if verify_opaque && staged_rows[sy.to_u64()] == 0 {
+                            if !opaque_fast(src_px[s_at..s_at + src_stride]) { return .None }
+                            staged_rows[sy.to_u64()] = 1
+                        }
+                    } else {
+                        if use_quads {
+                            let p0m = pm_lin.slice_mut(0, pm_row_need)
+                            stage_row_alpha_lin(span_src, span_cnt, mut p0m)
+                        }
+                        let pv = pm_lin.view_of()
+                        let pm_s: [u8] = if use_quads { pv[0..pm_row_need] } else { pv[0..0] }
+                        horiz_1row_split16_alpha(
+                            span_src, pm_s, span_lo, hw_sub, h_weights, h_quads, hqo_sub,
+                            use_quads, bw, mut c_mut, c_at,
+                        )
+                    }
+                    cache_rows[slot] = sy
+                }
+                tap_at[iy.to_u64()] = slot * row_bytes
+                iy += 1
+            }
+            let w_taps_all = v_weights[first_w..first_w + taps]
+            let t_at_all = tap_at.view_of()[0..taps]
+            let nz: u64 = 0
+            for t in 0..taps {
+                let wt = w_taps_all[t]
+                if wt != 0i16 {
+                    nz_at[nz] = t_at_all[t]
+                    nz_w[nz] = wt
+                    nz += 1
+                }
+            }
+            let w_taps = if nz == taps { w_taps_all } else { nz_w.view_of()[0..nz] }
+            let t_at = if nz == taps { t_at_all } else { nz_at.view_of()[0..nz] }
+            let cv = cache.view_of()
+            let out_at = (oy.to_u64() * out_w.to_u64() + fo) * 4
+            if vec_px > 0 {
+                if nz == 0 {
+                    let ng = (vec_px / 4).to_u64()
+                    let out_row = pixels.slice_mut(out_at, out_at + ng * 16)
+                    let fill_px: u32 = if opaque { 0xff00_0000u32 } else { 0u32 }
+                    for px in 0..vec_px.to_u64() {
+                        std.bytes.store_u32_le_slice(mut out_row, px * 4, fill_px)
+                    }
+                } else if nz == 6 {
+                    let ng = (vec_px / 4).to_u64()
+                    let w01 = pair16(w_taps[0], w_taps[1])
+                    let w23 = pair16(w_taps[2], w_taps[3])
+                    let w45 = pair16(w_taps[4], w_taps[5])
+                    let out_row = pixels.slice_mut(out_at, out_at + ng * 16)
+                    if opaque {
+                        vert_split16_6_row_opaque(cv, t_at[0], t_at[1], t_at[2], t_at[3], t_at[4], t_at[5], w01, w23, w45, ng, mut out_row)
+                    } else {
+                        vert_split16_6_row_alpha(cv, t_at[0], t_at[1], t_at[2], t_at[3], t_at[4], t_at[5], w01, w23, w45, ng, mut out_row)
+                    }
+                } else {
+                    let sx: u32 = 0
+                    while sx < vec_px {
+                        let sw = std.num.min<u32>(128, vec_px - sx)
+                        let ng = (sw / 4).to_u64()
+                        let x_bytes = (sx / 4).to_u64() * 64
+                        let x_out = sx.to_u64() * 4
+                        let t: u64 = 0
+                        while t + 6 <= nz {
+                            vert_split16_acc6_il(
+                                cv,
+                                t_at[t] + x_bytes, t_at[t + 1] + x_bytes, t_at[t + 2] + x_bytes,
+                                t_at[t + 3] + x_bytes, t_at[t + 4] + x_bytes, t_at[t + 5] + x_bytes,
+                                pair16(w_taps[t], w_taps[t + 1]),
+                                pair16(w_taps[t + 2], w_taps[t + 3]),
+                                pair16(w_taps[t + 4], w_taps[t + 5]),
+                                ng, t == 0, mut acc_lo, mut acc_hi,
+                            )
+                            t += 6
+                        }
+                        if t + 4 <= nz {
+                            vert_split16_acc4_il(
+                                cv,
+                                t_at[t] + x_bytes, t_at[t + 1] + x_bytes,
+                                t_at[t + 2] + x_bytes, t_at[t + 3] + x_bytes,
+                                pair16(w_taps[t], w_taps[t + 1]),
+                                pair16(w_taps[t + 2], w_taps[t + 3]),
+                                ng, t == 0, mut acc_lo, mut acc_hi,
+                            )
+                            t += 4
+                        }
+                        while t + 2 <= nz {
+                            vert_split16_acc2_il(
+                                cv, t_at[t] + x_bytes, t_at[t + 1] + x_bytes,
+                                w_taps[t], w_taps[t + 1], ng, t == 0, mut acc_lo, mut acc_hi,
+                            )
+                            t += 2
+                        }
+                        if t < nz {
+                            vert_split16_acc2_il(
+                                cv, t_at[t] + x_bytes, t_at[t] + x_bytes,
+                                w_taps[t], 0i16, ng, t == 0, mut acc_lo, mut acc_hi,
+                            )
+                        }
+                        let out_sub = pixels.slice_mut(out_at + x_out, out_at + x_out + sw.to_u64() * 4)
+                        vert_split16_emit_strip(acc_lo, acc_hi, ng, opaque, mut out_sub)
+                        sx += sw
+                    }
+                }
+            }
+            if vec_px < bw {
+                let out_row = pixels.slice_mut(out_at, out_at + out_row_len)
+                vert_split16_scalar_tail_il(cv, t_at, w_taps, nz, vec_px, bw, opaque, mut out_row)
+            }
+        }
+    }
+    if verify_opaque {
+        for sy in 0..sh_u {
+            if staged_rows[sy] == 0 {
+                if !opaque_fast(src_px[sy * src_stride..(sy + 1) * src_stride]) { return .None }
+            }
+        }
+    }
+    .Some(Image { w: out_w, h: out_h, pixels: move pixels })
+}
+
+priv fn resize_split16(
+    source: view Image,
+    out_w: u32,
+    out_h: u32,
+    out_bytes: u64,
+    opaque: bool,
+    horizontal: view Kernel,
+    vertical: view Kernel,
+) -> Image fails { Error } {
+    let mode = if opaque { SplitAlpha.Opaque } else { SplitAlpha.Alpha }
+    match try_resize_split16(source, out_w, out_h, out_bytes, mode, horizontal, vertical)? {
+        .Some(img) => img,
+        .None => Image { w: out_w, h: out_h, pixels: Vec.filled(out_bytes, 0) },
+    }
+}

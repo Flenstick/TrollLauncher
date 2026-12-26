@@ -1,0 +1,95 @@
+/// Редактор скина: слева фигура, посередине развёртка, справа инструменты от движка.
+namespace trolllauncher_blood.view
+
+/// Клетка развёртки в готовой картинке, пикселей.
+pub const CELL: u64 = 12
+
+/// Размеры редактора при окне w×h: карточка, фигура, высота середины, клетка развёртки и правая колонка.
+pub struct EdBox { pub w: f32, pub h: f32, pub view: f32, pub body: f32, pub cell: f32, pub side: f32 }
+pub fn ed_box(w: f32, h: f32) -> EdBox {
+    let cw = std.f32.min(w - 40.0, 1240.0)
+    let ch = std.f32.min(h - 40.0, 820.0)
+    let inner = cw - 44.0
+    let body = ch - 98.0
+    let side: f32 = 286.0
+    let view = std.num.clamp<f32>((inner - side - 32.0) * 0.38, 220.0, 380.0)
+    let room = std.f32.min(inner - side - view - 32.0, body)
+    EdBox { w: cw, h: ch, view, body, cell: std.f32.max(std.f32.floor(room / 64.0), 3.0), side }
+}
+
+/// Мышь на поле: левая рисует, правая крутит, колесо приближает.
+priv fn brush(mut v: ui.View<Msg>, d3: bool, w: f32, h: f32) {
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, .. } => if button == ui.Button.Left { .Send(Msg.Ed { d3, what: 0, x: ev.x, y: ev.y, w, h }) } else { .Send(Msg.Ed { d3, what: 1, x: ev.x, y: ev.y, w, h }) }
+            .Move => .Send(Msg.Ed { d3, what: 2, x: ev.x, y: ev.y, w, h })
+            .Up { .. } => .Send(Msg.Ed { d3, what: 3, x: ev.x, y: ev.y, w, h })
+            .Cancel | .Leave => .Send(Msg.Ed { d3, what: 5, x: ev.x, y: ev.y, w, h })
+            .Wheel { dy, .. } => if d3 { .Send(Msg.Ed { d3, what: 4, x: 0.0, y: dy, w, h }) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+pub fn editor(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let a = ease(mut v, "ed~", s.ed_on, ui.motion.SNAP)
+    if a <= 0.01 { return }
+    let t = pal(s, v)
+    let b = ed_box(w, h)
+    veil(mut v, "edshade", 0.0, 0.0, a * 0.55) { mut v => fill(mut v, "f", 0.0, 0.0, w, h, 0x000000, 0.0) }
+    if s.ed_on { let _ = hit(mut v, "edwall", 0.0, 0.0, w, h, ui.Style {}, .Nothing) }
+    let none = v.style(ui.Style {})
+    let clip = v.style(ui.Style { bg: col(t.input), radius: rr(v, 10.0, b.view, b.body), clip_children: true })
+    veil(mut v, "ed", (w - b.w) / 2.0, (h - b.h) / 2.0, a) { mut v =>
+        box(mut v, "bg", 0.0, 0.0, b.w, b.h, ui.Style { bg: col(t.panel), border: col(t.border), border_w: 1.0, radius: 14.0, shadow_blur: 32.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
+        at(mut v, "top", 22.0, 18.0) { mut v => v.stack("s", ui.Box { w: .Fixed(b.w - 44.0), h: .Hug }) { mut v => sheet(s, mut v, "ed", part(s.ed, "top"), b.w - 44.0, 8.0) } }
+        let y: f32 = 72.0
+        // фигура
+        at(mut v, "fig", 22.0, y) { mut v => v.stack("c", ui.Box { w: .Fixed(b.view), h: .Fixed(b.body), style: clip }) { mut v =>
+            if img(s, "ed3") is .Some(id) { v.image("p", ui.Size { w: b.view, h: b.body }, id) }
+            mid(mut v, "how", 10.0, b.body - 14.0, "ЛКМ — рисовать · ПКМ — крутить · колесо — ближе", t.faint, 11.5, REGULAR)
+        } }
+        at(mut v, "figz", 22.0, y) { mut v => v.stack("z", ui.Box { w: .Fixed(b.view), h: .Fixed(b.body), style: none }) { mut v => () }; brush(mut v, true, b.view, b.body) }
+        // развёртка
+        let n = b.cell * 64.0
+        let x = 22.0 + b.view + 16.0
+        fill(mut v, "flatb", x, y, n, n, t.input, 0.0)
+        if img(s, "ed2") is .Some(id) { at(mut v, "flat", x, y) { mut v => v.image("p", ui.Size { w: n, h: n }, id) } }
+        if s.ed_cell is .Some(c) { box(mut v, "cell", x + c.0.to_f32() * b.cell - 1.5, y + c.1.to_f32() * b.cell - 1.5, b.cell + 3.0, b.cell + 3.0, ui.Style { border: .Some(ui.Color.from_rgb(0xffffff, 1.0)), border_w: 1.5 }) }
+        at(mut v, "flatz", x, y) { mut v => v.stack("z", ui.Box { w: .Fixed(n), h: .Fixed(n), style: none }) { mut v => () }; brush(mut v, false, n, n) }
+        // инструменты
+        at(mut v, "side", b.w - 22.0 - b.side, y) { mut v =>
+            v.scroll("s", ui.Box { w: .Fixed(b.side), h: .Fixed(b.body) }) { mut v => sheet(s, mut v, "ed", part(s.ed, "c"), b.side - 14.0, 8.0) }
+        }
+    }
+}
+
+/// Число для JSON: четыре знака после запятой.
+pub fn num(q: f32) -> str {
+    let k = std.f32.round(std.f32.abs(q) * 10000.0).to_u64()
+    let r = "000${k % 10000}"
+    "${if q < 0.0 { "-" } else { "" }}${k / 10000}.${r[r.len() - 4..r.len()]}"
+}
+
+/// Нажатие в редакторе → команды движку и вид фигуры.
+pub fn paint_at(mut s: State, d3: bool, what: u64, x: f32, y: f32, w: f32, h: f32) {
+    let cell: Option<(u64, u64)> = if d3 || x < 0.0 || y < 0.0 || x >= w || y >= h { .None } else { .Some(((x * 64.0 / w).to_u64(), (y * 64.0 / h).to_u64())) }
+    match what {
+        0 => s.ed_paint = true
+        1 => { s.ed_turn = true; s.ed_x = x; s.ed_y = y }
+        3 | 5 => { if s.ed_paint { s.out.push("{\"do\":\"edit\",\"m\":\"up\"}") }; s.ed_paint = false; s.ed_turn = false }
+        4 => s.ed_zoom = std.num.clamp<f32>(s.ed_zoom * (1.0 - y * 0.002), 0.6, 3.0)
+        _ => {}
+    }
+    s.ed_cell = if what == 5 { .None } else { cell }
+    if what == 2 && s.ed_turn {
+        s.ed_yaw += (x - s.ed_x) * 0.012
+        s.ed_pitch = std.num.clamp<f32>(s.ed_pitch - (y - s.ed_y) * 0.01, -1.4, 1.4)
+        s.ed_x = x
+        s.ed_y = y
+    }
+    if s.ed_paint && what != 3 && what != 5 {
+        if d3 { s.out.push("{\"do\":\"edit\",\"m\":\"3d\",\"x\":${num(x)},\"y\":${num(y)},\"w\":${num(w)},\"h\":${num(h)},\"yaw\":${num(s.ed_yaw)},\"pitch\":${num(s.ed_pitch)},\"zoom\":${num(s.ed_zoom)}}") }
+        else if cell is .Some(c) { s.out.push("{\"do\":\"edit\",\"m\":\"2d\",\"x\":${c.0},\"y\":${c.1}}") }
+    }
+}

@@ -1,0 +1,586 @@
+namespace image.jpeg
+
+@inline
+@overflow(wrap)
+priv fn clamp(value: i32) -> u8 {
+    if value < 0 { 0 } else if value > 255 { 255 } else { value.to_u8() }
+}
+
+priv fn direct_sample(comp: Component, x: u32, y: u32, down_w: u32, down_h: u32, stride: u64) -> u8 {
+    let len = comp.plane.len()
+    if down_w == 0 || down_h == 0 || len == 0 { return 0 }
+    let sx = (if x >= down_w { down_w - 1 } else { x }).to_u64()
+    let sy = (if y >= down_h { down_h - 1 } else { y }).to_u64()
+    if sx >= len { return 0 }
+    let max_row = len - 1 - sx
+    if sy != 0 && stride > max_row / sy { return 0 }
+    comp.plane[sy * stride + sx]
+}
+
+priv fn fancy_h(comp: Component, x: u32, y: u32, down_w: u32, down_h: u32, stride: u64) -> u8 {
+    if down_w == 1 { return direct_sample(comp, 0, y, down_w, down_h, stride) }
+    if x == 0 { return direct_sample(comp, 0, y, down_w, down_h, stride) }
+    if x.to_u64() == down_w.to_u64() * 2 - 1 { return direct_sample(comp, down_w - 1, y, down_w, down_h, stride) }
+    let at = x / 2
+    let current = direct_sample(comp, at, y, down_w, down_h, stride).to_u32()
+    let other = if x % 2 == 0 {
+        direct_sample(comp, at - 1, y, down_w, down_h, stride).to_u32()
+    } else {
+        direct_sample(comp, at + 1, y, down_w, down_h, stride).to_u32()
+    }
+    ((current * 3 + other + (if x % 2 == 0 { 1 } else { 2 })) >> 2).to_u8()
+}
+
+priv fn fancy_v(comp: Component, x: u32, y: u32, down_w: u32, down_h: u32, stride: u64) -> u8 {
+    if down_h == 1 { return direct_sample(comp, x, 0, down_w, down_h, stride) }
+    let nearest = y / 2
+    let other = if y % 2 == 0 {
+        if nearest > 0 { nearest - 1 } else { nearest }
+    } else {
+        if nearest + 1 < down_h { nearest + 1 } else { nearest }
+    }
+    let current = direct_sample(comp, x, nearest, down_w, down_h, stride).to_u32()
+    let adjacent = direct_sample(comp, x, other, down_w, down_h, stride).to_u32()
+    ((current * 3 + adjacent + (if y % 2 == 0 { 1 } else { 2 })) >> 2).to_u8()
+}
+
+priv fn fancy_hv(comp: Component, x: u32, y: u32, down_w: u32, down_h: u32, stride: u64) -> u8 {
+    let nearest = y / 2
+    let other = if y % 2 == 0 {
+        if nearest > 0 { nearest - 1 } else { nearest }
+    } else {
+        if nearest + 1 < down_h { nearest + 1 } else { nearest }
+    }
+    let at = x / 2
+    let current = direct_sample(comp, at, nearest, down_w, down_h, stride).to_u32() * 3
+        + direct_sample(comp, at, other, down_w, down_h, stride).to_u32()
+    if x == 0 { return ((current * 4 + 8) >> 4).to_u8() }
+    if x.to_u64() == down_w.to_u64() * 2 - 1 { return ((current * 4 + 7) >> 4).to_u8() }
+    let adjacent = if x % 2 == 0 {
+        direct_sample(comp, at - 1, nearest, down_w, down_h, stride).to_u32() * 3
+            + direct_sample(comp, at - 1, other, down_w, down_h, stride).to_u32()
+    } else {
+        direct_sample(comp, at + 1, nearest, down_w, down_h, stride).to_u32() * 3
+            + direct_sample(comp, at + 1, other, down_w, down_h, stride).to_u32()
+    }
+    ((current * 3 + adjacent + (if x % 2 == 0 { 8 } else { 7 })) >> 4).to_u8()
+}
+
+priv fn component_scale(comp: Component, meta: Metadata, scale: u32) -> u32 {
+    if (scale != 1 && scale != 2 && scale != 4 && scale != 8)
+        || comp.h == 0 || comp.v == 0 || meta.max_h == 0 || meta.max_v == 0 {
+        return if scale == 2 || scale == 4 || scale == 8 { scale } else { 1 }
+    }
+    let ssize = scale.to_u64()
+    let num_h = meta.max_h.to_u64() * ssize
+    let num_v = meta.max_v.to_u64() * ssize
+    let ch = comp.h.to_u64()
+    let cv = comp.v.to_u64()
+    while ssize < 8
+        && num_h % (ch * ssize * 2) == 0
+        && num_v % (cv * ssize * 2) == 0 {
+        ssize *= 2
+    }
+    ssize.to_u32()
+}
+
+@derive(Copy)
+pub struct SamplePlan {
+    stride: u64,
+    down_w: u32,
+    down_h: u32,
+    hr: u32,
+    vr: u32,
+    fancy: bool,
+}
+
+priv fn sample_plan(comp: Component, meta: Metadata, scale: u32) -> SamplePlan fails { image.Error } {
+    if scale != 1 && scale != 2 && scale != 4 && scale != 8 { fail image.Error.Unsupported }
+    if comp.h == 0 || comp.v == 0 || meta.max_h == 0 || meta.max_v == 0
+        || comp.h > meta.max_h || comp.v > meta.max_v || meta.max_h > 4 || meta.max_v > 4 {
+        fail image.Error.Malformed
+    }
+    let cscale = component_scale(comp, meta, scale)
+    let h_in = (comp.h * cscale) / scale
+    let v_in = (comp.v * cscale) / scale
+    if h_in == 0 || v_in == 0 || meta.max_h % h_in != 0 || meta.max_v % v_in != 0 { fail image.Error.Unsupported }
+    let stride = comp.alloc_x.to_u64() * cscale.to_u64()
+    let num_w = meta.w.to_u64() * comp.h.to_u64() * cscale.to_u64()
+    let den_w = meta.max_h.to_u64() * 8
+    let down_w = ((num_w + den_w - 1) / den_w).to_u32()
+    let num_h = meta.h.to_u64() * comp.v.to_u64() * cscale.to_u64()
+    let den_h = meta.max_v.to_u64() * 8
+    let down_h = ((num_h + den_h - 1) / den_h).to_u32()
+    if down_w == 0 || down_h == 0 || stride < down_w.to_u64() { fail image.Error.Malformed }
+    let rows_m1 = (down_h - 1).to_u64()
+    if comp.plane.len() < down_w.to_u64() || (rows_m1 != 0 && stride > (comp.plane.len() - down_w.to_u64()) / rows_m1) {
+        fail image.Error.Malformed
+    }
+    SamplePlan { stride, down_w, down_h, hr: meta.max_h / h_in, vr: meta.max_v / v_in, fancy: scale > 1 }
+}
+
+priv fn sample_with_plan(comp: Component, plan: SamplePlan, x: u32, y: u32) -> u8 {
+    if plan.hr == 1 && plan.vr == 1 { return direct_sample(comp, x, y, plan.down_w, plan.down_h, plan.stride) }
+    if plan.hr == 2 && plan.vr == 1 && plan.fancy && plan.down_w > 2 { return fancy_h(comp, x, y, plan.down_w, plan.down_h, plan.stride) }
+    if plan.hr == 1 && plan.vr == 2 && plan.fancy { return fancy_v(comp, x, y, plan.down_w, plan.down_h, plan.stride) }
+    if plan.hr == 2 && plan.vr == 2 && plan.fancy && plan.down_w > 2 { return fancy_hv(comp, x, y, plan.down_w, plan.down_h, plan.stride) }
+    direct_sample(comp, x / plan.hr, y / plan.vr, plan.down_w, plan.down_h, plan.stride)
+}
+
+pub fn sample_component(comp: Component, meta: Metadata, x: u32, y: u32, scale: u32) -> u8 fails { image.Error } {
+    sample_with_plan(comp, sample_plan(comp, meta, scale)?, x, y)
+}
+
+@inline
+@overflow(wrap)
+priv fn ycc_rgb(y: i32, cb: i32, cr: i32) -> (u8, u8, u8) {
+    let red = y + (91881 * (cr - 128) + 32768 >> 16)
+    let green = y - (22554 * (cb - 128) + 46802 * (cr - 128) + 32768 >> 16)
+    let blue = y + (116130 * (cb - 128) + 32768 >> 16)
+    (clamp(red), clamp(green), clamp(blue))
+}
+
+@inline
+pub fn lanes(value: i32) -> simd<i32, 4> { std.simd.i32x4.splat(value) }
+
+@inline
+pub fn lanes8(value: i32) -> simd<i32, 8> { std.simd.i32x8.splat(value) }
+
+/// Four packed RGBA words. Keep the green contribution combined until the
+/// shift: separate rounding of the two chroma terms can move it by one.
+@inline
+@overflow(wrap)
+priv fn rgb4(y: simd<i32, 4>, cb: simd<i32, 4>, cr: simd<i32, 4>) -> simd<i32, 4> {
+    let r = y + ((cr * lanes(91881) + lanes(-11728000)) >> lanes(16))
+    let g = y - ((cb * lanes(22554) + cr * lanes(46802) + lanes(-8844800)) >> lanes(16))
+    let b = y + ((cb * lanes(116130) + lanes(-14831872)) >> lanes(16))
+    image.clip4(r) | (image.clip4(g) << lanes(8)) | (image.clip4(b) << lanes(16)) | lanes(-16777216)
+}
+
+/// Eight packed RGBA words across 256-bit `i32x8` lanes, bit-identical to `rgb4`.
+@inline
+@overflow(wrap)
+pub fn rgb8(y: simd<i32, 8>, cb: simd<i32, 8>, cr: simd<i32, 8>) -> simd<i32, 8> {
+    let r = y + ((cr * lanes8(91881) + lanes8(-11728000)) >> lanes8(16))
+    let g = y - ((cb * lanes8(22554) + cr * lanes8(46802) + lanes8(-8844800)) >> lanes8(16))
+    let b = y + ((cb * lanes8(116130) + lanes8(-14831872)) >> lanes8(16))
+    image.clip8(r) | (image.clip8(g) << lanes8(8)) | (image.clip8(b) << lanes8(16)) | lanes8(-16777216)
+}
+
+/// Chroma for the two middle columns of four adjacent samples. Each
+/// contributes to two output pixels; round only after the vertical pass.
+@inline
+@overflow(wrap)
+priv fn horizontal4(plane: [u8], at: u64) -> simd<i32, 4> {
+    let word = std.bytes.load_u32_le(plane, at)
+    let a = (word & 255).to_i32()
+    let b = ((word >> 8) & 255).to_i32()
+    let c = ((word >> 16) & 255).to_i32()
+    let d = (word >> 24).to_i32()
+    let middle = std.simd.i32x4.from_array([b, b, c, c])
+    middle * lanes(3) + std.simd.i32x4.from_array([a, c, b, d])
+}
+
+@inline
+@overflow(wrap)
+priv fn chroma4(plane: [u8], at: u64, other: u64, vertical: bool) -> simd<i32, 4> {
+    let near = horizontal4(plane, at)
+    if !vertical { return (near + std.simd.i32x4.from_array([1, 2, 1, 2])) >> lanes(2) }
+    let far = horizontal4(plane, other)
+    (near * lanes(3) + far + std.simd.i32x4.from_array([8, 7, 8, 7])) >> lanes(4)
+}
+
+/// Sixteen horizontal chroma taps across eight middle chroma columns in 256-bit `i16x16`.
+/// Uses one `u8x16.load` (requiring `at + 16 <= plane.len()`) and two `VPSHUFB` + `VPMOVZXBW`.
+/// Max output lane is `4 * 255 = 1020`, well within signed `i16`.
+@inline(always)
+@overflow(wrap)
+priv fn horizontal16_fast(plane: [u8], at: u64) -> simd<i16, 16> {
+    let raw = std.simd.u8x16.load(plane, at)
+    let mid8 = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8]))
+    let adj8 = std.simd.u8x16.swizzle(raw, std.simd.u8x16.from_array([0, 2, 1, 3, 2, 4, 3, 5, 4, 6, 5, 7, 6, 8, 7, 9]))
+    std.simd.i16x16.widen_u8(mid8) * std.simd.i16x16.splat(3) + std.simd.i16x16.widen_u8(adj8)
+}
+
+@inline
+@overflow(wrap)
+priv fn horizontal16(plane: [u8], at: u64) -> simd<i16, 16>
+    requires plane.len() >= 16 && at <= plane.len() - 16 {
+    horizontal16_fast(plane, at)
+}
+
+/// Sixteen upsampled 4:2:0 / 4:2:2 chroma samples computed in `i16x16` (`max <= 4088 <= 32767`).
+@inline
+@overflow(wrap)
+priv fn chroma16(plane: [u8], at: u64, other: u64, vertical: bool) -> (simd<i32, 8>, simd<i32, 8>) {
+    let near = horizontal16(plane, at)
+    let c16 = if !vertical {
+        (near + std.simd.i16x16.from_array([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2])) >> std.simd.i16x16.splat(2)
+    } else {
+        let far = horizontal16(plane, other)
+        (near * std.simd.i16x16.splat(3) + far + std.simd.i16x16.from_array([8, 7, 8, 7, 8, 7, 8, 7, 8, 7, 8, 7, 8, 7, 8, 7])) >> std.simd.i16x16.splat(4)
+    }
+    let a = c16.to_array()
+    (
+        std.simd.i32x8.from_array([a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32()]),
+        std.simd.i32x8.from_array([a[8].to_i32(), a[9].to_i32(), a[10].to_i32(), a[11].to_i32(), a[12].to_i32(), a[13].to_i32(), a[14].to_i32(), a[15].to_i32()]),
+    )
+}
+
+/// Sixteen contiguous bytes widened straight into two i32x8 vectors.
+@inline
+@overflow(wrap)
+pub fn expand16(data: [u8], at: u64) -> (simd<i32, 8>, simd<i32, 8>)
+    requires data.len >= 16 && at <= data.len - 16 {
+    let raw = std.simd.u8x16.load(data, at)
+    let w = std.simd.i16x16.widen_u8(raw)
+    let a = w.to_array()
+    (
+        std.simd.i32x8.from_array([
+            a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(),
+            a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(),
+        ]),
+        std.simd.i32x8.from_array([
+            a[8].to_i32(), a[9].to_i32(), a[10].to_i32(), a[11].to_i32(),
+            a[12].to_i32(), a[13].to_i32(), a[14].to_i32(), a[15].to_i32(),
+        ]),
+    )
+}
+
+/// Pre-scale a shared nearest chroma row by three and fold both the 4:2:0 parity bias
+/// and -128 * 16 = -2048 so (pre + far) >> 4 yields chroma - 128 directly.
+@inline(always)
+@overflow(wrap)
+pub fn chroma_pre16_centered(near: simd<i16, 16>) -> simd<i16, 16> {
+    near * std.simd.i16x16.splat(3)
+        + std.simd.i16x16.from_array([
+            -2040, -2041, -2040, -2041, -2040, -2041, -2040, -2041,
+            -2040, -2041, -2040, -2041, -2040, -2041, -2040, -2041,
+        ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mulhi_i16x16(a: simd<i16, 16>, k: i16) -> simd<i16, 16> {
+    let x = a.to_array(); let ki = k.to_i32()
+    std.simd.i16x16.from_array([
+        ((x[0].to_i32() * ki) >> 16).to_i16(), ((x[1].to_i32() * ki) >> 16).to_i16(),
+        ((x[2].to_i32() * ki) >> 16).to_i16(), ((x[3].to_i32() * ki) >> 16).to_i16(),
+        ((x[4].to_i32() * ki) >> 16).to_i16(), ((x[5].to_i32() * ki) >> 16).to_i16(),
+        ((x[6].to_i32() * ki) >> 16).to_i16(), ((x[7].to_i32() * ki) >> 16).to_i16(),
+        ((x[8].to_i32() * ki) >> 16).to_i16(), ((x[9].to_i32() * ki) >> 16).to_i16(),
+        ((x[10].to_i32() * ki) >> 16).to_i16(), ((x[11].to_i32() * ki) >> 16).to_i16(),
+        ((x[12].to_i32() * ki) >> 16).to_i16(), ((x[13].to_i32() * ki) >> 16).to_i16(),
+        ((x[14].to_i32() * ki) >> 16).to_i16(), ((x[15].to_i32() * ki) >> 16).to_i16(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clamp_u8_i16x16(v: simd<i16, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0i16)), std.simd.i16x16.splat(255i16))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn green_delta16(cb: simd<i16, 16>, cr: simd<i16, 16>) -> simd<i16, 16> {
+    let b = cb.to_array(); let r = cr.to_array()
+    // In-lane AVX2 interleave (vpunpcklwd / vpunpckhwd) paired with in-lane vpackusdw
+    // yields natural 0..15 order with zero cross-lane shuffles (vperm2i128 / vpermq).
+    let plo = std.simd.i16x16.from_array([
+        b[0], r[0], b[1], r[1], b[2], r[2], b[3], r[3],
+        b[8], r[8], b[9], r[9], b[10], r[10], b[11], r[11],
+    ])
+    let phi = std.simd.i16x16.from_array([
+        b[4], r[4], b[5], r[5], b[6], r[6], b[7], r[7],
+        b[12], r[12], b[13], r[13], b[14], r[14], b[15], r[15],
+    ])
+    // 46802 = 65536 - 18734, so both weights fit signed i16 for one vpmaddwd per 8 pixels.
+    let k = std.simd.i16x16.from_array([
+        22554i16, -18734i16, 22554i16, -18734i16, 22554i16, -18734i16, 22554i16, -18734i16,
+        22554i16, -18734i16, 22554i16, -18734i16, 22554i16, -18734i16, 22554i16, -18734i16,
+    ])
+    let bias = lanes8(32768); let sh = lanes8(16)
+    let glo = ((std.simd.i16x16.madd(plo, k) + bias) >> sh).to_array()
+    let ghi = ((std.simd.i16x16.madd(phi, k) + bias) >> sh).to_array()
+    cr + std.simd.i16x16.from_array([
+        glo[0].to_i16(), glo[1].to_i16(), glo[2].to_i16(), glo[3].to_i16(),
+        ghi[0].to_i16(), ghi[1].to_i16(), ghi[2].to_i16(), ghi[3].to_i16(),
+        glo[4].to_i16(), glo[5].to_i16(), glo[6].to_i16(), glo[7].to_i16(),
+        ghi[4].to_i16(), ghi[5].to_i16(), ghi[6].to_i16(), ghi[7].to_i16(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn render_chunk16_centered(y_row: [u8], lx: u64, mut dst: [u8], out_at: u64,
+    cbc: simd<i16, 16>, crc: simd<i16, 16>) {
+    if y_row.len() < 16u64 || lx > y_row.len() - 16u64 || dst.len() < 64u64 || out_at > dst.len() - 64u64 { return }
+    let y = std.simd.i16x16.widen_u8(std.simd.u8x16.load(y_row, lx))
+    let one = std.simd.i16x16.splat(1i16)
+    let dr = crc + ((mulhi_i16x16(crc + crc, 26345i16) + one) >> one)
+    let db = (cbc + cbc) + ((mulhi_i16x16(cbc + cbc, -14942i16) + one) >> one)
+    let dg = green_delta16(cbc, crc)
+    let r = clamp_u8_i16x16(y + dr)
+    let g = clamp_u8_i16x16(y - dg)
+    let b = clamp_u8_i16x16(y + db)
+    let rg = (r | (g << std.simd.i16x16.splat(8i16))).to_array()
+    let ba = (b | std.simd.i16x16.splat(-256i16)).to_array()
+    std.simd.i16x16.from_array([
+        rg[0], ba[0], rg[1], ba[1], rg[2], ba[2], rg[3], ba[3],
+        rg[4], ba[4], rg[5], ba[5], rg[6], ba[6], rg[7], ba[7],
+    ]).store(mut dst, out_at)
+    std.simd.i16x16.from_array([
+        rg[8], ba[8], rg[9], ba[9], rg[10], ba[10], rg[11], ba[11],
+        rg[12], ba[12], rg[13], ba[13], rg[14], ba[14], rg[15], ba[15],
+    ]).store(mut dst, out_at + 32u64)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn render_chunk16_fast(y_row: [u8], lx: u64, mut dst: [u8], out_at: u64,
+    cb: simd<i16, 16>, cr: simd<i16, 16>) {
+    let c128 = std.simd.i16x16.splat(128i16)
+    render_chunk16_centered(y_row, lx, mut dst, out_at, cb - c128, cr - c128)
+}
+
+/// Convert 16 YCbCr pixels directly from `i16x16` upsampled chroma into 64 RGBA8 bytes,
+/// bit-identical to `ycc_rgb`. Uses `vpmulhw` for R and B and `vpmaddwd` for G.
+@inline
+@overflow(wrap)
+pub fn render_chunk16_i16(y_row: [u8], lx: u64, mut dst: [u8], out_at: u64,
+    cb: simd<i16, 16>, cr: simd<i16, 16>)
+    requires y_row.len() >= 16 && lx <= y_row.len() - 16 && dst.len() >= 64 && out_at <= dst.len() - 64 {
+    render_chunk16_fast(y_row, lx, mut dst, out_at, cb, cr)
+}
+
+@inline
+priv fn store4(words: simd<i32, 4>, mut dst: [u8], at: u64) {
+    words.store(mut dst, at)
+}
+
+@inline
+priv fn store8(words: simd<i32, 8>, mut dst: [u8], at: u64) {
+    words.store(mut dst, at)
+}
+
+/// Render one grayscale row into RGBA8 in `dst`, 16 pixels per iteration via `u8x16.swizzle`
+/// and two 32-byte stores with `nuw` loop bounds for clean vector codegen.
+@inline
+pub fn render_gray_row(plane: [u8], src_off: u64, width: u32, mut dst: [u8], row: u64) {
+    let wu = width.to_u64()
+    if wu == 0u64 || wu > 1_000_000_000u64 { return }
+    if wu > plane.len() || src_off > plane.len() - wu { return }
+    let row_bytes = wu * 4u64
+    if row_bytes > dst.len() || row > dst.len() - row_bytes { return }
+    let src = plane[src_off..src_off + wu]
+    let s0 = std.simd.u8x16.from_array([0, 0, 0, 16, 1, 1, 1, 16, 2, 2, 2, 16, 3, 3, 3, 16])
+    let s1 = std.simd.u8x16.from_array([4, 4, 4, 16, 5, 5, 5, 16, 6, 6, 6, 16, 7, 7, 7, 16])
+    let s2 = std.simd.u8x16.from_array([8, 8, 8, 16, 9, 9, 9, 16, 10, 10, 10, 16, 11, 11, 11, 16])
+    let s3 = std.simd.u8x16.from_array([12, 12, 12, 16, 13, 13, 13, 16, 14, 14, 14, 16, 15, 15, 15, 16])
+    let alpha = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let chunks = wu >> 4u64
+    for c in 0..chunks {
+        let x = c << 4u64
+        let g = std.simd.u8x16.load(src, x)
+        let a = (std.simd.u8x16.swizzle(g, s0) | alpha).to_array()
+        let b = (std.simd.u8x16.swizzle(g, s1) | alpha).to_array()
+        let c0 = (std.simd.u8x16.swizzle(g, s2) | alpha).to_array()
+        let d0 = (std.simd.u8x16.swizzle(g, s3) | alpha).to_array()
+        let at = row + (c << 6u64)
+        std.simd.u8x32.store(std.simd.u8x32.from_array([
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        ]), mut dst, at)
+        std.simd.u8x32.store(std.simd.u8x32.from_array([
+            c0[0], c0[1], c0[2], c0[3], c0[4], c0[5], c0[6], c0[7], c0[8], c0[9], c0[10], c0[11], c0[12], c0[13], c0[14], c0[15],
+            d0[0], d0[1], d0[2], d0[3], d0[4], d0[5], d0[6], d0[7], d0[8], d0[9], d0[10], d0[11], d0[12], d0[13], d0[14], d0[15],
+        ]), mut dst, at + 32u64)
+    }
+    let x = chunks << 4u64
+    while x < wu {
+        let g = src[x]
+        let at = row + x * 4u64
+        dst[at] = g
+        dst[at + 1u64] = g
+        dst[at + 2u64] = g
+        dst[at + 3u64] = 255u8
+        x += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn render_gray_dst(comp: Component, plan: SamplePlan, meta: Metadata, mut dst: [u8]) {
+    let plane = comp.plane.view_of()
+    let row_bytes = meta.w.to_u64() * 4u64
+    for y in 0..meta.h {
+        render_gray_row(plane, y.to_u64() * plan.stride, meta.w, mut dst, y.to_u64() * row_bytes)
+    }
+}
+
+priv fn jpeg_write_out_u8(mode: OutMode, size: u64, mut out: Vec<u8>, f: (mut [u8]) -> ()) {
+    if mode == .Fresh && out.len() == 0u64 {
+        let fresh = Vec.filled<u8>(size, 0u8)
+        let dst = fresh.slice_mut(0, size)
+        f(mut dst)
+        out = move fresh
+        return
+    }
+    let _ = out.write_zeroed_u8(size, { mut dst: [u8] =>
+        f(mut dst)
+        size
+    })
+}
+
+priv fn render_gray_into(comp: Component, plan: SamplePlan, meta: Metadata, mode: OutMode, mut out: Vec<u8>) {
+    jpeg_write_out_u8(mode, meta.w.to_u64() * meta.h.to_u64() * 4u64, mut out, { mut dst: [u8] => render_gray_dst(comp, plan, meta, mut dst) })
+}
+
+@overflow(wrap)
+priv fn render_ycc_dst(components: [Component], plans: [SamplePlan], meta: Metadata, mut dst: [u8]) {
+    let double = plans[1].hr == 2
+    let vertical = plans[1].vr == 2
+    let y_plane = components[0].plane.view_of()
+    let cb_plane = components[1].plane.view_of()
+    let cr_plane = components[2].plane.view_of()
+    let cb_len = cb_plane.len()
+    let cr_len = cr_plane.len()
+    let width = meta.w
+    let down_w = plans[1].down_w
+    for y in 0..meta.h {
+        let row = y.to_u64() * width.to_u64() * 4
+        let luma = y.to_u64() * plans[0].stride
+        let near = if vertical { y / 2 } else { y }
+        let far = if !vertical { near } else if y % 2 == 0 {
+            if near > 0 { near - 1 } else { near }
+        } else if near + 1 < plans[1].down_h { near + 1 } else { near }
+        let u = near.to_u64() * plans[1].stride
+        let v = near.to_u64() * plans[2].stride
+        let u2 = far.to_u64() * plans[1].stride
+        let v2 = far.to_u64() * plans[2].stride
+        let x: u32 = 0
+        if double && !vertical {
+            render_ycc_422_row(y_plane, luma, cb_plane, u, cr_plane, v, width, down_w, mut dst, row)
+            continue
+        }
+        if double {
+            let left_end = std.num.min<u32>(2, meta.w)
+            while x < left_end {
+                let cb = sample_with_plan(components[1], plans[1], x, y)
+                let cr = sample_with_plan(components[2], plans[2], x, y)
+                let (r, g, b) = ycc_rgb(y_plane[luma + x.to_u64()].to_i32(), cb.to_i32(), cr.to_i32())
+                let at = row + x.to_u64() * 4
+                dst[at] = r
+                dst[at + 1] = g
+                dst[at + 2] = b
+                dst[at + 3] = 255
+                x += 1
+            }
+            let max_u = std.num.max<u64>(u, u2)
+            let max_v = std.num.max<u64>(v, v2)
+            while x + 16 <= width && x / 2 + 8 < down_w
+                && max_u + (x / 2 - 1).to_u64() + 16 <= cb_len
+                && max_v + (x / 2 - 1).to_u64() + 16 <= cr_len {
+                let i = (x / 2 - 1).to_u64()
+                let (cb_lo, cb_hi) = chroma16(cb_plane, u + i, u2 + i, vertical)
+                let (cr_lo, cr_hi) = chroma16(cr_plane, v + i, v2 + i, vertical)
+                let lx = luma + x.to_u64()
+                let out_at = row + x.to_u64() * 4
+                let (y_lo, y_hi) = expand16(y_plane, lx)
+                store8(rgb8(y_lo, cb_lo, cr_lo), mut dst, out_at)
+                store8(rgb8(y_hi, cb_hi, cr_hi), mut dst, out_at + 32)
+                x += 16
+            }
+            while x + 4 <= width && x / 2 + 2 < down_w {
+                let i = (x / 2 - 1).to_u64()
+                let cb = chroma4(cb_plane, u + i, u2 + i, vertical)
+                let cr = chroma4(cr_plane, v + i, v2 + i, vertical)
+                let color = rgb4(image.expand4(y_plane, luma + x.to_u64()), cb, cr)
+                store4(color, mut dst, row + x.to_u64() * 4)
+                x += 4
+            }
+        } else {
+            render_ycc_444_row(y_plane, luma, cb_plane, u, cr_plane, v, width, mut dst, row)
+            continue
+        }
+        while x < meta.w {
+            let cb = sample_with_plan(components[1], plans[1], x, y)
+            let cr = sample_with_plan(components[2], plans[2], x, y)
+            let (r, g, b) = ycc_rgb(y_plane[luma + x.to_u64()].to_i32(), cb.to_i32(), cr.to_i32())
+            let at = row + x.to_u64() * 4
+            dst[at] = r
+            dst[at + 1] = g
+            dst[at + 2] = b
+            dst[at + 3] = 255
+            x += 1
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn render_ycc_444_row(y_plane: [u8], luma: u64, cb_plane: [u8], u: u64, cr_plane: [u8], v: u64,
+    width: u32, mut dst: [u8], row: u64) {
+    let wu = width.to_u64()
+    if wu == 0u64 || wu > 1_000_000_000u64 { return }
+    if wu > y_plane.len() || luma > y_plane.len() - wu { return }
+    if wu > cb_plane.len() || u > cb_plane.len() - wu { return }
+    if wu > cr_plane.len() || v > cr_plane.len() - wu { return }
+    let row_bytes = wu * 4u64
+    if row_bytes > dst.len() || row > dst.len() - row_bytes { return }
+    let x: u32 = 0u32
+    if width >= 16u32 {
+        let yr = y_plane[luma..luma + wu]
+        let cbr = cb_plane[u..u + wu]
+        let crr = cr_plane[v..v + wu]
+        let chunks = wu >> 4u64
+        let c128 = std.simd.i16x16.splat(128i16)
+        for s in 0..chunks {
+            let xu = s << 4u64
+            let cbc = std.simd.i16x16.widen_u8(std.simd.u8x16.load(cbr, xu)) - c128
+            let crc = std.simd.i16x16.widen_u8(std.simd.u8x16.load(crr, xu)) - c128
+            render_chunk16_centered(yr, xu, mut dst, row + (s << 6u64), cbc, crc)
+        }
+        x = (chunks << 4u64).to_u32()
+    }
+    while x + 8 <= width {
+        let cb = image.expand8(cb_plane, u + x.to_u64())
+        let cr = image.expand8(cr_plane, v + x.to_u64())
+        let color = rgb8(image.expand8(y_plane, luma + x.to_u64()), cb, cr)
+        store8(color, mut dst, row + x.to_u64() * 4)
+        x += 8
+    }
+    while x + 4 <= width {
+        let cb = image.expand4(cb_plane, u + x.to_u64())
+        let cr = image.expand4(cr_plane, v + x.to_u64())
+        let color = rgb4(image.expand4(y_plane, luma + x.to_u64()), cb, cr)
+        store4(color, mut dst, row + x.to_u64() * 4)
+        x += 4
+    }
+    while x < width {
+        let xu = x.to_u64()
+        let (r, g, b) = ycc_rgb(y_plane[luma + xu].to_i32(), cb_plane[u + xu].to_i32(), cr_plane[v + xu].to_i32())
+        let at = row + xu * 4
+        dst[at] = r
+        dst[at + 1] = g
+        dst[at + 2] = b
+        dst[at + 3] = 255
+        x += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn fancy_h_slice(plane: [u8], base: u64, down_w: u32, x: u32) -> i32 {
+    let dwu = down_w.to_u64()
+    if dwu == 0u64 || dwu > 1_000_000_000u64 || dwu > plane.len() || base > plane.len() - dwu { return 0 }
+    if down_w == 1u32 || x == 0u32 { return plane[base].to_i32() }
+    if x == down_w * 2u32 - 1u32 { return plane[base + dwu - 1u64].to_i32() }
+    let at = x / 2u32
+    let sx = if at >= down_w { down_w - 1u32 } else { at }
+    let ox_raw = if (x & 1u32) == 0u32 { at - 1u32 } else { at + 1u32 }
+    let ox = if ox_raw >= down_w { down_w - 1u32 } else { ox_raw }
+    let cur = plane[base + sx.to_u64()].to_i32()
+    let adj = plane[base + ox.to_u64()].to_i32()
+    (cur * 3 + adj + (if (x & 1u32) == 0u32 { 1 } else { 2 })) >> 2
+}

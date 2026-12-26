@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.23"
+    members: ["app", "pkg/abi", "pkg/image", "pkg/motion", "pkg/ui", "pkg/ui/app", "pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"]
+}

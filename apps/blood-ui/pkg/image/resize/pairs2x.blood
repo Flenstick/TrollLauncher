@@ -1,0 +1,287 @@
+/// Exact-2x constants, packed weights, pair-row staging, and horizontal convolution for `resize.blood`.
+namespace image
+
+/// Three pre-packed 16-lane `i16` weight vectors for an exact-2x 12-tap Lanczos3 window.
+@derive(Copy)
+priv struct Weights2x {
+    w0: simd<i16, 16>,
+    w1: simd<i16, 16>,
+    w2: simd<i16, 16>,
+}
+
+/// Output pixels per horizontal L1-resident strip on the exact-2x path (must be even).
+priv const STRIP_2X: u32 = 256
+
+/// Power-of-two ring slot count for exact-2x interleaved row pairs (6 active per interior row).
+priv const RING_2X: u64 = 8
+
+@inline
+priv fn make_weights_2x(w: [i16], off: u64) -> Weights2x {
+    Weights2x {
+        w0: quad16(w[off], w[off + 1], w[off + 2], w[off + 3]),
+        w1: quad16(w[off + 4], w[off + 5], w[off + 6], w[off + 7]),
+        w2: quad16(w[off + 8], w[off + 9], w[off + 10], w[off + 11]),
+    }
+}
+
+/// Centered Q7 horizontal pixel `((h - 128 * 16384) + 64) >> 7`.
+@inline
+@overflow(wrap)
+priv fn q7_centered4(h: simd<i32, 4>) -> simd<i32, 4> {
+    (h - std.simd.i32x4.splat(128 * 16384 - 64)) >> std.simd.i32x4.splat(7)
+}
+
+/// Stage `n_chunks` (4 RGBA pixels each) as paired `i16` into `pm` (`32` bytes/chunk).
+/// Returns true iff every alpha byte in the staged span is `255`.
+priv fn stage_pairs_opaque(src: [u8], n_chunks: u64, mut pm: [u8]) -> bool {
+    let pairs = n_chunks / 2
+    let need_s2 = pairs * 32
+    let need_p2 = pairs * 64
+    let shuf = std.simd.u8x16.from_array([0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15])
+    let shuf32 = pair_u8x16(shuf, shuf)
+    let alpha_and = std.simd.u8x32.splat(255u8)
+    let sbuf = [0u8; 32]
+    if pairs > 0 {
+        if src.len() < need_s2 || pm.len() < need_p2 { return false }
+        let s_sub = src[0..need_s2]
+        for g in 0..pairs {
+            let s = g * 32; let d = g * 64
+            let r01 = std.simd.u8x32.load(s_sub, s)
+            alpha_and = alpha_and & r01
+            std.simd.u8x32.swizzle(r01, shuf32).store(mut sbuf, 0)
+            std.simd.i16x16.widen_u8(std.simd.u8x16.load(sbuf, 0)).store(mut pm, d)
+            std.simd.i16x16.widen_u8(std.simd.u8x16.load(sbuf, 16)).store(mut pm, d + 32)
+        }
+    }
+    alpha_and.store(mut sbuf, 0)
+    let a16 = std.simd.u8x16.load(sbuf, 0) & std.simd.u8x16.load(sbuf, 16)
+    let ok = ((a16 == 255u8).bitmask() & 0x8888) == 0x8888
+    if (n_chunks & 1) != 0 {
+        if src.len() < need_s2 + 16 || pm.len() < need_p2 + 32 { return false }
+        let raw = std.simd.u8x16.load(src, need_s2)
+        std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(raw, shuf)).store(mut pm, need_p2)
+        return ok && ((raw == 255u8).bitmask() & 0x8888) == 0x8888
+    }
+    ok
+}
+
+priv fn stage_pairs_alpha(src: [u8], n_chunks: u64, mut pm: [u8]) {
+    let pairs = n_chunks / 2
+    let need_s2 = pairs * 32
+    let need_p2 = pairs * 64
+    if pairs > 0 {
+        if src.len() < need_s2 || pm.len() < need_p2 { return }
+        let s_sub = src[0..need_s2]
+        for g in 0..pairs {
+            store_premul8(s_sub, g * 32, mut pm, g * 64)
+        }
+    }
+    if (n_chunks & 1) != 0 {
+        if src.len() < need_s2 + 16 || pm.len() < need_p2 + 32 { return }
+        store_premul4(src, need_s2, mut pm, need_p2)
+    }
+}
+
+
+/// Convolve the first row of an exact-2x pair from `pm` into `tmp` (32 bytes = 2 output pixels/iter).
+/// Each `i16x16.load` is a distinct address with one `madd` consumer, guaranteeing 1 `VPMADDWD` each.
+priv fn convolve_pm_2x_first_q7(pm: [u8], n_pairs: u64, w0: simd<i16, 16>, w1: simd<i16, 16>, w2: simd<i16, 16>, mut tmp: [u8]) {
+    let lim = n_pairs * 32
+    if pm.len() < lim + 96 || tmp.len() < lim { return }
+    let pm_s = pm[0..lim + 96]
+    let bias = std.simd.i32x8.splat(64 - 128 * 16384)
+    for g in 0..n_pairs {
+        let off = g * 32
+        let a0 = std.simd.i16x16.load(pm_s, off).madd(w0)
+        let b0 = std.simd.i16x16.load(pm_s, off + 32).madd(w1)
+        let c0 = std.simd.i16x16.load(pm_s, off + 64).madd(w2)
+        let a1 = std.simd.i16x16.load(pm_s, off + 16).madd(w0)
+        let b1 = std.simd.i16x16.load(pm_s, off + 48).madd(w1)
+        let c1 = std.simd.i16x16.load(pm_s, off + 80).madd(w2)
+        let q = vsar8(vadd8(fold_pair8(vadd8(vadd8(a0, b0), c0), vadd8(vadd8(a1, b1), c1)), bias), 7)
+        std.simd.i32x8.store(q, mut tmp, off)
+    }
+}
+
+/// Convolve the second row of an opaque exact-2x pair and interleave with `tmp` into `dst` (32B/2px).
+priv fn convolve_pm_2x_second_q7(pm: [u8], n_pairs: u64, w0: simd<i16, 16>, w1: simd<i16, 16>, w2: simd<i16, 16>, tmp: [u8], mut dst: [u8], dst_off: u64) {
+    let lim = n_pairs * 32
+    if pm.len() < lim + 96 || tmp.len() < lim || dst.len() < lim || dst_off > dst.len() - lim { return }
+    let pm_s = pm[0..lim + 96]
+    let tmp_s = tmp[0..lim]
+    let bias = std.simd.i32x8.splat(64 - 128 * 16384)
+    for g in 0..n_pairs {
+        let off = g * 32
+        let a0 = std.simd.i16x16.load(pm_s, off).madd(w0)
+        let b0 = std.simd.i16x16.load(pm_s, off + 32).madd(w1)
+        let c0 = std.simd.i16x16.load(pm_s, off + 64).madd(w2)
+        let a1 = std.simd.i16x16.load(pm_s, off + 16).madd(w0)
+        let b1 = std.simd.i16x16.load(pm_s, off + 48).madd(w1)
+        let c1 = std.simd.i16x16.load(pm_s, off + 80).madd(w2)
+        let q1 = vsar8(vadd8(fold_pair8(vadd8(vadd8(a0, b0), c0), vadd8(vadd8(a1, b1), c1)), bias), 7)
+        let q0 = std.simd.i32x8.load(tmp_s, off)
+        store_interleaved_u16(q0, q1, mut dst, dst_off + off)
+    }
+}
+
+priv fn convolve_pm_2x_first_raw(pm: [u8], n_pairs: u64, w0: simd<i16, 16>, w1: simd<i16, 16>, w2: simd<i16, 16>, mut tmp: [u8]) {
+    let lim = n_pairs * 32
+    if pm.len() < lim + 96 || tmp.len() < lim { return }
+    let pm_s = pm[0..lim + 96]
+    for g in 0..n_pairs {
+        let off = g * 32
+        let a0 = std.simd.i16x16.load(pm_s, off).madd(w0)
+        let b0 = std.simd.i16x16.load(pm_s, off + 32).madd(w1)
+        let c0 = std.simd.i16x16.load(pm_s, off + 64).madd(w2)
+        let a1 = std.simd.i16x16.load(pm_s, off + 16).madd(w0)
+        let b1 = std.simd.i16x16.load(pm_s, off + 48).madd(w1)
+        let c1 = std.simd.i16x16.load(pm_s, off + 80).madd(w2)
+        let h = fold_pair8(vadd8(vadd8(a0, b0), c0), vadd8(vadd8(a1, b1), c1))
+        std.simd.i32x8.store(h, mut tmp, off)
+    }
+}
+
+/// Convolve the second row of an exact translucent 2x pair and pack `[lo (32B), hi (32B)]` per 2 pixels.
+priv fn convolve_pm_2x_second_split(pm: [u8], n_pairs: u64, w0: simd<i16, 16>, w1: simd<i16, 16>, w2: simd<i16, 16>, tmp: [u8], mut dst: [u8], dst_off: u64) {
+    let lim = n_pairs * 32
+    let out_lim = n_pairs * 64
+    if pm.len() < lim + 96 || tmp.len() < lim || dst_off > dst.len() || out_lim > dst.len() - dst_off { return }
+    let pm_s = pm[0..lim + 96]
+    let tmp_s = tmp[0..lim]
+    for g in 0..n_pairs {
+        let off = g * 32
+        let a0 = std.simd.i16x16.load(pm_s, off).madd(w0)
+        let b0 = std.simd.i16x16.load(pm_s, off + 32).madd(w1)
+        let c0 = std.simd.i16x16.load(pm_s, off + 64).madd(w2)
+        let a1 = std.simd.i16x16.load(pm_s, off + 16).madd(w0)
+        let b1 = std.simd.i16x16.load(pm_s, off + 48).madd(w1)
+        let c1 = std.simd.i16x16.load(pm_s, off + 80).madd(w2)
+        let h1 = fold_pair8(vadd8(vadd8(a0, b0), c0), vadd8(vadd8(a1, b1), c1))
+        let h0 = std.simd.i32x8.load(tmp_s, off)
+        let da = dst_off + g * 64
+        store_interleaved_u16(h0, h1, mut dst, da)
+        store_interleaved_hi16(h0, h1, mut dst, da + 32)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn store_single_interleaved_u16(v0: simd<i32, 4>, v1: simd<i32, 4>, mut dst: [u8], at: u64) {
+    let packed = (v0 & std.simd.i32x4.splat(0xffff)) | (v1 << std.simd.i32x4.splat(16))
+    std.simd.i32x4.store(packed, mut dst, at)
+}
+
+@inline
+@overflow(wrap)
+priv fn store_single_interleaved_hi16(v0: simd<i32, 4>, v1: simd<i32, 4>, mut dst: [u8], at: u64) {
+    let round = std.simd.i32x4.splat(32768)
+    let h0 = ((v0 + round) >> std.simd.i32x4.splat(16)) & std.simd.i32x4.splat(0xffff)
+    let h1 = (v1 + round) & std.simd.i32x4.splat(-65536)
+    std.simd.i32x4.store(h0 | h1, mut dst, at)
+}
+
+/// Byte offset for pixel `x`'s `lo` half in the packed `[lo (32B), hi (32B)]` alpha layout; `hi` is `+ 32`.
+@inline
+priv fn alpha_lo_off(x: u32) -> u64 {
+    let k = (x >> 1).to_u64()
+    k * 64 + (x & 1).to_u64() * 16
+}
+
+priv fn fill_pair_opaque_2x(
+    src0: [u8],
+    src1: [u8],
+    windows: [Window],
+    weights: [i16],
+    out_w: u32,
+    w2: Weights2x,
+    verify_opaque: bool,
+    mut pm: [u8],
+    mut tmp: [u8],
+    mut dst: [u8],
+) -> bool {
+    if verify_opaque {
+        let sl = src0.len()
+        if out_w < 16 {
+            if !opaque_fast(src0) || !opaque_fast(src1) { return false }
+        } else {
+            if !opaque_fast(src0[0..32]) || !opaque_fast(src0[sl - 32..sl]) { return false }
+            if !opaque_fast(src1[0..32]) || !opaque_fast(src1[sl - 32..sl]) { return false }
+        }
+    }
+    for x in 0..3u32 {
+        let q0 = q7_centered4(horizontal_one_opaque_raw(src0, windows[x], weights))
+        let q1 = q7_centered4(horizontal_one_opaque_raw(src1, windows[x], weights))
+        store_single_interleaved_u16(q0, q1, mut dst, x.to_u64() * 16)
+    }
+    let interior_pairs = if out_w >= 9 { ((out_w - 7) / 2).to_u64() } else { 0u64 }
+    let interior_end = 3u32 + (interior_pairs * 2).to_u32()
+    let x: u32 = 3
+    while x < interior_end {
+        let chunk = std.num.min<u32>(STRIP_2X, interior_end - x)
+        let np = (chunk / 2).to_u64()
+        let n_chunks = np + 3
+        let so = (x.to_u64() * 2 - 5) * 4
+        let se = so + n_chunks * 16
+        let ok0 = stage_pairs_opaque(src0[so..se], n_chunks, mut pm)
+        if verify_opaque && !ok0 { return false }
+        convolve_pm_2x_first_q7(pm, np, w2.w0, w2.w1, w2.w2, mut tmp)
+        let ok1 = stage_pairs_opaque(src1[so..se], n_chunks, mut pm)
+        if verify_opaque && !ok1 { return false }
+        let doff = x.to_u64() * 16
+        if doff > dst.len() || np > (dst.len() - doff) / 32 { return false }
+        convolve_pm_2x_second_q7(pm, np, w2.w0, w2.w1, w2.w2, tmp, mut dst[doff..doff + np * 32], 0)
+        x += chunk
+    }
+    while x < out_w {
+        let q0 = q7_centered4(horizontal_one_opaque_raw(src0, windows[x], weights))
+        let q1 = q7_centered4(horizontal_one_opaque_raw(src1, windows[x], weights))
+        store_single_interleaved_u16(q0, q1, mut dst, x.to_u64() * 16)
+        x += 1
+    }
+    true
+}
+
+priv fn fill_pair_alpha_2x(
+    src0: [u8],
+    src1: [u8],
+    windows: [Window],
+    weights: [i16],
+    out_w: u32,
+    w2: Weights2x,
+    mut pm: [u8],
+    mut tmp: [u8],
+    mut dst: [u8],
+) {
+    // Start interior strips at even `x = 4` so each 2-pixel pair aligns to a 64B `[lo, hi]` slot.
+    let head_end = std.num.min<u32>(4, out_w)
+    for x in 0..head_end {
+        let h0 = horizontal_one_alpha_raw(src0, windows[x], weights)
+        let h1 = horizontal_one_alpha_raw(src1, windows[x], weights)
+        let at = alpha_lo_off(x)
+        store_single_interleaved_u16(h0, h1, mut dst, at)
+        store_single_interleaved_hi16(h0, h1, mut dst, at + 32)
+    }
+    let interior_pairs = if out_w >= 10 { ((out_w - 8) / 2).to_u64() } else { 0u64 }
+    let interior_end = 4u32 + (interior_pairs * 2).to_u32()
+    let x = head_end
+    while x < interior_end {
+        let chunk = std.num.min<u32>(STRIP_2X, interior_end - x)
+        let np = (chunk / 2).to_u64()
+        let n_chunks = np + 3
+        let so = (x.to_u64() * 2 - 5) * 4
+        let se = so + n_chunks * 16
+        stage_pairs_alpha(src0[so..se], n_chunks, mut pm)
+        convolve_pm_2x_first_raw(pm, np, w2.w0, w2.w1, w2.w2, mut tmp)
+        stage_pairs_alpha(src1[so..se], n_chunks, mut pm)
+        convolve_pm_2x_second_split(pm, np, w2.w0, w2.w1, w2.w2, tmp, mut dst, alpha_lo_off(x))
+        x += chunk
+    }
+    while x < out_w {
+        let h0 = horizontal_one_alpha_raw(src0, windows[x], weights)
+        let h1 = horizontal_one_alpha_raw(src1, windows[x], weights)
+        let at = alpha_lo_off(x)
+        store_single_interleaved_u16(h0, h1, mut dst, at)
+        store_single_interleaved_hi16(h0, h1, mut dst, at + 32)
+        x += 1
+    }
+}

@@ -4,8 +4,8 @@ use crate::theme::*;
 use crate::widgets::*;
 use eframe::egui::{self, Align, Align2, Color32, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
-const TYPES: [(&str, &str); 5] = [("Моды", "mod"), ("Сборки", "modpack"), ("Ресурспаки", "resourcepack"), ("Шейдеры", "shader"), ("Датапаки", "datapack")];
-const SORTS: [(&str, &str); 5] = [
+pub(crate) const TYPES: [(&str, &str); 5] = [("Моды", "mod"), ("Сборки", "modpack"), ("Ресурспаки", "resourcepack"), ("Шейдеры", "shader"), ("Датапаки", "datapack")];
+pub(crate) const SORTS: [(&str, &str); 5] = [
     ("По релевантности", "relevance"),
     ("По загрузкам", "downloads"),
     ("По подпискам", "follows"),
@@ -24,7 +24,7 @@ fn short_num(n: u64) -> String {
 }
 
 impl App {
-    fn run_search(&mut self, now: f64, more: bool) {
+    pub(crate) fn run_search(&mut self, now: f64, more: bool) {
         let (_, pt) = TYPES[self.browse_tab];
         let target = self.browse_target.as_ref().and_then(|t| self.inst(t)).cloned();
         let (ver, loader) = match (&target, self.browse_match && pt != "modpack") {
