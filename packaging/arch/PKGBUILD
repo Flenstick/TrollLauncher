@@ -16,7 +16,7 @@ provides=('trolllauncher')
 conflicts=('trolllauncher')
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/trolllauncher-$pkgver-x86_64.tar.gz")
-sha256sums=('e70ed828113ff404e88b2f15593792c7dbff93eb7a4b29805f0ef102b6fd8d79')
+sha256sums=('c9ad63050a3171f1c37d2ef5626212ee4a28abf6ce85828f129acab89fc3e803')
 
 package() {
 	cd "trolllauncher-$pkgver-x86_64"
