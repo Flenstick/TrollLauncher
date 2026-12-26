@@ -1,13 +1,12 @@
 # Maintainer: Flenstick <https://github.com/Flenstick>
 pkgname=trolllauncher-bin
-pkgver=2.3.0
+pkgver=2.3.1
 pkgrel=1
 pkgdesc='Minecraft launcher with modpacks, mods, themes and Ely.by login'
 arch=('x86_64')
 url='https://github.com/Flenstick/TrollLauncher'
 license=('GPL-3.0-only')
-depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'dbus' 'xdg-utils' 'hicolor-icon-theme'
-         'wayland' 'libxkbcommon' 'libxcb' 'harfbuzz' 'fontconfig' 'freetype2')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'dbus' 'xdg-utils' 'hicolor-icon-theme')
 optdepends=('vulkan-icd-loader: GPU rendering through Vulkan (otherwise OpenGL)'
             'xdg-desktop-portal: file dialogs'
             'gamemode: Feral GameMode for games'

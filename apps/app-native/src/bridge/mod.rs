@@ -89,7 +89,14 @@ fn spawn(dir: &Path) -> std::io::Result<Child> {
 /// Открыть окно на Blood и не возвращаться, пока его не закроют. Возвращается, только если
 /// нового окна нет или оно выключено, — тогда откроется прежнее.
 pub fn run() {
-    if UI.is_empty() && std::env::var_os("TL_BLOOD_UI").is_none() || !crate::prefs::load().blood {
+    if UI.is_empty() && std::env::var_os("TL_BLOOD_UI").is_none() {
+        // в 2.3.0 окно было вшито: убрать распакованную копию
+        if let Some(d) = dirs::data_dir() {
+            let _ = std::fs::remove_dir_all(d.join("trolllauncher-ui"));
+        }
+        return;
+    }
+    if !crate::prefs::load().blood {
         return;
     }
     let mut child = match unpack().and_then(|d| spawn(&d)) {

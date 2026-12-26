@@ -1,10 +1,13 @@
 //! На Windows вшивает в trolllauncher.exe иконку и описание файла,
-//! на Linux — окно на языке Blood (его собирает packaging/blood-ui.sh; без него — прежнее окно).
+//! а с TL_EMBED_BLOOD=1 на Linux — пробное окно на языке Blood (его собирает packaging/blood-ui.sh).
+//! В релизах его нет, пока Blood не выйдет окончательно: окно у всех на Rust.
 fn main() {
     let ui = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("blood-ui.tar.zst");
     println!("cargo::rerun-if-changed={}", ui.display());
+    println!("cargo::rerun-if-env-changed=TL_EMBED_BLOOD");
+    let wanted = std::env::var("TL_EMBED_BLOOD").as_deref() == Ok("1");
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
-    let ui = if linux && ui.exists() {
+    let ui = if wanted && linux && ui.exists() {
         ui
     } else {
         let none = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("no-ui");
